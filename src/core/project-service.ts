@@ -66,6 +66,10 @@ import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole, Ques
 import { listSpecPaths } from './spec-files.js';
 import type { EventBus } from './bus.js';
 import { BoardCommitter } from './committer.js';
+import { entityLevel, resetEscalation, resolveFor } from './escalation.js';
+import { tierLabel } from '../agent/models.js';
+import { MODEL_TIERS, type ModelTier, type ModelSetBy, type RequestVerification } from '../model/types.js';
+import type { LimitPauseRow, VerificationState } from '../db/store.js';
 
 /**
  * Make agent-written markdown safe to store inside a level-2 section: drop a leading heading that
@@ -230,6 +234,12 @@ export type RequestView = RequestDoc['frontmatter'] & {
    * live or queued), `revising` (the planner revises after changes were requested); null otherwise.
    */
   planState: { state: 'reviewing' | 'revising'; review: number; rounds: number; revision: number } | null;
+  /** M14 (§13): the latest verification run */
+  verificationRun: { state: VerificationState; run: number; failedCriteria: number; commandsFailed: number } | null;
+  /** M14 (§13): the confidence of the latest plan review vs the bar */
+  planConfidence: { value: number; bar: number; belowBar: boolean } | null;
+  /** M14 Addendum A (W13): the request's session waits for the usage limit */
+  limitWaiting: boolean;
 };
 
 /** M5 (R5-5): an open ask_user question as the UI shows it. */
@@ -251,6 +261,13 @@ export type TaskView = TaskDoc['frontmatter'] & {
   needsYou: NeedsYouReason | null;
   /** R13-10: a done/abandoned task whose branch does not exist in this checkout */
   branchMissing: boolean;
+  /**
+   * M14 (§13): the model the next launch uses (the frontmatter keeps `model` as the tier, so the
+   * contract's `model: {tier, reason, setBy}` is the frontmatter's model/model_reason/model_set_by).
+   */
+  effectiveModel: { tier: string | null; id: string | null; source: string; level: number; pending: boolean; clamped: boolean; requestedTier: string | null };
+  /** M14 Addendum A: the task's session waits for the usage limit */
+  limitWaiting: boolean;
 };
 
 /** A PR merged on GitHub whose merge commit the local base branch does not contain yet. */
@@ -280,6 +297,10 @@ export interface ProposalPlanReview {
   drafts: { id: string; title: string }[];
   /** messages the user sent during the review (held; delivered to the clarifier if the plan is rejected) */
   heldMessages: string[];
+  /** M14 (§4): the last review's confidence and the bar */
+  confidence: { value: number; bar: number; belowBar: boolean } | null;
+  /** M14 (R14-9): accepting needs acknowledgeBelowBar (below the bar, or a due review was skipped) */
+  ackRequired: boolean;
 }
 
 /** Card note of a task auto pickup skips until the user pulls (base_behind). */
@@ -298,6 +319,8 @@ export interface BoardSnapshot {
   /** M5: open ask_user questions (all entities) */
   questions: QuestionView[];
   agents: { running: number; max: number };
+  /** M14 Addendum A: the global usage-limit pause */
+  limitPause: LimitPauseRow | null;
   generatedAt: string;
 }
 
@@ -343,6 +366,10 @@ export interface CreateTaskInput {
   depends_on?: EntityId[];
   parent_task?: EntityId | null;
   spec_refs?: string[];
+  /** M14 (§2): model tier, its reason, and who set it */
+  model?: ModelTier | null;
+  model_reason?: string | null;
+  model_set_by?: ModelSetBy | null;
   /** M5: the task's Acceptance criteria section (planner) */
   acceptance?: string;
   /** M5 (R5-12): position among the request's tasks (1-based); default last */
@@ -609,6 +636,10 @@ export class ProjectService {
     const open = this.store.openNeedsYou(this.id);
     const flag = (id: string) => open.find((n) => n.entityId === id)?.reason ?? null;
     const byId = new Map(tasks.map((t) => [t.frontmatter.id, t]));
+    // M14 (§13): one query of the project's escalation rows for every task view
+    const escRows = this.store.projectEscalations(this.id);
+    const waiting = new Set(this.store.limitWaitingSessions().filter((x) => x.projectId === this.id && x.entityId).map((x) => x.entityId!));
+    const verifs = this.store.projectVerifications(this.id);
     const taskViews: TaskView[] = tasks.map((t) => ({
       ...t.frontmatter,
       sections: t.sections,
@@ -618,6 +649,8 @@ export class ProjectService {
       running: this.hooks.isRunning(this.id, t.frontmatter.id),
       needsYou: flag(t.frontmatter.id),
       branchMissing: this.branchMissing(t.frontmatter),
+      effectiveModel: this.effectiveModel(t.frontmatter.id, escRows),
+      limitWaiting: waiting.has(t.frontmatter.id),
     }));
     const requestViews: RequestView[] = requests.map((r) => {
       const ts = r.frontmatter.tasks.map((id) => byId.get(id)).filter((t): t is TaskDoc => !!t);
@@ -636,6 +669,9 @@ export class ProjectService {
         session: sess ? { role: sess.role, round: sess.round, status: sess.status } : null,
         round: this.store.requestRound(this.id, rid).round,
         planState: this.planStateView(r.frontmatter),
+        verificationRun: verificationRunView(verifs.filter((v) => v.requestId === rid).at(-1)),
+        planConfidence: this.planConfidence(rid),
+        limitWaiting: waiting.has(rid),
       };
     });
     const summary = this.summary();
@@ -658,6 +694,7 @@ export class ProjectService {
       needsYou: open.map((n) => ({ entityId: n.entityId, reason: n.reason, detail: n.detail, raisedAt: n.raisedAt })),
       questions: this.store.openQuestions(this.id).map(questionView),
       agents: { running: this.hooks.runningCount(), max: this.hooks.maxAgents() },
+      limitPause: this.store.getLimitPause(),
       generatedAt: new Date().toISOString(),
     };
   }
@@ -693,6 +730,40 @@ export class ProjectService {
     const used = this.store.planReviewsUsed(this.id, f.id, rr.round, rr.planEpoch);
     const rounds = this.config().plan_review.rounds;
     return { state: rr.planState, review: rr.planState === 'reviewing' ? used + 1 : used, rounds, revision: rr.revision };
+  }
+
+  /**
+   * M14 (§8, §13): write model / escalation / verify / plan_review.min_confidence keys of
+   * board/config.yml (a board commit, like setPlanReviewConfig). Each entry is a key path and a
+   * value; parseConfig validates the result (ModelError → 400 with the key path).
+   */
+  async setConfigKeys(entries: [string[], unknown][]): Promise<{ config: ProjectConfig; changed: boolean }> {
+    this.assertWritable();
+    if (!entries.length) return { config: this.config(), changed: false };
+    if (this.gitDir) {
+      const st = await git.read(this.root, ['status', '--porcelain', '--', 'board/config.yml']);
+      if (st.code === 0 && /^.M|^M/m.test(st.stdout) && readOrNull(this.repo.paths.config) !== this.lastConfigWrite) {
+        throw new ServiceError('board/config.yml has uncommitted changes; commit or discard them first.', 'config_dirty', 409);
+      }
+    }
+    this.assertWritable();
+    const file = this.repo.paths.config;
+    const raw = fs.readFileSync(file, 'utf8');
+    const doc = YAML.parseDocument(raw);
+    for (const [k, v] of entries) doc.setIn(k, v);
+    let text = doc.toString({ lineWidth: 0, flowCollectionPadding: false });
+    if (raw.includes('\r\n')) text = text.replace(/\r?\n/g, '\r\n');
+    if (text === raw) return { config: this.config(), changed: false };
+    try {
+      parseConfig(text, file);
+    } catch (e) {
+      throw new ServiceError(e instanceof Error ? e.message.replace(/^.*?:\s(?=")/, '') : String(e), 'invalid', 400);
+    }
+    writeTextFile(file, text);
+    this.lastConfigWrite = readOrNull(file);
+    this.reloadConfig();
+    this.changed([], 'model and quality settings');
+    return { config: this.config(), changed: true };
   }
 
   /**
@@ -1102,7 +1173,7 @@ export class ProjectService {
     if ((rs === 'done' && !scheduled) || rs === 'cancelled') {
       throw new ServiceError(`Request ${input.request} is ${rs}; it can't take new tasks.`, 'request_closed');
     }
-    if (actor === 'user' && rs !== 'active') {
+    if (actor === 'user' && rs !== 'active' && rs !== 'verifying') {
       throw new ServiceError(`Request ${input.request} is ${rs}; activate it before adding tasks directly.`, 'request_not_active');
     }
     // R5-2: planner tasks only while the request is being planned (before the proposal).
@@ -1130,6 +1201,9 @@ export class ProjectService {
       parent_task: input.parent_task ?? null,
       spec_refs: input.spec_refs ?? [],
       defaults: this.config().defaults,
+      model: input.model ?? null,
+      model_reason: input.model ? (input.model_reason ?? null) : null,
+      model_set_by: input.model ? (input.model_set_by ?? (actor === 'user' ? 'user' : null)) : null,
     });
     if (rs === 'intake' || rs === 'clarifying' || rs === 'proposed') doc.frontmatter.status = 'draft';
     // M12 (R12-9): task plans are reviewed by another agent when plan_review.tasks is on (plan stage
@@ -1168,14 +1242,16 @@ export class ProjectService {
       req.frontmatter.tasks = [...req.frontmatter.tasks].sort((a, b) => (rank.get(a) ?? 1e9) - (rank.get(b) ?? 1e9));
     }
     req.frontmatter.updated = doc.frontmatter.created;
-    if (scheduled) {
-      // R6-3: the new task reopens the done request
+    if (scheduled || rs === 'verifying') {
+      // R6-3: the new task reopens the done request; M14 (§5.3): a task added while verifying → active
       const statuses = req.frontmatter.tasks.map((t) => (t === id ? doc.frontmatter.status : this.repo.readTask(t)?.frontmatter.status)).filter((x): x is TaskStatus => !!x);
       const rr = transitionRequest({ actor: 'system', request: req.frontmatter, taskStatuses: statuses }, { type: 'tasks_changed' });
       if (rr.ok) req.frontmatter.status = rr.to;
     }
     this.repo.writeRequest(req);
     this.changed([id, input.request, ...renumbered], `add ${id} ${title}`);
+    // M14 (§5.3): a task added while verifying moves the request back to active — the open run is superseded
+    if (rs === 'verifying') this.hooks.onRequestEvent?.(this.id, input.request, { type: 'tasks_changed' }, actor);
     return doc;
   }
 
@@ -1231,7 +1307,8 @@ export class ProjectService {
         const statuses = req.frontmatter.tasks
           .map((t) => (t === taskId ? res.to : this.repo.readTask(t)?.frontmatter.status))
           .filter((s): s is TaskStatus => !!s);
-        const rr = transitionRequest({ actor: 'system', request: req.frontmatter, taskStatuses: statuses }, { type: 'tasks_changed' });
+        const verify = this.shouldVerify(req.frontmatter, new Map([[taskId, { status: res.to, updated: ts, created_via: doc.frontmatter.created_via }]]));
+        const rr = transitionRequest({ actor: 'system', request: req.frontmatter, taskStatuses: statuses, verify }, { type: 'tasks_changed' });
         if (rr.ok && rr.to !== req.frontmatter.status) {
           req.frontmatter.status = rr.to;
           req.frontmatter.updated = ts;
@@ -1242,6 +1319,138 @@ export class ProjectService {
     if (event.type === 'start' && this.store.statusLines(this.id).get(taskId)?.startsWith(WAIT_PULL_PREFIX)) this.setStatusLine(taskId, '');
     this.changed(touched, `${taskId} ${event.type.replace(/_/g, ' ')}`);
     this.hooks.onTaskEvent?.(this.id, taskId, event, actor, { from: res.from, to: res.to });
+    return res;
+  }
+
+  // ------------------------------------------------------------------ M14: models, verification
+
+  /**
+   * M14 (§5.1, R14-7, D14-17): closing the last task verifies the request when verification is on,
+   * the project is a git repo, and a non-schedule task closed as done after the request was last
+   * done (its last verdict, or the newest schedule run that reopened it).
+   */
+  shouldVerify(req: RequestDoc['frontmatter'], overrides: Map<string, { status: TaskStatus; updated: string; created_via: CreatedVia }> = new Map()): boolean {
+    const cfg = this.config();
+    if (!cfg.verify.enabled || !this.gitDir) return false;
+    const tasks = req.tasks
+      .map((id) => {
+        const o = overrides.get(id);
+        if (o) return { id, ...o };
+        const t = this.repo.readTask(id)?.frontmatter;
+        return t ? { id, status: t.status, updated: t.updated, created_via: t.created_via, created: t.created } : null;
+      })
+      .filter((x): x is { id: string; status: TaskStatus; updated: string; created_via: CreatedVia; created?: string } => !!x);
+    let lastDone = req.verification?.at ?? '';
+    for (const t of tasks) if (t.created_via === 'schedule') {
+      const c = (t as { created?: string }).created ?? this.repo.readTask(t.id)?.frontmatter.created ?? '';
+      if (c > lastDone) lastDone = c;
+    }
+    return tasks.some((t) => t.status === 'done' && t.created_via !== 'schedule' && t.updated > lastDone);
+  }
+
+  /** M14 (§13): the model the task's next implementer launch uses. */
+  effectiveModel(taskId: string, rows?: ReturnType<Store['projectEscalations']>): TaskView['effectiveModel'] {
+    try {
+      const lv = entityLevel(this.store, this, taskId, 'implementer', rows?.filter((r) => r.entityId === taskId));
+      const level = lv.pending ? lv.pending.level : lv.level;
+      const r = resolveFor(this.store, this, { role: 'implementer', entityId: taskId, level });
+      return { tier: r.tier, id: r.model, source: r.source, level: r.level, pending: !!lv.pending, clamped: r.clamped, requestedTier: r.requestedTier };
+    } catch {
+      return { tier: null, id: null, source: 'cli_default', level: 0, pending: false, clamped: false, requestedTier: null };
+    }
+  }
+
+  /** M14 (§13): the latest plan review's confidence vs the bar (current epoch, else the proposal's). */
+  planConfidence(rid: string): RequestView['planConfidence'] {
+    const bar = this.config().plan_review.min_confidence;
+    const req = this.repo.readRequest(rid);
+    const fromProposal = req?.frontmatter.proposal ? this.store.reviewsForProposal(this.id, req.frontmatter.proposal) : [];
+    const last = this.store.currentPlanReviews(this.id, rid).at(-1) ?? fromProposal.at(-1);
+    if (!last || last.confidence === null) return null;
+    return { value: last.confidence, bar, belowBar: last.belowBar };
+  }
+
+  /**
+   * M14 (R14-9): accepting a planning proposal needs acknowledgeBelowBar when its last review was
+   * below the bar, or when the user skipped a due review. rounds 0 / min_confidence 0: never.
+   */
+  proposalNeedsAck(pid: string): boolean {
+    const cfg = this.config().plan_review;
+    if (cfg.rounds <= 0 || cfg.min_confidence <= 0) return false;
+    const p = this.repo.readProposal(pid);
+    if (!p || p.frontmatter.origin_task !== null) return false;
+    const reviews = this.store.reviewsForProposal(this.id, pid);
+    if (reviews.at(-1)?.belowBar) return true;
+    const rid = p.frontmatter.request;
+    return this.store.messagesFor(this.id, rid).some((m) => {
+      const c = m.content as { audit?: string; proposal?: string } | null;
+      return c?.audit === 'plan_review_skipped' && c.proposal === pid;
+    });
+  }
+
+  /**
+   * M14 (§2.4): the user changes a task's tier (null = inherit). Any open status; resets escalation
+   * (§3.4). The planner's reason is kept as "planner suggested X: …". Takes effect at the next launch.
+   */
+  setTaskModel(taskId: EntityId, tier: ModelTier | null): TaskDoc {
+    this.assertWritable();
+    if (tier !== null && !(MODEL_TIERS as readonly string[]).includes(tier)) throw new ServiceError('tier must be haiku, sonnet, opus or null.', 'invalid', 400);
+    const doc = this.getTask(taskId);
+    const fm = doc.frontmatter;
+    if (fm.status === 'done' || fm.status === 'abandoned') throw new ServiceError(`Task ${taskId} is ${fm.status}; its model can't change.`, 'not_editable', 409);
+    const prevBy = fm.model_set_by ?? null;
+    const prevReason = fm.model_reason ?? null;
+    if (tier === null) {
+      fm.model = null;
+      fm.model_reason = null;
+      fm.model_set_by = null;
+    } else {
+      const kept = prevBy && prevBy !== 'user' && fm.model ? `${prevBy} suggested ${fm.model}${prevReason ? `: ${prevReason}` : ''}` : prevReason;
+      fm.model = tier;
+      fm.model_reason = kept ? kept.replace(/[\r\n]+/g, ' ').slice(0, 200) : null;
+      fm.model_set_by = 'user';
+    }
+    fm.updated = new Date().toISOString();
+    this.repo.writeTask(doc);
+    resetEscalation(this.store, this, taskId, 'implementer', 'user_model_change');
+    this.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: tier ? `Model set to ${tierLabel(tier)} by you; it applies from the next launch.` : 'Model set to inherit; it applies from the next launch.', modelChange: { tier } } });
+    this.changed([taskId], `${taskId} model ${tier ?? 'inherit'}`);
+    return doc;
+  }
+
+  /** M14 (D14-22): the planner's set_task_model (a draft of the request being planned). */
+  setDraftTaskModel(taskId: EntityId, tier: ModelTier, reason: string, by: ModelSetBy = 'planner'): TaskDoc {
+    this.assertWritable();
+    const doc = this.getTask(taskId);
+    if (doc.frontmatter.model_set_by === 'user' && by !== 'user') throw new ServiceError(`The user set ${taskId}'s model; it can't be changed by the ${by}.`, 'user_choice', 409);
+    doc.frontmatter.model = tier;
+    doc.frontmatter.model_reason = reason.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+    doc.frontmatter.model_set_by = by;
+    doc.frontmatter.updated = new Date().toISOString();
+    this.repo.writeTask(doc);
+    this.changed([taskId], `${taskId} model ${tier}`);
+    return doc;
+  }
+
+  /**
+   * M14 (§5.2): record a verification outcome on the request (frontmatter `verification`) and, on
+   * pass / override, move verifying → done. Synchronous; throws RepoStateError off base.
+   */
+  recordVerification(rid: EntityId, v: RequestVerification, event: 'verification_passed' | 'override_verification' | null, actor: Actor = 'system'): TransitionResult<RequestStatus> | null {
+    this.assertWritable();
+    const req = this.getRequest(rid);
+    let res: TransitionResult<RequestStatus> | null = null;
+    if (event) {
+      const taskStatuses = req.frontmatter.tasks.map((t) => this.repo.readTask(t)?.frontmatter.status).filter((x): x is TaskStatus => !!x);
+      res = transitionRequest({ actor, request: req.frontmatter, taskStatuses }, event === 'verification_passed' ? { type: 'verification_passed' } : { type: 'override_verification', reason: v.reason ?? '' });
+      if (!res.ok) return res;
+      req.frontmatter.status = res.to;
+    }
+    req.frontmatter.verification = v;
+    req.frontmatter.updated = new Date().toISOString();
+    this.repo.writeRequest(req);
+    this.changed([rid], `${rid} verification ${v.result}`);
+    if (event && res?.ok) this.hooks.onRequestEvent?.(this.id, rid, event === 'verification_passed' ? { type: 'verification_passed' } : { type: 'override_verification', reason: v.reason ?? '' }, actor);
     return res;
   }
 
@@ -1381,6 +1590,8 @@ export class ProjectService {
       .map((m) => String((m.content as { text?: string }).text ?? ''))
       .filter(Boolean);
     if (!reviews.length && !skipped && !held.length) return null;
+    const bar = this.config().plan_review.min_confidence;
+    const lastR = reviews.at(-1);
     const req = this.repo.readRequest(rid);
     const drafts = (req?.frontmatter.tasks ?? []).map((t) => this.repo.readTask(t)).filter((t): t is TaskDoc => t?.frontmatter.status === 'draft');
     const last = reviews.at(-1);
@@ -1395,6 +1606,8 @@ export class ProjectService {
       planChangedAfterReview: last?.planHash && last.planHash !== this.planHash(rid, p.files) ? last.round : null,
       drafts: drafts.map((t) => ({ id: t.frontmatter.id, title: t.frontmatter.title })),
       heldMessages: held,
+      confidence: lastR && lastR.confidence !== null ? { value: lastR.confidence, bar, belowBar: lastR.belowBar } : null,
+      ackRequired: this.proposalNeedsAck(pid),
     };
   }
 
@@ -1713,8 +1926,12 @@ export class ProjectService {
    * in git.serial: async reads, one synchronous apply, git add/commit. Rolls back on failure.
    * `force`: the stale paths the user confirmed (R7).
    */
-  async acceptProposal(actor: Actor, id: EntityId, opts: { force?: readonly string[] } = {}): Promise<{ commit: string | null }> {
+  async acceptProposal(actor: Actor, id: EntityId, opts: { force?: readonly string[]; acknowledgeBelowBar?: boolean } = {}): Promise<{ commit: string | null }> {
     if (this.busy) throw new BusyError();
+    // M14 (§4, R14-9): a plan below the bar (or with a skipped due review) needs the acknowledgement
+    if (actor === 'user' && opts.acknowledgeBelowBar !== true && this.proposalNeedsAck(id)) {
+      throw new ServiceError(`${id} was rated below the ${this.config().plan_review.min_confidence}% bar (or its review was skipped): accept with acknowledgeBelowBar.`, 'below_bar_ack_required', 409);
+    }
     const force = Array.isArray(opts.force) ? opts.force.filter((x): x is string => typeof x === 'string') : [];
     this.accepting = true;
     try {
@@ -2177,4 +2394,15 @@ export function dirtySpecPaths(z: string, prefix: string): string[] {
 
 function questionView(q: QuestionRow): QuestionView {
   return { id: q.id, entityId: q.entityId, round: q.round, idx: q.idx, text: q.text, options: q.options };
+}
+
+/** M14 (§13): the RequestView summary of a verification run. */
+function verificationRunView(v: import('../db/store.js').VerificationRow | undefined): RequestView['verificationRun'] {
+  if (!v) return null;
+  return {
+    state: v.state,
+    run: v.run,
+    failedCriteria: (v.criteria ?? []).filter((c) => c.status === 'not_met').length,
+    commandsFailed: (v.results ?? []).filter((r) => r.binding && (r.exit !== 0 || r.timedOut)).length,
+  };
 }

@@ -33,6 +33,12 @@ export interface UsageRequestRow extends UsageTotals {
   title: string | null;
 }
 
+export interface UsageModelRow extends UsageTotals {
+  model: string;
+  /** haiku | sonnet | opus | null (a custom id) */
+  tier: string | null;
+}
+
 export interface UsageDayRow extends UsageTotals {
   /** server-local date YYYY-MM-DD */
   day: string;
@@ -51,6 +57,8 @@ export interface UsageReport {
   byDay: UsageDayRow[];
   /** R6-15: adopted / outside sessions, kept apart */
   outside: UsageTotals;
+  /** M14 (§13, R14-10): per model, from each turn's per-model deltas (else the turn's own model) */
+  byModel: UsageModelRow[];
   limits: UsageLimits;
   generatedAt: string;
 }
@@ -82,6 +90,9 @@ interface Row {
   cache_read_tokens: number;
   cache_write_tokens: number;
   cost_usd: number | null;
+  model?: string | null;
+  model_usage?: string | null;
+  session_model?: string | null;
 }
 
 function rowTotals(r: Row): UsageTotals {
@@ -94,6 +105,36 @@ function rowTotals(r: Row): UsageTotals {
     turns: 1,
     costUnknownTurns: r.cost_usd === null ? 1 : 0,
   };
+}
+
+function tierOfModel(id: string): string | null {
+  if (/haiku/i.test(id)) return 'haiku';
+  if (/sonnet/i.test(id)) return 'sonnet';
+  if (/opus/i.test(id)) return 'opus';
+  return null;
+}
+
+/**
+ * R14-10: a turn's usage per model — its per-model deltas when recorded (cost and tokens), else the
+ * whole turn under the model the SDK reported (or the session's resolved model, else "unknown").
+ */
+function modelSplit(r: Row, t: UsageTotals): [string, UsageTotals][] {
+  if (r.model_usage) {
+    try {
+      const mu = JSON.parse(r.model_usage) as Record<string, { costUsd?: number; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }>;
+      const out: [string, UsageTotals][] = Object.entries(mu).map(([m, x]) => [
+        m,
+        { inputTokens: x.inputTokens ?? 0, outputTokens: x.outputTokens ?? 0, cacheReadTokens: x.cacheReadTokens ?? 0, cacheWriteTokens: x.cacheWriteTokens ?? 0, costUsd: x.costUsd ?? 0, turns: 0, costUnknownTurns: 0 },
+      ]);
+      if (out.length) {
+        out[0]![1].turns = 1;
+        return out;
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  return [[r.model ?? r.session_model ?? 'unknown', t]];
 }
 
 /** Server-local YYYY-MM-DD of an instant (matches SQLite's date(x, 'localtime')). */
@@ -143,7 +184,8 @@ export function usageReport(store: Store, registry: ProjectRegistry, opts: { pro
   }
   const rows = store.db.all<Row>(
     `SELECT s.project_id, s.entity_id, s.request_id, s.origin, date(t.ended_at, 'localtime') AS day,
-            t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.cost_usd
+            t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.cost_usd,
+            t.model, t.model_usage, s.model AS session_model
      FROM turns t JOIN sessions s ON s.id = t.session_id
      WHERE ${where.join(' AND ')}`,
     ...args,
@@ -153,8 +195,10 @@ export function usageReport(store: Store, registry: ProjectRegistry, opts: { pro
   const byTaskOwn = new Map<string, { projectId: string; taskId: string; totals: UsageTotals; requestId: string | null }>();
   const byReq = new Map<string, { projectId: string; requestId: string; totals: UsageTotals }>();
   const byDay = new Map<string, UsageTotals>();
+  const byModel = new Map<string, UsageTotals>();
   for (const r of rows) {
     const t = rowTotals(r);
+    for (const [m, mt] of modelSplit(r, t)) byModel.set(m, add(byModel.get(m) ?? zeroTotals(), mt));
     totals = add(totals, t);
     byDay.set(r.day, add(byDay.get(r.day) ?? zeroTotals(), t));
     if (r.origin !== 'board' || !r.entity_id) {
@@ -231,6 +275,7 @@ export function usageReport(store: Store, registry: ProjectRegistry, opts: { pro
     byTask,
     byDay: days,
     outside,
+    byModel: [...byModel.entries()].map(([model, v]) => ({ ...v, model, tier: tierOfModel(model) })).sort((a, b) => b.costUsd - a.costUsd || a.model.localeCompare(b.model)),
     limits: planLimits(store),
     generatedAt: new Date().toISOString(),
   };
@@ -246,6 +291,8 @@ export interface RequestUsage {
   tasks: UsageTotals;
   /** M12 (R12-10): plan reviewer sessions of the request (included in own) and the reviews recorded */
   planReview: UsageTotals & { reviews: number };
+  /** M14 (§14): verifier sessions of the request (included in own) and the runs */
+  verification: UsageTotals & { runs: number };
 }
 
 /**
@@ -269,11 +316,20 @@ export function requestUsage(store: Store, projectId: string, requestId: string,
   let own = zeroTotals();
   let tasks = zeroTotals();
   let review = zeroTotals();
+  let verify = zeroTotals();
   for (const r of rows) {
     if (r.entity_id === requestId) {
       own = add(own, rowTotals(r));
       if ((r as { role?: string }).role === 'reviewer') review = add(review, rowTotals(r));
+      if ((r as { role?: string }).role === 'verifier') verify = add(verify, rowTotals(r));
     } else tasks = add(tasks, rowTotals(r));
   }
-  return { requestId, totals: add(own, tasks), own, tasks, planReview: { ...review, reviews: store.planReviews(projectId, requestId).length } };
+  return {
+    requestId,
+    totals: add(own, tasks),
+    own,
+    tasks,
+    planReview: { ...review, reviews: store.planReviews(projectId, requestId).length },
+    verification: { ...verify, runs: store.verificationsFor(projectId, requestId).length },
+  };
 }

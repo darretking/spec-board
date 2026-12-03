@@ -5,14 +5,14 @@ import { ModelError } from '../src/model/errors.js';
 describe('config', () => {
   it('serializes the documented layout', () => {
     expect(serializeConfig(DEFAULT_CONFIG('Dream App'))).toBe(
-      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n',
+      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n  min_confidence: 90\nmodels:\n  per_task: true\n  default: null\n  max_tier: opus\nescalation:\n  on_error: true\n  after_changes_requested: 1\nverify:\n  enabled: true\n  commands: []\n  command_timeout_s: 900\nauto:\n  confirm_plans: true\n  confirm_unreviewed_plans: false\n',
     );
   });
 
   it('M12 (R12-8, R12-9): plan_review — a missing key means on (rounds 2, tasks on); 0 opts out; validated', () => {
-    expect(parseConfig('name: A\n').plan_review).toEqual({ rounds: 2, tasks: true });
-    expect(parseConfig('name: A\nplan_review:\n  rounds: 0\n').plan_review).toEqual({ rounds: 0, tasks: true });
-    expect(parseConfig('name: A\nplan_review:\n  tasks: false\n').plan_review).toEqual({ rounds: 2, tasks: false });
+    expect(parseConfig('name: A\n').plan_review).toEqual({ rounds: 2, tasks: true, min_confidence: 90 });
+    expect(parseConfig('name: A\nplan_review:\n  rounds: 0\n').plan_review).toEqual({ rounds: 0, tasks: true, min_confidence: 90 });
+    expect(parseConfig('name: A\nplan_review:\n  tasks: false\n').plan_review).toEqual({ rounds: 2, tasks: false, min_confidence: 90 });
     expect(() => parseConfig('plan_review:\n  rounds: 4\n')).toThrow(/plan_review.rounds/);
     expect(() => parseConfig('plan_review:\n  rounds: 1.5\n')).toThrow(/plan_review.rounds/);
     expect(() => parseConfig('plan_review:\n  tasks: yes please\n')).toThrow(/plan_review.tasks/);

@@ -287,6 +287,13 @@ function run(root: string, issues: Issues): void {
   const taskById = firstById(tasks);
   const propById = firstById(proposals);
 
+  // ---- M14 (§2.1): model tier fields ----
+  for (const t of tasks) {
+    const reason = t.fm.model_reason;
+    if (reason !== null && reason !== undefined && (/[\r\n]/.test(reason) || reason.length > 200)) issues.error(t.path, 'model_reason must be one line of at most 200 characters');
+    if (t.fm.model && !reason?.trim()) issues.warning(t.path, `model ${t.fm.model} is set without a model_reason`);
+  }
+
   // ---- Rule 4: referential integrity ----
   for (const r of requests) {
     for (const tid of r.fm.tasks) {

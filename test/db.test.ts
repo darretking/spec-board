@@ -19,12 +19,12 @@ describe('openDb / migrations', () => {
   it('is idempotent: opening the same file twice keeps schema_version and data', () => {
     const file = path.join(tmpDir(), 'specboard.db');
     const a = openDb(file);
-    expect(a.schemaVersion).toBe(11);
+    expect(a.schemaVersion).toBe(12);
     new Store(a).insertProject('demo', 'Demo', 'C:/x', 'c:/x');
     a.close();
     const b = openDb(file);
     open.push(b);
-    expect(b.schemaVersion).toBe(11);
+    expect(b.schemaVersion).toBe(12);
     expect(b.all('SELECT version FROM schema_version')).toHaveLength(1);
     expect(new Store(b).listProjects().map((p) => p.id)).toEqual(['demo']);
   });

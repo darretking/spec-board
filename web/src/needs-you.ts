@@ -72,6 +72,18 @@ const REASON_TEXT: Record<string, string> = {
   approve: 'needs your approval',
   review: 'finished work for your review',
   error: 'hit an error',
+  verify: 'failed verification',
+};
+
+/** M14 (§14): short labels of needs-you reasons. */
+export const REASON_LABEL: Record<string, string> = {
+  plan: 'Plan to confirm',
+  question: 'Question',
+  proposal: 'Spec proposal',
+  approve: 'Approval',
+  review: 'Review',
+  error: 'Error',
+  verify: 'Verification failed',
 };
 
 export function notify(entityId: string, title: string, reason: string, detail: string, onClick: () => void): void {

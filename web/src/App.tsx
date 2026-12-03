@@ -10,6 +10,8 @@ import { maybeAskNotificationPermission, needsYouKeyAction, nextProjectWithFlags
 import { UsageView } from './UsageView';
 import { SchedulesView } from './SchedulesView';
 import { AdoptedDock, OutsideDock, OutsideRow, type OutsideSel } from './Outside';
+import { ModelsSection } from './ModelsSettings';
+import { focusNextStep } from './NextStep';
 import { CleanupSection, PlanReviewSection, RemoveProjectSection, TerminalSection, removeProjectFlow } from './SettingsExtra';
 import { boardRefetcher, isTurnBoundary, patchStatusLine, useOnScreen, visibleInterval } from './live';
 import type { LucideIcon } from 'lucide-preact';
@@ -95,9 +97,8 @@ export function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [railPref, setRailPref] = useState<RailPref>(getRail);
   const drawerMode = useMedia('(max-width: 1023.98px)');
-  const midWidth = useMedia('(min-width: 1024px) and (max-width: 1279.98px)');
-  const wideWidth = useMedia('(min-width: 1280px)');
-  const isRail = (midWidth && railPref !== 'expanded') || (wideWidth && railPref === 'collapsed');
+  // W15: at every width from 1024px the menu is the 56px icon rail unless the user expanded it
+  const isRail = !drawerMode && railPref !== 'expanded';
   const [liveMsgs, setLiveMsgs] = useState<MessageView[]>([]);
   const [now, setNow] = useState(Date.now());
   const [agents, setAgents] = useState<{ running: number; max: number } | null>(null);
@@ -358,6 +359,7 @@ export function App() {
       if (next) {
         e.preventDefault();
         openFlag(next.entityId, next.detail);
+        focusNextStep(); // M14 E-2
       } else toast('Nothing needs you right now.');
     };
     window.addEventListener('keydown', onKey);
@@ -367,7 +369,10 @@ export function App() {
     if (!openOldestAfterLoad.current || !snap || snap.project.id !== pid) return;
     openOldestAfterLoad.current = false;
     const next = oldestFlag(snap.needsYou);
-    if (next) openFlag(next.entityId, next.detail);
+    if (next) {
+      openFlag(next.entityId, next.detail);
+      focusNextStep();
+    }
   }, [snap, pid, openFlag]);
 
   const project = projects?.find((p) => p.id === pid) ?? null;
@@ -545,7 +550,14 @@ export function App() {
         <div class="side-grow" />
         <div class="nav-group nav-bottom">{navItem('settings')}</div>
         <div class="side-footer">
-          <div class="foot-row" title={snap ? (readOnly ? READ_ONLY_TEXT(snap) : 'Specboard watches this checkout and refreshes the board when it changes.') : undefined}>
+          <div
+            class="foot-row foot-state"
+            title={
+              snap
+                ? `${readOnly ? READ_ONLY_TEXT(snap) : 'Specboard watches this checkout and refreshes the board when it changes.'}${isRail ? ` · Branch: ${snap.repoState.branch ?? snap.config.base_branch} · ${agentInfo ? `${agentInfo.running} / ${agentInfo.max} running` : '— running'}` : ''}`
+                : undefined
+            }
+          >
             <span class={`state-dot${!snap ? '' : readOnly ? ' warn' : ' ok'}`} aria-hidden="true" />
             <span class="foot-text">{!snap ? 'Connecting…' : readOnly ? 'Board read-only' : 'Watching repo'}</span>
           </div>
@@ -608,7 +620,7 @@ export function App() {
                 {needsCount > 0 && <span class="needs-dot" aria-hidden="true" />}
                 <span class="num">{needsCount}</span> need{needsCount === 1 ? 's' : ''} you
               </button>
-              <label class="toggle switch" title="Free agent slots pick up Planned tasks automatically (agent-filed tasks still plan first and wait for you)">
+              <label class="toggle switch" title="Auto starts planned tasks and confirms task plans the AI plan review approved. You still accept requests and merge.">
                 <input
                   type="checkbox"
                   checked={project?.autoPickup ?? false}
@@ -653,6 +665,7 @@ export function App() {
                 {READ_ONLY_TEXT(snap)}
               </Banner>
             )}
+            {snap?.limitPause && <LimitPauseBanner pause={snap.limitPause} toast={toast} />}
             {snap && snap.baseBehind?.length > 0 && <BaseBehindBanner entries={snap.baseBehind} />}
             {snap ? (
               <Board
@@ -816,6 +829,36 @@ export function App() {
 }
 
 /** "Base is behind origin" (R9-11): PRs merged on GitHub that the local base does not have yet. */
+/** M14 Addendum A (A-7): Specboard is paused by a usage limit; Resume now / Don't auto-resume. */
+export function LimitPauseBanner({ pause, toast }: { pause: NonNullable<BoardSnapshot['limitPause']>; toast: (m: string, e?: boolean) => void }) {
+  const at = new Date(Date.parse(pause.resetsAt) + 2 * 60_000);
+  const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  const mins = Math.max(0, Math.round((at.getTime() - Date.now()) / 60_000));
+  const left = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+  const act = (fn: () => Promise<unknown>, ok: string) => void fn().then(() => toast(ok)).catch((e) => toast(e instanceof Error ? e.message : String(e), true));
+  return (
+    <Banner
+      tone="warning"
+      class="limit-pause"
+      label={pause.opusOnly ? 'Opus usage limit reached' : 'Claude usage limit reached'}
+      actions={
+        <>
+          <button class="btn" onClick={() => act(() => api.resumeLimit(), 'Resuming')}>
+            Resume now
+          </button>
+          {!pause.hold && (
+            <button class="btn" onClick={() => act(() => api.holdLimit(true), 'Specboard waits for you')}>
+              Don&apos;t auto-resume
+            </button>
+          )}
+        </>
+      }
+    >
+      {pause.opusOnly ? 'Opus launches are paused.' : 'Specboard paused.'} {pause.hold ? 'Work waits for you to resume.' : `Work resumes automatically at ${hhmm} (in ${left}).`}
+    </Banner>
+  );
+}
+
 export function BaseBehindBanner({ entries }: { entries: BoardSnapshot['baseBehind'] }) {
   const base = entries[0]!.base;
   const what = entries.map((e) => `${e.taskId} (PR #${e.prNumber})`).join(', ');
@@ -1200,21 +1243,6 @@ function SettingsView({
           <span class="hint">On Windows use claude.exe or the CLI's cli.js, not a .cmd shim.</span>
         </label>
         <label class="field">
-          <span>Model (empty = Claude Code's default)</span>
-          <input class="mono" value={s.model ?? ''} placeholder="default" onChange={(e) => save({ model: (e.target as HTMLInputElement).value.trim() || null })} />
-        </label>
-        {(['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer'] as const).map((k) => (
-          <label class="field" key={k}>
-            <span>Model for the {k.slice(6)} (empty = the model above)</span>
-            <input class="mono" value={s[k] ?? ''} placeholder="same as above" onChange={(e) => save({ [k]: (e.target as HTMLInputElement).value.trim() || null } as Partial<Settings>)} />
-          </label>
-        ))}
-        <label class="field">
-          <span>Model for the plan reviewer (empty = the reviewer's model, then the model above)</span>
-          <input class="mono" value={s.model_plan_reviewer ?? ''} placeholder="same as the reviewer" onChange={(e) => save({ model_plan_reviewer: (e.target as HTMLInputElement).value.trim() || null })} />
-          <span class="hint">Lets the independent plan reviewer run on a different model than the planner (e.g. planner on sonnet, plan reviewer on opus).</span>
-        </label>
-        <label class="field">
           <span>Worktree setup timeout (seconds)</span>
           <input type="number" min={5} max={7200} value={s.setup_timeout_s} onChange={(e) => save({ setup_timeout_s: Number((e.target as HTMLInputElement).value) })} />
         </label>
@@ -1250,6 +1278,10 @@ function SettingsView({
         </label>
         <span class="hint">Plan-first default, review rounds, plan review, merge strategy, base branch and board auto-commit live in the project's board/config.yml.</span>
         <PlanReviewSection projects={projects} toast={toast} />
+        <ModelsSection s={s} save={save} projects={projects} toast={toast} />
+        <label class="toggle">
+          <input type="checkbox" checked={s.limits?.auto_resume !== false} onChange={(e) => save({ limits: { auto_resume: (e.target as HTMLInputElement).checked } })} /> Resume automatically when a usage limit resets
+        </label>
         <TerminalSection projects={projects} toast={toast} />
         <CleanupSection projects={projects} toast={toast} />
         <RemoveProjectSection project={project} toast={toast} onRemoved={onRemoved} />

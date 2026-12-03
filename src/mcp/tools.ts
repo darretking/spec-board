@@ -19,6 +19,10 @@ import { PLAN_REVIEW_AREAS, type PlanReviewArea } from '../db/store.js';
 import { baseMarker, listSpecPaths, readSpecFile, SpecPathError, specTitle, toLf } from '../core/spec-files.js';
 import type { EntityId, RequestDoc, TaskDoc } from '../model/types.js';
 import type { McpCaller, SessionCaller, ToolAudience } from './types.js';
+import { MODEL_TIERS, type ModelTier } from '../model/types.js';
+import { escalateOnChangesRequested, type StepResult } from '../core/escalation.js';
+import { tierIndex, tierLabel } from '../agent/models.js';
+import { parseCriteria, verificationProblem, type VerificationSubmission } from '../core/verify.js';
 
 export interface ToolDeps {
   registry: ProjectRegistry;
@@ -85,7 +89,7 @@ interface ToolDef {
   run(ctx: Ctx, args: Record<string, unknown>): Promise<Result> | Result;
 }
 
-const ALL: readonly ToolAudience[] = ['clarifier', 'planner', 'implementer', 'reviewer'];
+const ALL: readonly ToolAudience[] = ['clarifier', 'planner', 'implementer', 'reviewer', 'verifier'];
 const ALL_AND_TERMINAL: readonly ToolAudience[] = [...ALL, 'terminal'];
 /** M6 (A1): the reviewer gets spec_index, read_spec and submit_review only. */
 const WORKERS: readonly ToolAudience[] = ['clarifier', 'planner', 'implementer'];
@@ -173,6 +177,23 @@ function clip(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
+/** M14 (§2.2): a planner tier clamped to models.max_tier (the result text says so). */
+function clampTier(ctx: Ctx, t: ModelTier): { tier: ModelTier; note: string } {
+  const max = ctx.svc.config().models.max_tier;
+  if (tierIndex(t) > tierIndex(max)) return { tier: max, note: ` (${tierLabel(t)} is above this project's max tier: capped at ${tierLabel(max)})` };
+  return { tier: t, note: '' };
+}
+
+/** M14: write the escalation step's status message after the verdict's transaction. */
+function noteStep(ctx: Ctx, entityId: string, step: StepResult | null): void {
+  if (step && step.message) ctx.svc.appendMessage({ entityId, role: 'system', kind: 'status', content: step.content });
+}
+
+/** M14 (§4, D14-14): the confidence bar of plan reviews (0 = off). */
+function confidenceBar(ctx: Ctx): number {
+  return ctx.svc.config().plan_review.min_confidence;
+}
+
 // ------------------------------------------------------------------ tools
 
 const fileShape = z.object({
@@ -205,9 +226,10 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: 'report_status',
+    // M14 (§12): the verifier reports status too (it has no ask_user)
     description: 'Post a short live status line (≤ 140 characters) on your card.',
     shape: { text: z.string().min(1) },
-    audience: WORKERS,
+    audience: [...WORKERS, 'verifier'],
     run: (ctx, a) => {
       const c = assertCurrent(ctx);
       ctx.svc.setStatusLine(c.entityId, String(a.text));
@@ -386,6 +408,8 @@ const TOOLS: ToolDef[] = [
       spec_refs: z.array(z.string()).default([]),
       depends_on: z.array(z.string()).default([]),
       order: z.number().int().min(1).optional(),
+      model: z.enum(MODEL_TIERS).optional().describe('model tier for this task: haiku = small mechanical, sonnet = normal, opus = design-heavy or risky'),
+      model_reason: z.string().max(200).optional().describe('one line: why this tier'),
     },
     audience: ['planner'],
     run: (ctx, a) => {
@@ -407,6 +431,19 @@ const TOOLS: ToolDef[] = [
       const order = a.order as number | undefined;
       if (order !== undefined && order > drafts.length + 1) throw new ToolError(`order must be between 1 and ${drafts.length + 1}.`);
       const td = req.frontmatter.task_defaults;
+      // M14 (§2.2): tiers are required when per-task tiers are on, ignored when off
+      let tier: ModelTier | null = null;
+      let reason: string | null = null;
+      let capNote = '';
+      if (ctx.svc.config().models.per_task) {
+        if (!a.model) throw new ToolError('model is required: give every task a tier (haiku, sonnet or opus) with a one-line model_reason.');
+        const rs = String(a.model_reason ?? '').replace(/[\r\n]+/g, ' ').trim();
+        if (!rs) throw new ToolError('model_reason is required: one line saying why this tier.');
+        const c = clampTier(ctx, a.model as ModelTier);
+        tier = c.tier;
+        capNote = c.note;
+        reason = rs.slice(0, 200);
+      }
       // R2-15d: planner tasks take plan_first and review settings from the request, never lead/start_now.
       const doc = ctx.svc.createTask('agent', {
         request: rid,
@@ -421,8 +458,32 @@ const TOOLS: ToolDef[] = [
         depends_on: deps,
         spec_refs: refs,
         order,
+        model: tier,
+        model_reason: reason,
+        model_set_by: tier ? 'planner' : null,
       });
-      return `Created ${doc.frontmatter.id} (draft): ${doc.frontmatter.title}`;
+      return `Created ${doc.frontmatter.id} (draft): ${doc.frontmatter.title}${tier ? ` · ${tier}${capNote}` : ''}`;
+    },
+  },
+  {
+    name: 'set_task_model',
+    description: "Change one draft task's model tier and its one-line reason (for example to fix a plan reviewer's models finding). Only the model fields change.",
+    shape: {
+      task: z.string().regex(/^TASK-\d+$/),
+      model: z.enum(MODEL_TIERS),
+      model_reason: z.string().min(1).max(200),
+    },
+    audience: ['planner'],
+    run: (ctx, a) => {
+      const { req } = gatePlanner(ctx);
+      const id = String(a.task);
+      const t = ctx.svc.repo.readTask(id);
+      if (!t || t.frontmatter.parent !== req.frontmatter.id || t.frontmatter.status !== 'draft') throw new ToolError(`${id} is not a draft task of ${req.frontmatter.id}.`);
+      // S4: the user's tier choice is final; the planner never overwrites it
+      if (t.frontmatter.model_set_by === 'user') throw new ToolError(`The user set ${id}'s model to ${t.frontmatter.model ?? 'inherit'}; it stays as the user chose.`);
+      const c = clampTier(ctx, a.model as ModelTier);
+      ctx.svc.setDraftTaskModel(id, c.tier, String(a.model_reason));
+      return `${id} now runs on ${c.tier}${c.note}.`;
     },
   },
   {
@@ -509,7 +570,7 @@ const TOOLS: ToolDef[] = [
         else throw new ToolError(`parent must be a REQ- or TASK- id, not "${parent}".`);
         const req = svc.getRequest(rid);
         // review #2: only under an active request; a request being planned gets tasks through create_task
-        if (req.frontmatter.status !== 'active') {
+        if (req.frontmatter.status !== 'active' && req.frontmatter.status !== 'verifying') {
           throw new ToolError(
             `${rid} is ${req.frontmatter.status}; todos can only go under an active request${c.kind === 'session' && c.requestId === rid ? ' (the planner adds tasks to a request being planned with create_task)' : ''}. File it without a parent to make a new request.`,
           );
@@ -579,6 +640,8 @@ const TOOLS: ToolDef[] = [
         .array(z.object({ severity: z.enum(['high', 'medium', 'low']), file: z.string().optional(), line: z.number().int().min(1).optional(), text: z.string().min(1) }))
         .max(MAX_FINDINGS)
         .default([]),
+      confidence: z.number().int().min(0).max(100).optional().describe('plan stage: estimated % likelihood the plan succeeds as written'),
+      confidence_rationale: z.string().max(1000).optional(),
     },
     audience: ['reviewer'],
     entity: 'task',
@@ -594,9 +657,32 @@ const TOOLS: ToolDef[] = [
         ...(f.line ? { line: f.line } : {}),
         text: f.text.trim().slice(0, 2000),
       }));
+      // M14 (§4, D14-13, D14-14): the confidence bar at the plan stage; no score at the changes stage
+      const bar = confidenceBar(ctx);
+      const conf = a.confidence as number | undefined;
+      if (stage === 'changes' && conf !== undefined) throw new ToolError('confidence is only for plan reviews; leave it out at the changes stage.');
+      if (stage === 'plan' && bar > 0 && conf === undefined) throw new ToolError('confidence is required for a plan review: your estimated % likelihood that the plan succeeds as written.');
+      if (stage === 'plan' && bar > 0 && conf !== undefined && conf < bar && a.verdict === 'approve')
+        throw new ToolError(`Your confidence ${conf} is below the bar ${bar}: submit changes_requested with findings that would raise it.`);
+      const belowBar = stage === 'plan' && bar > 0 && conf !== undefined && conf < bar;
       let r;
+      let step: StepResult | null = null;
       try {
-        r = ctx.deps.store.addReview({ projectId: c.projectId, taskId: t.id, stage, verdict: a.verdict as 'approve' | 'changes_requested', summary: String(a.summary).trim().slice(0, 4000), findings, sessionId: c.sessionId });
+        r = ctx.deps.store.addReview({
+          projectId: c.projectId,
+          taskId: t.id,
+          stage,
+          verdict: a.verdict as 'approve' | 'changes_requested',
+          summary: String(a.summary).trim().slice(0, 4000),
+          findings,
+          sessionId: c.sessionId,
+          confidence: stage === 'plan' ? (conf ?? null) : null,
+          belowBar,
+          // M14 (§3.2, R6-1): the escalation step is written in the same unit as the verdict
+          then: (review) => {
+            step = escalateOnChangesRequested(ctx.deps.store, ctx.svc, { entityId: t.id, review });
+          },
+        });
       } catch (e) {
         throw new ToolError(e instanceof Error ? e.message : String(e));
       }
@@ -607,9 +693,10 @@ const TOOLS: ToolDef[] = [
         turnId: turn?.id ?? null,
         role: 'assistant',
         kind: 'review',
-        content: { reviewId: r.review.id, stage, round: r.review.round, rounds: t.review_rounds, verdict: r.review.verdict, summary: r.review.summary, findings },
+        content: { reviewId: r.review.id, stage, round: r.review.round, rounds: t.review_rounds, verdict: r.review.verdict, summary: r.review.summary, findings, ...(stage === 'plan' && conf !== undefined ? { confidence: conf, bar, belowBar, confidenceRationale: String(a.confidence_rationale ?? '').slice(0, 1000) } : {}) },
       });
-      return `Review recorded (round ${r.review.round} of ${t.review_rounds}, ${stage} stage). End your turn now.`;
+      noteStep(ctx, t.id, step);
+      return `Review recorded (round ${r.review.round} of ${t.review_rounds}, ${stage} stage)${belowBar ? ' — below the bar → changes requested' : ''}. End your turn now.`;
     },
   },
   // ---------------------------------------------------------------- M12: request plan reviewer (R12-5)
@@ -632,7 +719,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'submit_plan_review',
     description:
-      'Submit your verdict on the plan: "approve" or "changes_requested", a short summary, and concrete findings (severity high/medium/low; area criteria/tasks/dependencies/spec/scope/risk; optional target: a draft TASK id or a spec path; text). Call it exactly once, then end your turn.',
+      'Submit your verdict on the plan: "approve" or "changes_requested", a short summary, concrete findings (severity high/medium/low; area criteria/tasks/dependencies/spec/scope/risk/models; optional target: a draft TASK id or a spec path; text), and your confidence (0–100) that the plan succeeds as written with a rationale. Call it exactly once, then end your turn.',
     shape: {
       verdict: z.enum(['approve', 'changes_requested']),
       summary: z.string().min(1),
@@ -647,11 +734,22 @@ const TOOLS: ToolDef[] = [
         )
         .max(MAX_FINDINGS)
         .default([]),
+      confidence: z.number().int().min(0).max(100).optional().describe('estimated % likelihood the plan succeeds as written, on the assigned models'),
+      confidence_rationale: z.string().max(1000).optional(),
     },
     audience: ['reviewer'],
     entity: 'request',
     run: (ctx, a) => {
       const c = gatePlanReviewer(ctx, { reading: false });
+      // M14 (§4, D14-14): enforced in the tool — an approval below the bar is never stored
+      const bar = confidenceBar(ctx);
+      const conf = a.confidence as number | undefined;
+      const rationale = String(a.confidence_rationale ?? '').trim();
+      if (bar > 0 && conf === undefined) throw new ToolError('confidence is required: your estimated % likelihood (0–100) that the plan succeeds as written, with a confidence_rationale.');
+      if (bar > 0 && !rationale) throw new ToolError('confidence_rationale is required: say why, and what would raise the number.');
+      if (bar > 0 && conf !== undefined && conf < bar && a.verdict === 'approve') throw new ToolError(`Your confidence ${conf} is below the bar ${bar}: submit changes_requested with findings that would raise it.`);
+      const belowBar = bar > 0 && conf !== undefined && conf < bar;
+      let step: StepResult | null = null;
       const rid = c.entityId;
       const rr = ctx.deps.store.requestRound(c.projectId, rid);
       const findings = ((a.findings as { severity: 'high' | 'medium' | 'low'; area: PlanReviewArea; target?: string; text: string }[]) ?? []).map((f) => ({
@@ -672,6 +770,11 @@ const TOOLS: ToolDef[] = [
           summary: String(a.summary).trim().slice(0, 4000),
           findings,
           sessionId: c.sessionId,
+          confidence: conf ?? null,
+          belowBar,
+          then: (review) => {
+            step = escalateOnChangesRequested(ctx.deps.store, ctx.svc, { entityId: rid, review });
+          },
         });
       } catch (e) {
         throw new ToolError(e instanceof Error ? e.message : String(e));
@@ -684,9 +787,58 @@ const TOOLS: ToolDef[] = [
         turnId: turn?.id ?? null,
         role: 'assistant',
         kind: 'review',
-        content: { reviewId: r.review.id, stage: 'request_plan', round: r.review.round, rounds, revision: rr.revision, verdict: r.review.verdict, summary: r.review.summary, findings },
+        content: { reviewId: r.review.id, stage: 'request_plan', round: r.review.round, rounds, revision: rr.revision, verdict: r.review.verdict, summary: r.review.summary, findings, ...(conf !== undefined ? { confidence: conf, bar, belowBar, confidenceRationale: rationale.slice(0, 1000) } : {}) },
       });
-      return `Plan review recorded (review ${r.review.round} of ${rounds}). End your turn now.`;
+      noteStep(ctx, rid, step);
+      return `Plan review recorded (review ${r.review.round} of ${rounds}${conf !== undefined ? `, confidence ${conf}%` : ''})${belowBar ? ' — below the bar → changes requested' : ''}. End your turn now.`;
+    },
+  },
+  // ---------------------------------------------------------------- M14: verifier (§12)
+  {
+    name: 'submit_verification',
+    description:
+      'Submit the verification verdict once: "pass" or "fail", a summary, one entry per numbered acceptance criterion (index, met/not_met/unverifiable, evidence: file:line, test names, output), and on fail up to 6 small follow-up tasks (title, description, acceptance, model tier, model_reason). Then end your turn.',
+    shape: {
+      verdict: z.enum(['pass', 'fail']),
+      summary: z.string().min(1).max(4000),
+      criteria: z
+        .array(z.object({ index: z.number().int().min(1), status: z.enum(['met', 'not_met', 'unverifiable']), evidence: z.string().min(1).max(2000) }))
+        .min(1)
+        .max(30),
+      followups: z
+        .array(
+          z.object({
+            title: z.string().min(1).max(120),
+            description: z.string().min(1).max(4000),
+            acceptance: z.string().max(4000).default(''),
+            model: z.enum(MODEL_TIERS),
+            model_reason: z.string().min(1).max(200),
+          }),
+        )
+        .max(6)
+        .default([]),
+    },
+    audience: ['verifier'],
+    entity: 'request',
+    run: (ctx, a) => {
+      const c = assertCurrent(ctx);
+      if (c.role !== 'verifier' || !c.entityId.startsWith('REQ-')) throw new ToolError('Only the verifier of a request can do this.');
+      const req = ctx.svc.getRequest(c.entityId);
+      if (req.frontmatter.status !== 'verifying') throw new ToolError(`${c.entityId} is ${req.frontmatter.status}; there is nothing to verify.`);
+      const run = ctx.deps.store.verificationForSession(c.sessionId);
+      if (!run || run.state !== 'reviewing') throw new ToolError('This verification run is not waiting for a verdict; end your turn.');
+      if (run.verdict) throw new ToolError('You already submitted your verdict; end your turn.');
+      const texts = parseCriteria(getSection(req.sections, 'Acceptance criteria'));
+      const sub = a as unknown as VerificationSubmission;
+      const problem = verificationProblem(sub, texts.length, run.results ?? []);
+      if (problem) throw new ToolError(problem);
+      const criteria = [...sub.criteria].sort((x, y) => x.index - y.index).map((x) => ({ index: x.index, text: texts[x.index - 1] ?? '', status: x.status, evidence: x.evidence.trim().slice(0, 2000) }));
+      const followups = (sub.followups ?? []).map((f) => ({ title: oneLine(f.title).slice(0, 120), description: f.description.trim(), acceptance: (f.acceptance ?? '').trim(), model: f.model, model_reason: oneLine(f.model_reason).slice(0, 200) }));
+      const ok = ctx.deps.store.recordVerificationVerdict(run.id, { verdict: sub.verdict, summary: sub.summary.trim(), criteria, followups, sessionId: c.sessionId });
+      if (!ok) throw new ToolError('The verdict could not be recorded (the run changed meanwhile); end your turn.');
+      const turn = ctx.deps.store.runningTurn(c.sessionId);
+      ctx.svc.appendMessage({ entityId: c.entityId, sessionId: c.sessionId, turnId: turn?.id ?? null, role: 'assistant', kind: 'status', content: { text: `Verification verdict: ${sub.verdict} — ${sub.summary.trim().slice(0, 300)}`, verification: { run: run.run, verdict: sub.verdict } } });
+      return `Verification recorded (${sub.verdict}, run ${run.run}). End your turn now.`;
     },
   },
   // ---------------------------------------------------------------- M7: lead tools
@@ -811,7 +963,7 @@ function draftTaskText(t: TaskDoc): string {
   const sec = (h: string) => getSection(t.sections, h)?.trim() ?? '';
   return [
     `### ${f.id} (order ${f.order}): ${f.title}`,
-    `depends_on: ${f.depends_on.join(', ') || 'none'} · spec_refs: ${f.spec_refs.join(', ') || 'none'}`,
+    `depends_on: ${f.depends_on.join(', ') || 'none'} · spec_refs: ${f.spec_refs.join(', ') || 'none'} · model: ${f.model ? `${f.model}${f.model_reason ? ` (${f.model_reason})` : ''}` : 'inherit'}`,
     sec('Description') ? `Description:\n${sec('Description')}` : 'Description: (none)',
     sec('Acceptance criteria') ? `Acceptance criteria:\n${sec('Acceptance criteria')}` : 'Acceptance criteria: (none)',
   ].join('\n');

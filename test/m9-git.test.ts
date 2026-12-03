@@ -182,6 +182,20 @@ describe('A2 Merge', () => {
     expect(r.store.pendingOps(r.pid)).toEqual([]);
   });
 
+  it('a task that changed no files: Merge finishes it as done without a commit (no "nothing to commit" failure)', async () => {
+    const { r, ops, root } = setup({ 'Check only': () => undefined });
+    const tid = await reviewTask(r, 'Check only');
+    const before = gitIn(root, 'rev-parse', 'HEAD');
+    const res = await ops.merge(r.pid, tid);
+    expect(res).toMatchObject({ ok: true, strategy: 'squash', target: 'main' });
+    expect(status(r, tid)).toBe('done');
+    await r.svc.committer.flush();
+    // no squash commit: only board commits may follow the old HEAD
+    expect(gitIn(root, 'log', '--format=%s', `${before}..HEAD`).split('\n').filter((s) => s && !s.startsWith('board:'))).toEqual([]);
+    expect(fs.existsSync(path.join(r.svc.gitDir!, 'SQUASH_MSG'))).toBe(false);
+    expect(r.store.pendingOps(r.pid)).toEqual([]);
+  });
+
   it('merge strategy: a --no-ff merge commit; rebase: linear history and the task branch is never rewritten', async () => {
     const root = baseRepo((rt0) => fs.writeFileSync(path.join(rt0, 'board', 'config.yml'), fs.readFileSync(path.join(rt0, 'board', 'config.yml'), 'utf8').replace(/merge_strategy: \w+/, 'merge_strategy: merge')));
     const { r, ops } = setup({ 'Merge me': (cwd) => fs.writeFileSync(path.join(cwd, 'm.txt'), 'm\n') }, root);

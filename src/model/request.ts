@@ -1,7 +1,7 @@
 import { ModelError, withPath } from './errors.js';
 import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc } from './markdown.js';
 import { REQUEST_SECTIONS, REQUEST_STATUSES } from './types.js';
-import type { Actor, EntityId, RequestDoc, RequestFrontmatter, ReviewStage, TaskDefaults } from './types.js';
+import type { Actor, EntityId, RequestDoc, RequestFrontmatter, RequestVerification, ReviewStage, TaskDefaults } from './types.js';
 
 /** Frontmatter keys in interface order (write order). */
 export const REQUEST_KEYS = [
@@ -18,6 +18,7 @@ export const REQUEST_KEYS = [
   'created_via',
   'terminal_label',
   'task_defaults',
+  'verification',
   'created',
   'updated',
 ] as const satisfies readonly (keyof RequestFrontmatter)[];
@@ -84,6 +85,25 @@ function readTaskDefaults(v: unknown, path?: string): TaskDefaults {
   };
 }
 
+/** M14 (§7): request frontmatter `verification`. */
+function readVerification(v: unknown, path?: string): RequestVerification {
+  const bad = (m: string): never => {
+    throw new ModelError(`field "verification" ${m}`, path);
+  };
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) bad('must be a mapping');
+  const o = v as Record<string, unknown>;
+  if (!['pass', 'fail', 'overridden'].includes(o.result as string)) bad('"result" must be pass, fail or overridden');
+  if (typeof o.run !== 'number' || !Number.isInteger(o.run) || o.run < 0) bad('"run" must be an integer >= 0');
+  if (o.base_commit !== null && o.base_commit !== undefined && typeof o.base_commit !== 'string') bad('"base_commit" must be a string or null');
+  if (typeof o.at !== 'string') bad('"at" must be a string');
+  const out: RequestVerification = { result: o.result as RequestVerification['result'], run: o.run as number, base_commit: (o.base_commit as string | null | undefined) ?? null, at: o.at as string };
+  if (o.reason !== undefined && o.reason !== null) {
+    if (typeof o.reason !== 'string') bad('"reason" must be a string');
+    out.reason = o.reason as string;
+  }
+  return out;
+}
+
 /** Validate/normalize request frontmatter data (throws ModelError with `path`). */
 export function readRequestFrontmatter(data: unknown, path?: string): RequestFrontmatter {
   const f = new FieldReader(data, path);
@@ -107,6 +127,7 @@ export function readRequestFrontmatter(data: unknown, path?: string): RequestFro
   if (f.has('created_via')) fm.created_via = f.oneOf('created_via', ['terminal'] as const);
   if (f.has('terminal_label')) fm.terminal_label = f.string('terminal_label');
   if (f.has('task_defaults')) fm.task_defaults = readTaskDefaults(f.obj.task_defaults, path);
+  if (f.has('verification')) fm.verification = readVerification(f.obj.verification, path);
   return orderKeys({ ...fm, ...f.extras(REQUEST_KEYS) }, REQUEST_KEYS) as unknown as RequestFrontmatter;
 }
 

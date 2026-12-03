@@ -116,7 +116,8 @@ code { font-family: var(--mono); font-size: 12px; }
 .rail-toggle:hover { background: var(--hover); color: var(--text); }
 
 /* ================================================================ header and controls */
-.header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 40px; }
+/* M14 UI fix: .main is a scrolling column flex box; a wrapped header must keep its full height */
+.header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 40px; flex-shrink: 0; }
 .header h1 { margin: 0 6px 0 0; font-size: 18px; line-height: 26px; font-weight: 600; letter-spacing: 0.01em; }
 .summary { font-size: 11.5px; line-height: 16px; color: var(--text-2); }
 
@@ -205,7 +206,7 @@ select.btn { appearance: auto; padding-right: 6px; font-weight: 400; }
 .banner.tone-warning { border-color: var(--amber); background: var(--amber); color: var(--amber-text); }
 .banner.tone-error { border-color: var(--red-bg); background: var(--red-bg); color: var(--red); }
 .banner.tone-success { border-color: var(--tint); background: var(--tint); color: var(--green-text); }
-.banner-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.banner-body { flex: 1 1 220px; min-width: 0; overflow-wrap: break-word; } /* M14: a narrow banner puts its actions below the text */
 .banner-label { font-weight: 600; margin-right: 6px; }
 .banner-text { color: inherit; }
 .banner.tone-info .banner-text { color: var(--text-2); }
@@ -583,8 +584,11 @@ input.mono, textarea.mono { font-family: var(--mono); font-size: 13px; }
 .welcome p { margin: 0; color: var(--text-2); }
 
 /* ================================================================ responsive */
-/* 1024–1279px: the side menu is a 56px icon rail unless expanded; ≥1280px only when collapsed */
-@media (min-width: 1024px) and (max-width: 1279.98px) {
+/* W15: from 1024px the side menu is a 56px icon rail unless the user expanded it (sb.rail) */
+@media (min-width: 1024px) {
+  /* the footer collapses to the repo-state dot (its tooltip carries the branch and the running slots) */
+  .app:not([data-rail='expanded']) .side-footer .foot-row:not(.foot-state) { display: none; }
+  .app:not([data-rail='expanded']) .nav-count.review { min-width: 8px; }
   .app:not([data-rail='expanded']) .sidebar { flex-basis: 56px; width: 56px; padding: 12px 8px; align-items: center; }
   .app:not([data-rail='expanded']) .sidebar .logo-name,
   .app:not([data-rail='expanded']) .sidebar .nav-text,
@@ -603,24 +607,6 @@ input.mono, textarea.mono { font-family: var(--mono); font-size: 13px; }
   .app:not([data-rail='expanded']) .nav-group { margin-top: 8px; }
   .app:not([data-rail='expanded']) .menu { left: 0; }
 }
-@media (min-width: 1280px) {
-  .app[data-rail='collapsed'] .sidebar { flex-basis: 56px; width: 56px; padding: 12px 8px; align-items: center; }
-  .app[data-rail='collapsed'] .sidebar .logo-name,
-  .app[data-rail='collapsed'] .sidebar .nav-text,
-  .app[data-rail='collapsed'] .sidebar .nav-label,
-  .app[data-rail='collapsed'] .sidebar .switcher-text,
-  .app[data-rail='collapsed'] .sidebar .switcher-chev,
-  .app[data-rail='collapsed'] .sidebar .foot-text,
-  .app[data-rail='collapsed'] .sidebar .slots,
-  .app[data-rail='collapsed'] .sidebar .demo-progress span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  .app[data-rail='collapsed'] .sidebar .logo { padding: 0; justify-content: center; }
-  .app[data-rail='collapsed'] .switcher-btn { width: 40px; height: 40px; min-height: 40px; padding: 0; justify-content: center; }
-  .app[data-rail='collapsed'] .switcher-initial { display: inline-flex; font-weight: 600; font-size: 14px; }
-  .app[data-rail='collapsed'] .nav-item, .app[data-rail='collapsed'] .rail-toggle { width: 40px; padding: 0; justify-content: center; }
-  .app[data-rail='collapsed'] .nav-count { position: absolute; top: 2px; right: 0; padding: 0 3px; font-size: 10px; line-height: 14px; }
-  .app[data-rail='collapsed'] .side-footer { padding: 10px 0 4px; align-items: center; }
-}
-
 /* below 1280px the detail panes become overlay drawers */
 @media (max-width: 1279.98px) {
   .dock { position: fixed; right: 0; top: 0; bottom: 0; z-index: 20; box-shadow: var(--elevation); max-width: 100vw; width: min(480px, 100vw); animation: sb-in 160ms ease-out; }
@@ -669,3 +655,65 @@ input.mono, textarea.mono { font-family: var(--mono); font-size: 13px; }
   .btn:active:not(:disabled), .card:active, .pill-needs:active { transform: none; }
   .sidebar { transition: visibility 0s !important; }
 }
+
+/* ================================================================ M14: models, verification, limits */
+.chip.tier { font-variant-numeric: tabular-nums; }
+.chip.tier-haiku { background: var(--tint); color: var(--green-text); }
+.chip.tier-sonnet { background: var(--selected); color: var(--text); }
+.chip.tier-opus { background: var(--amber); color: var(--amber-text); }
+.chip.tier.escalated { background: var(--amber); color: var(--amber-text); }
+.model-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.btn.small { padding: 2px 8px; font-size: 12px; min-height: 24px; }
+.implements-on { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tier-select { min-width: 0; }
+.models-summary { margin: 0 0 4px; }
+.turns-table, .verify-commands, .verify-criteria { width: 100%; border-collapse: collapse; font-size: 12px; }
+.turns-table th, .turns-table td, .verify-commands th, .verify-commands td, .verify-criteria th, .verify-criteria td {
+  text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--divider); vertical-align: top;
+}
+.verify-commands tr.failed td, .verify-criteria tr.failed td { color: var(--red); }
+.output-tail { max-height: 240px; overflow: auto; white-space: pre-wrap; background: var(--side); padding: 6px; margin: 4px 0 0; }
+.followups { display: flex; flex-direction: column; gap: 6px; }
+.followup { align-items: flex-start; }
+.models-settings { display: flex; flex-direction: column; gap: 8px; }
+.tier-map { display: flex; flex-direction: column; gap: 6px; }
+.tier-row { display: grid; grid-template-columns: 72px 1fr; align-items: center; gap: 8px; }
+.role-table { display: flex; flex-direction: column; border-top: 1px solid var(--divider); }
+.role-head, .role-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--divider); align-items: center; }
+.role-head { font-size: 12px; color: var(--text-2); }
+.role-name, .role-preview { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.role-preview .mono { overflow-wrap: anywhere; }
+.quality-project { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--divider); }
+@media (max-width: 640px) {
+  .role-head { display: none; }
+  .role-row { grid-template-columns: 1fr; }
+}
+
+/* ---------------- M14 Addenda D/E: next step, readable activity, collapsible sections */
+.next-step { border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.next-step.needs { background: var(--amber); color: var(--text); border-left: 3px solid var(--amber-rail); }
+.next-step.needs h3 { margin: 0; font-size: 13px; color: var(--amber-text); }
+.next-step.needs h3 span { color: var(--text); }
+.next-step.muted { margin: 0; padding: 4px 0; }
+.plan-summary { white-space: pre-wrap; margin: 0; font-family: var(--sans); font-size: 13px; line-height: 20px; }
+.convo-view { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--text-2); }
+.msg.milestone { font-size: 12px; color: var(--text-2); padding: 2px 0; }
+.activity { font-size: 12px; color: var(--text-2); }
+.activity > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.activity ul { margin: 4px 0 0; padding-left: 22px; }
+.section-collapse > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 500; list-style: none; padding: 4px 0; }
+.section-collapse > summary::-webkit-details-marker { display: none; }
+.section-collapse > summary .chev { transition: transform 0.15s; }
+.section-collapse[open] > summary .chev { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .section-collapse > summary .chev { transition: none; } }
+
+/* W16: nothing in the detail panel may run past its right edge — every block shrinks and wraps */
+.dock { min-width: 0; }
+/* the dock keeps its 480px; its content shrinks to it (the board takes the rest) */
+.dock > *, .convo > *, .next-step > *, .section-collapse > * { min-width: 0; max-width: 100%; }
+.msg, .msg.milestone, .activity, .activity summary, .next-step, .next-step p, .banner-text, .card-title { overflow-wrap: anywhere; white-space: normal; }
+.msg.milestone { word-break: break-word; }
+.activity > summary > *, .model-line > *, .implements-on > * { min-width: 0; }
+.dock pre, .dock .output-tail, .dock .plan-summary { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dock table { table-layout: fixed; width: 100%; }
+.dock td, .dock th { overflow-wrap: anywhere; }

@@ -127,13 +127,97 @@ export function sessionEnv(extra: Record<string, string> = {}, base: NodeJS.Proc
 }
 
 /**
- * The model of a session: model_<role>, else model, else the start option. M12 (§0, R12-5): a
- * request plan review uses model_plan_reviewer → model_reviewer → model.
+ * M14 (D14-2): the model of a session is exactly the start option, resolved by the orchestrator
+ * (src/agent/models.ts). null/absent = no --model (Claude Code's own default).
  */
-export function sessionModel(settings: ClaudeRunnerSettings, o: Pick<StartSessionOptions, 'role' | 'model' | 'planReview'>): string | null | undefined {
-  const s = settings as Record<string, string | null | undefined>;
-  const role = o.planReview ? (s.model_plan_reviewer ?? s.model_reviewer) : s[`model_${o.role}`];
-  return role ?? settings.model ?? o.model;
+export function sessionModel(o: Pick<StartSessionOptions, 'model'>): string | null {
+  return typeof o.model === 'string' && o.model ? o.model : null;
+}
+
+/** M14 (R14-5): SDK assistant error codes that are infrastructure, never the agent's fault. */
+export const INFRA_ERROR_CODES = new Set([
+  'authentication_failed',
+  'oauth_org_not_allowed',
+  'account_on_hold',
+  'verification_required',
+  'billing_error',
+  'rate_limit',
+  'overloaded',
+  'invalid_request',
+  'model_not_found',
+  'server_error',
+  'cloud_credential_error',
+]);
+/** R14-5 fallback, applied only to result.errors[] (never to agent prose). */
+const INFRA_RE = /\b(401|403|429|529|5\d\d)\b|overloaded|rate.?limit|usage limit|ECONN|ETIMEDOUT|ENOTFOUND|network/i;
+
+/**
+ * M14 (R14-5): classify a failed turn. Structured signals first (assistant error code, a rejected
+ * rate_limit_event, no assistant message in the turn, a failed resume); a regex only over
+ * result.errors[].
+ */
+export function classifyTurnError(t: { errorCode?: string | null; rateLimited?: boolean; sawAssistant: boolean; errors?: string[] }): 'infra' | 'agent' {
+  if (t.errorCode && INFRA_ERROR_CODES.has(t.errorCode)) return 'infra';
+  if (t.rateLimited) return 'infra';
+  if (!t.sawAssistant) return 'infra';
+  const errs = (t.errors ?? []).join('\n');
+  if (errs && (INFRA_RE.test(errs) || isAuthError(errs))) return 'infra';
+  return 'agent';
+}
+
+/**
+ * Whether a reported model id satisfies a requested model (an alias such as "sonnet" matches any id
+ * of that family; a full id must match exactly, ignoring a "[1m]"-style suffix).
+ */
+export function modelMatches(reported: string, requested: string): boolean {
+  const r = reported.toLowerCase().replace(/[.*]$/, '');
+  const q = requested.toLowerCase().replace(/[.*]$/, '');
+  if (r === q) return true;
+  if (/^(haiku|sonnet|opus)$/.test(q)) return r.includes(q);
+  return r.startsWith(q) || q.startsWith(r);
+}
+
+/** Per-model usage (R14-10: per-turn deltas against per-model baselines). */
+export interface ModelUsageTotals {
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+function readModelUsage(v: unknown): Record<string, ModelUsageTotals> {
+  const out: Record<string, ModelUsageTotals> = {};
+  if (!v || typeof v !== 'object') return out;
+  for (const [k, raw] of Object.entries(v as Record<string, unknown>)) {
+    const u = (raw ?? {}) as Record<string, unknown>;
+    out[k] = {
+      costUsd: Number(u.costUSD ?? 0) || 0,
+      inputTokens: Number(u.inputTokens ?? 0) || 0,
+      outputTokens: Number(u.outputTokens ?? 0) || 0,
+      cacheReadTokens: Number(u.cacheReadInputTokens ?? 0) || 0,
+      cacheWriteTokens: Number(u.cacheCreationInputTokens ?? 0) || 0,
+    };
+  }
+  return out;
+}
+
+/** cumulative − baseline, per model (a total below its baseline counts from 0, like costBaseline). */
+export function modelUsageDelta(total: Record<string, ModelUsageTotals>, base: Record<string, ModelUsageTotals>): Record<string, ModelUsageTotals> {
+  const out: Record<string, ModelUsageTotals> = {};
+  for (const [k, t] of Object.entries(total)) {
+    const b = base[k];
+    const d = (x: number, y: number | undefined) => (y !== undefined && x >= y ? x - y : x);
+    const r: ModelUsageTotals = {
+      costUsd: Math.round(d(t.costUsd, b?.costUsd) * 1e6) / 1e6,
+      inputTokens: d(t.inputTokens, b?.inputTokens),
+      outputTokens: d(t.outputTokens, b?.outputTokens),
+      cacheReadTokens: d(t.cacheReadTokens, b?.cacheReadTokens),
+      cacheWriteTokens: d(t.cacheWriteTokens, b?.cacheWriteTokens),
+    };
+    if (r.costUsd || r.inputTokens || r.outputTokens || r.cacheReadTokens || r.cacheWriteTokens) out[k] = r;
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ runner
@@ -207,6 +291,14 @@ class ClaudeSession implements AgentSessionHandle {
   private lastPlanWrite: string | null = null;
   private lastPlanPath: string | null = null;
   private costBaseline: number | null = null;
+  /** M14 (R14-10): per-model cumulative baselines */
+  private modelBaseline: Record<string, ModelUsageTotals> = {};
+  /** M14: the model the SDK reported in init */
+  private initModel: string | undefined;
+  /** M14 (R14-5): per-turn error signals */
+  private turnSawAssistant = false;
+  private turnErrorCode: string | undefined;
+  private turnRateLimited = false;
   private stderrTail: string[] = [];
   private childPid: number | undefined;
   private done: Promise<void> = Promise.resolve();
@@ -234,8 +326,12 @@ class ClaudeSession implements AgentSessionHandle {
       planDir: opts.planDir,
       reviewerBashAllow: settings.reviewer_bash_allow ?? DEFAULT_REVIEWER_BASH_ALLOW,
       ...(opts.planReview ? { entityKind: 'request' as const } : {}),
+      ...(opts.role === 'verifier' ? { verifierBashAllow: opts.verifyCommands ?? [] } : {}),
     };
-    if (opts.resumeSessionId) this.costBaseline = opts.priorCostUsd ?? null;
+    if (opts.resumeSessionId) {
+      this.costBaseline = opts.priorCostUsd ?? null;
+      this.modelBaseline = { ...(opts.priorModelUsage ?? {}) };
+    }
     this.pushUser(opts.prompt, opts.promptMessageId);
     this.done = this.run(settings).catch(() => undefined);
   }
@@ -269,7 +365,7 @@ class ClaudeSession implements AgentSessionHandle {
       const d = decide(this.role, this.mode, toolName, input, this.ctx);
       return d.allow ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: d.message };
     };
-    const model = sessionModel(settings, o);
+    const model = sessionModel(o);
     const settingsObj: Record<string, unknown> = { useAutoModeDuringPlan: false };
     if (o.planDir) {
       fs.mkdirSync(o.planDir, { recursive: true });
@@ -293,7 +389,7 @@ class ClaudeSession implements AgentSessionHandle {
         if (this.stderrTail.length > 40) this.stderrTail.splice(0, this.stderrTail.length - 40);
       },
     };
-    if (typeof model === 'string' && model) options.model = model;
+    if (model) options.model = model;
     if (o.resumeSessionId) options.resume = o.resumeSessionId;
     if (o.resumeSessionId && o.forkSession) options.forkSession = true; // R9-1 / R9-14
     if (o.resumeSessionId && o.resumeAtMessageId) options.resumeSessionAt = o.resumeAtMessageId;
@@ -498,11 +594,22 @@ class ClaudeSession implements AgentSessionHandle {
 
   private endTurnError(summary: string): void {
     this.phase = 'between';
-    this.events.push({ type: 'turn_end', summary, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costUsd: null, isError: true, lastMessageId: this.lastAssistantUuid });
+    this.events.push({
+      type: 'turn_end',
+      summary,
+      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costUsd: null,
+      isError: true,
+      lastMessageId: this.lastAssistantUuid,
+      errorKind: 'infra', // R14-5: the process failed, not the agent
+      ...(this.turnErrorCode ? { errorCode: this.turnErrorCode } : {}),
+      ...(this.initModel ? { model: this.initModel } : {}),
+    });
   }
 
   /** Returns true when the session cannot proceed. */
   private onInit(m: Record<string, unknown>): boolean {
+    if (typeof m.model === 'string' && m.model) this.initModel = m.model;
     const servers = (m.mcp_servers as { name: string; status: string }[] | undefined) ?? [];
     const sb = servers.find((s) => s.name === 'specboard');
     if (this.opts.tools?.length && sb && (sb.status === 'failed' || sb.status === 'needs-auth')) {
@@ -517,6 +624,8 @@ class ClaudeSession implements AgentSessionHandle {
   private onAssistant(m: Record<string, unknown>): void {
     if (m.parent_tool_use_id) return; // sub-agent traffic stays inside its Agent tool call
     this.sawAssistant = true;
+    if (!m.error) this.turnSawAssistant = true; // a synthetic API-error message is not agent output (R14-5)
+    if (m.error) this.turnErrorCode = String(m.error);
     const uuid = typeof m.uuid === 'string' ? m.uuid : undefined;
     if (uuid) this.lastAssistantUuid = uuid;
     const uu = (m.user_message_uuids as string[] | undefined) ?? (typeof m.user_message_uuid === 'string' ? [m.user_message_uuid] : []);
@@ -565,6 +674,7 @@ class ClaudeSession implements AgentSessionHandle {
     this.events.push({ type: 'rate_limit', info });
     this.cfg.onRateLimit?.(info);
     if (info.status === 'rejected') {
+      this.turnRateLimited = true;
       const at = typeof info.resetsAt === 'number' ? new Date(info.resetsAt * (info.resetsAt < 1e12 ? 1000 : 1)).toLocaleString() : 'later';
       this.events.push({ type: 'error', message: `Claude usage limit reached; it resets ${at === 'later' ? 'later' : `at ${at}`}.` });
     }
@@ -604,6 +714,17 @@ class ClaudeSession implements AgentSessionHandle {
       costUsd = Math.round(costUsd * 1e6) / 1e6;
       this.costBaseline = total;
     }
+    let modelUsage: Record<string, ModelUsageTotals> | undefined;
+    if (m.modelUsage && typeof m.modelUsage === 'object') {
+      const tot = readModelUsage(m.modelUsage);
+      modelUsage = modelUsageDelta(tot, this.modelBaseline);
+      this.modelBaseline = tot;
+    }
+    const errorKind = isError ? classifyTurnError({ errorCode: this.turnErrorCode, rateLimited: this.turnRateLimited, sawAssistant: this.turnSawAssistant, errors }) : undefined;
+    const errorCode = isError ? this.turnErrorCode : undefined;
+    this.turnSawAssistant = false;
+    this.turnErrorCode = undefined;
+    this.turnRateLimited = false;
     let summary: string;
     if (isError) {
       const resText = typeof m.result === 'string' ? m.result : '';
@@ -620,7 +741,19 @@ class ClaudeSession implements AgentSessionHandle {
       this.lastAssistantUuid = undefined;
       this.planEmitted.clear();
     } else this.phase = 'between';
-    this.events.push({ type: 'turn_end', summary, usage, costUsd, isError, lastMessageId, ...(continues ? { continues: true } : {}) });
+    this.events.push({
+      type: 'turn_end',
+      summary,
+      usage,
+      costUsd,
+      isError,
+      lastMessageId,
+      ...(continues ? { continues: true } : {}),
+      ...(this.initModel ? { model: this.initModel } : {}),
+      ...(errorKind ? { errorKind } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      ...(modelUsage ? { modelUsage } : {}),
+    });
     return false;
   }
 

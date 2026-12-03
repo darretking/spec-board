@@ -121,7 +121,7 @@ describe('ClaudeAgentRunner options', () => {
   it('implementer edit session: preset prompt + append, project settings, default mode, hook + canUseTool, scrubbed env', async () => {
     process.env.SPECBOARD_SECRET_TEST = 'x';
     process.env.CLAUDECODE = '1';
-    const { q, cwd, home } = make({ resumeSessionId: 'old', resumeAtMessageId: 'asst-9', resumeDropsTurn: 'u-1' }, { settings: { model: 'claude-x', model_implementer: 'claude-impl' } });
+    const { q, cwd, home } = make({ resumeSessionId: 'old', resumeAtMessageId: 'asst-9', resumeDropsTurn: 'u-1', model: 'claude-impl' }, { settings: { model: 'claude-x', model_implementer: 'other' } });
     const o = (await q()).options;
     delete process.env.SPECBOARD_SECRET_TEST;
     delete process.env.CLAUDECODE;
@@ -177,12 +177,10 @@ describe('ClaudeAgentRunner options', () => {
     expect(r).toMatchObject({ behavior: 'allow' });
   });
 
-  it('M12 §0: a request plan review uses model_plan_reviewer → model_reviewer → model', () => {
-    expect(sessionModel({ model: 'sonnet', model_reviewer: 'opus', model_plan_reviewer: 'haiku' }, { role: 'reviewer', planReview: true })).toBe('haiku');
-    expect(sessionModel({ model: 'sonnet', model_reviewer: 'opus' }, { role: 'reviewer', planReview: true })).toBe('opus');
-    expect(sessionModel({ model: 'sonnet' }, { role: 'reviewer', planReview: true })).toBe('sonnet');
-    expect(sessionModel({ model: 'sonnet', model_plan_reviewer: 'haiku', model_planner: 'opus' }, { role: 'planner' })).toBe('opus');
-    expect(sessionModel({ model: 'sonnet', model_plan_reviewer: 'haiku' }, { role: 'reviewer' })).toBe('sonnet');
+  it('M14 (D14-2): the runner uses opts.model exactly as given; null/absent = no --model', () => {
+    expect(sessionModel({ model: 'haiku' })).toBe('haiku');
+    expect(sessionModel({ model: null })).toBeNull();
+    expect(sessionModel({})).toBeNull();
   });
 
   it('env strips SPECBOARD_* and inherited Claude Code session variables, keeps auth/provider ones, disables background tasks (review #6, #7)', () => {

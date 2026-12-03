@@ -362,13 +362,22 @@ export class TaskGitOps {
         const msgFile = tmpFile('sb-merge-msg', '.txt');
         fs.writeFileSync(msgFile, `${tid}: ${fm.title}\n\n${summary ? `${summary}\n\n` : ''}${TASK_TRAILER}: ${tid}\n`);
         try {
-          let commit: string;
+          let commit: string | null;
+          // The branch has no commits the target lacks: nothing to merge with any strategy.
+          if ((await g(top, ['merge-base', '--is-ancestor', pre.sha, target])).code === 0) return { commit: null, opId };
           if (strategy === 'squash') {
             const m = await g(top, [...ident, 'merge', '--squash', pre.sha]);
             if (m.code !== 0) {
               const files = await this.unmerged(top);
               await this.abortSquash(top, gitDir, svc.root);
               throw this.conflict(files, m, target);
+            }
+            // The task changed no files (e.g. a check task whose result is a summary and spec
+            // proposals): there is nothing to commit. Clear the squash state and finish without a
+            // commit instead of failing with "nothing to commit".
+            if ((await g(top, ['diff', '--cached', '--quiet'])).code === 0) {
+              await this.abortSquash(top, gitDir, svc.root);
+              return { commit: null, opId };
             }
             const cm = await g(top, [...ident, 'commit', '-q', '-F', msgFile]);
             if (cm.code !== 0) {
@@ -417,8 +426,15 @@ export class TaskGitOps {
     this.o.store.recordMerge({ projectId: pid, taskId: tid, strategy, mergedSha: pre.sha, resultSha: res.commit, target });
     this.finishMerged(svc, tid, target, res.opId);
     notes.push(...(await this.cleanupAfterMerge(svc, tid, pre.sha)));
-    this.note(svc, tid, `Merged into ${target} (${strategy}, ${short(res.commit)}).${notes.length ? ` ${notes.join(' ')}` : ''}`);
-    return { ok: true, strategy, commit: res.commit, target, notes };
+    this.note(
+      svc,
+      tid,
+      `${res.commit ? `Merged into ${target} (${strategy}, ${short(res.commit)}).` : `Done: no file changes to merge into ${target}.`}${notes.length ? ` ${notes.join(' ')}` : ''}`,
+    );
+    // no commit was made: report the branch tip. The target already contains it when the branch had
+    // no commits of its own; after a squash whose changes cancel out it is NOT on the target (only
+    // its net-empty content is) — the sha only identifies what was "merged".
+    return { ok: true, strategy, commit: res.commit ?? pre.sha, target, notes };
   }
 
   /** Fire `merged` (user, into = target) and drop the pending op; deferred when the checkout moved. */

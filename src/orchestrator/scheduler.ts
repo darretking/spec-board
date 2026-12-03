@@ -298,6 +298,9 @@ export class Scheduler {
   tick(): void {
     const now = this.now();
     const { store } = this.o;
+    // M14 Addendum A (A-2): schedules wait while Specboard is paused by a usage limit
+    const pause = store.getLimitPause();
+    if (pause && !pause.opusOnly) return;
     for (const s of store.schedules()) {
       if (!s.enabled || new Date(s.nextRunAt).getTime() > now.getTime()) continue;
       let svc: ProjectService;
@@ -358,6 +361,8 @@ export class Scheduler {
       const t = s.template;
       const req = svc.repo.readRequest(t.request);
       const status = req?.frontmatter.status;
+      // M14 (S5): a run waits while its request is being verified (it would end the verification)
+      if (status === 'verifying') continue;
       // R6-3: done requests take new runs; only a cancelled (or missing / not yet active) request pauses
       if (!req || (status !== 'active' && status !== 'done')) {
         const why = !req ? `request ${t.request} no longer exists` : `request ${t.request} is ${status}`;

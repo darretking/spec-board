@@ -1,6 +1,6 @@
 // API client. Same-origin; the auth cookie is sent automatically.
 import type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView } from '../../src/core/project-service';
-import type { MessageView, Settings, TurnRow, ReviewRow, ScheduleRunRow } from '../../src/db/store';
+import type { MessageView, Settings, TurnRow, ReviewRow, ScheduleRunRow, VerificationRow, LimitPauseRow } from '../../src/db/store';
 import type { ScheduleView } from '../../src/orchestrator/scheduler';
 import type { RequestUsage, UsageReport } from '../../src/core/usage';
 import type { SeqEvent } from '../../src/server/events';
@@ -17,7 +17,16 @@ export type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView
 export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
 export type { ReviewRow, ScheduleView, ScheduleRunRow, UsageReport, RequestUsage };
 export type { ChangesView, MergeResult, PrInfo, StaleWorktree, FileChange, OutsideView, AdoptedView };
-export type { DemoInstallResult, RemovalPlan, RemovalSummary };
+export type { DemoInstallResult, RemovalPlan, RemovalSummary, VerificationRow, LimitPauseRow };
+export type ModelTier = 'haiku' | 'sonnet' | 'opus';
+/** M14 (§13): PATCH /api/projects/:pid model and quality keys */
+export interface QualityPatch {
+  planReview?: { rounds?: number; tasks?: boolean; minConfidence?: number };
+  models?: { perTask?: boolean; default?: ModelTier | null; maxTier?: ModelTier };
+  escalation?: { onError?: boolean; afterChangesRequested?: number };
+  verify?: { enabled?: boolean; commands?: string[]; commandTimeoutS?: number };
+  auto?: { confirmPlans?: boolean; confirmUnreviewedPlans?: boolean };
+}
 
 /** M6 (A2): what the Review tab shows. */
 export interface ReviewState {
@@ -116,7 +125,7 @@ export const api = {
   removalPlan: (pid: string) => call<RemovalPlan>('GET', `/api/projects/${pid}/removal`),
   removeProject: (pid: string, body: { deleteFolder: boolean; forceFolder?: boolean; discardDirtyWorktrees?: boolean }) => call<RemovalSummary>('DELETE', `/api/projects/${pid}`, body),
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
-  patchProject: (pid: string, patch: { autoPickup?: boolean; planReview?: { rounds?: number; tasks?: boolean } }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
+  patchProject: (pid: string, patch: { autoPickup?: boolean } & QualityPatch) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
   board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),
   createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput, repeat?: RepeatInput) =>
     call<RequestView & { schedule?: ScheduleView }>('POST', `/api/projects/${pid}/requests`, { text, taskDefaults, repeat }),
@@ -124,7 +133,7 @@ export const api = {
     call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/events`, { event }),
   createTask: (
     pid: string,
-    body: { request: string; title: string; description?: string; planFirst?: boolean; lead?: boolean; reviewRounds?: number; reviewAt?: ReviewStage[]; startNow?: boolean },
+    body: { request: string; title: string; description?: string; planFirst?: boolean; lead?: boolean; reviewRounds?: number; reviewAt?: ReviewStage[]; startNow?: boolean; model?: ModelTier | null },
   ) => call<TaskView>('POST', `/api/projects/${pid}/tasks`, body),
   patchTask: (pid: string, tid: string, body: Record<string, unknown>) => call<TaskView>('PATCH', `/api/projects/${pid}/tasks/${tid}`, body),
   deleteTask: (pid: string, tid: string) => call<void>('DELETE', `/api/projects/${pid}/tasks/${tid}`),
@@ -148,7 +157,18 @@ export const api = {
   undoTurn: (pid: string, tid: string) =>
     call<{ ok: true; turnId: number; resetTo: string; rewind: 'resume_at' | 'recap' }>('POST', `/api/projects/${pid}/tasks/${tid}/undo-turn`, {}),
   retrySetup: (pid: string, tid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/retry-setup`, {}),
-  restartSession: (pid: string, tid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/restart`, {}),
+  restartSession: (pid: string, tid: string, escalate = true) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/restart`, escalate ? {} : { escalate: false }),
+  // ---- M14: models, escalation, verification, usage-limit pause
+  setTaskModel: (pid: string, tid: string, tier: ModelTier | null) => call<TaskView>('POST', `/api/projects/${pid}/tasks/${tid}/model`, { tier }),
+  resetEscalation: (pid: string, tid: string) => call<{ level: 0 }>('POST', `/api/projects/${pid}/tasks/${tid}/escalation/reset`, {}),
+  verification: (pid: string, rid: string) => call<{ state: string; runs: VerificationRow[] }>('GET', `/api/projects/${pid}/requests/${rid}/verification`),
+  retryVerification: (pid: string, rid: string) => call<{ ok: true; run: number }>('POST', `/api/projects/${pid}/requests/${rid}/verification/retry`, {}),
+  overrideVerification: (pid: string, rid: string, reason: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/verification/override`, { reason }),
+  createFollowups: (pid: string, rid: string, run: number, indexes: number[]) =>
+    call<{ created: string[] }>('POST', `/api/projects/${pid}/requests/${rid}/verification/followups`, { run, items: indexes.map((index) => ({ index })) }),
+  limits: () => call<{ pause: LimitPauseRow | null; autoResume: boolean }>('GET', '/api/limits'),
+  resumeLimit: () => call<{ ok: true; resumed: string | null }>('POST', '/api/limits/resume', {}),
+  holdLimit: (hold: boolean) => call<{ ok: true }>('POST', '/api/limits/hold', { hold }),
   /** M5: request sessions — reply box, Stop, Retry */
   requestMessage: (pid: string, rid: string, text: string) =>
     call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/requests/${rid}/messages`, { text }),
@@ -168,7 +188,8 @@ export const api = {
   specFile: (pid: string, path: string) => call<SpecFileView>('GET', `/api/projects/${pid}/spec/file?path=${encodeURIComponent(path)}`),
   proposals: (pid: string, status: ProposalStatusFilter) => call<ProposalSummary[]>('GET', `/api/projects/${pid}/proposals?status=${status}`),
   proposal: (pid: string, id: string) => call<ProposalDetail>('GET', `/api/projects/${pid}/proposals/${id}`),
-  acceptProposal: (pid: string, id: string, force: string[] = []) => call<{ ok: true; commit: string | null }>('POST', `/api/projects/${pid}/proposals/${id}/accept`, { force }),
+  acceptProposal: (pid: string, id: string, force: string[] = [], acknowledgeBelowBar = false) =>
+    call<{ ok: true; commit: string | null }>('POST', `/api/projects/${pid}/proposals/${id}/accept`, acknowledgeBelowBar ? { force, acknowledgeBelowBar } : { force }),
   rejectProposal: (pid: string, id: string, reason: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/proposals/${id}/reject`, { reason }),
   changelog: (pid: string) => call<{ entries: ChangelogEntry[] }>('GET', `/api/projects/${pid}/changelog`),
   settings: () => call<Settings>('GET', '/api/settings'),

@@ -34,9 +34,9 @@ describe('fake flow over HTTP', () => {
     const pid = proj.data.id as string;
     expect((await call('GET', '/api/projects')).data.map((p: { id: string }) => p.id)).toEqual([pid]);
     // M12: init turns plan review on (R12-9); this flow predates it — turn it off per project
-    expect((await call('GET', `/api/projects/${pid}/board`)).data.config.plan_review).toEqual({ rounds: 2, tasks: true });
+    expect((await call('GET', `/api/projects/${pid}/board`)).data.config.plan_review).toMatchObject({ rounds: 2, tasks: true });
     expect((await call('PATCH', `/api/projects/${pid}`, { planReview: { rounds: 0, tasks: false } })).status).toBe(200);
-    expect((await call('GET', `/api/projects/${pid}/board`)).data.config.plan_review).toEqual({ rounds: 0, tasks: false });
+    expect((await call('GET', `/api/projects/${pid}/board`)).data.config.plan_review).toMatchObject({ rounds: 0, tasks: false });
     expect((await call('PATCH', `/api/projects/${pid}`, { planReview: { rounds: 9 } })).status).toBe(400);
 
     const req = await call('POST', `/api/projects/${pid}/requests`, { text: 'Add a health endpoint\nIt should return ok.' });

@@ -1,7 +1,7 @@
 // SQLite runtime state (m2-contracts §2). node:sqlite DatabaseSync; no ORM.
 import { DatabaseSync } from 'node:sqlite';
 
-const MIGRATIONS: string[] = [
+export const MIGRATIONS: string[] = [
   // 1: initial schema
   `
   CREATE TABLE projects (
@@ -344,6 +344,69 @@ const MIGRATIONS: string[] = [
     created_by_specboard INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
+  `,
+  // 12: M14 model tiers (§1, §7), escalation, the plan confidence bar (§4), request verification (§5).
+  //     turns.model_usage (R14-10): the turn's per-model usage deltas, JSON.
+  `
+  ALTER TABLE sessions ADD COLUMN model TEXT;
+  ALTER TABLE sessions ADD COLUMN model_tier TEXT;
+  ALTER TABLE sessions ADD COLUMN model_source TEXT;
+  ALTER TABLE sessions ADD COLUMN escalation_level INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE turns ADD COLUMN model TEXT;
+  ALTER TABLE turns ADD COLUMN model_usage TEXT;
+  ALTER TABLE reviews ADD COLUMN confidence INTEGER;
+  ALTER TABLE reviews ADD COLUMN below_bar INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE model_escalations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    from_tier TEXT,
+    to_tier TEXT,
+    reason TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'applied',
+    detail TEXT,
+    session_id TEXT,
+    plan_epoch INTEGER,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX model_escalations_entity ON model_escalations(project_id, entity_id, id);
+  CREATE TABLE verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    run INTEGER NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL,
+    base_commit TEXT,
+    worktree TEXT,
+    commands TEXT NOT NULL DEFAULT '[]',
+    results TEXT,
+    verdict TEXT,
+    summary TEXT,
+    criteria TEXT,
+    followups TEXT,
+    session_id TEXT,
+    decided_by TEXT,
+    override_reason TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_id, request_id, run)
+  );
+  CREATE TABLE limit_pause (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    window TEXT,
+    opus_only INTEGER NOT NULL DEFAULT 0,
+    resets_at TEXT NOT NULL,
+    estimated INTEGER NOT NULL DEFAULT 0,
+    probe_session TEXT,
+    hold INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE sessions ADD COLUMN limit_wait_at TEXT;
   `,
 ];
 

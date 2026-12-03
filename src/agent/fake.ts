@@ -45,8 +45,44 @@ export interface FakeRunnerOptions {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function defaultScript(ctx: FakeTurnContext): AgentEvent[] {
+/**
+ * M14 (smoke runs with --fake): the default verifier reads the prompt — criteria count and whether
+ * a binding command failed — and submits a matching verdict (fail with one follow-up).
+ */
+export function fakeVerifierSteps(prompt: string): FakeStep[] {
+  const n = Number(/\((\d+) numbered acceptance criteria\)/.exec(prompt)?.[1] ?? '1') || 1;
+  const failed = /, binding\)[^\n]*— (FAILED|TIMED OUT)/.test(prompt);
+  const criteria = Array.from({ length: n }, (_, i) => ({
+    index: i + 1,
+    status: failed && i === 0 ? 'not_met' : 'met',
+    evidence: failed && i === 0 ? 'The configured test command failed (see its output).' : 'Covered by the passing test run (fake verifier).',
+  }));
+  return [
+    { type: 'text', text: failed ? 'A binding test command failed; the request is not verified.' : 'Every criterion has evidence; the tests pass.' },
+    {
+      type: 'call_tool',
+      name: 'submit_verification',
+      args: {
+        verdict: failed ? 'fail' : 'pass',
+        summary: failed ? 'The configured tests fail on the base branch.' : 'All acceptance criteria are met on the base branch.',
+        criteria,
+        followups: failed ? [{ title: 'Make the failing test pass', description: 'Fix the code so the configured verify command passes.', acceptance: 'The verify command exits 0.', model: 'sonnet', model_reason: 'A normal bug fix.' }] : [],
+      },
+    },
+  ];
+}
+
+const FAKE_FAILED = new Set<string>();
+
+function defaultScript(ctx: FakeTurnContext): FakeStep[] {
   const { opts, mode, inputs } = ctx;
+  if (opts.role === 'verifier') return fakeVerifierSteps(opts.prompt);
+  // smoke runs: a message containing [fake-fail] makes the turn fail as the agent's error (M14 escalation)
+  const fail = inputs.find((i) => i.includes('[fake-fail]') && !FAKE_FAILED.has(i));
+  if (fail) {
+    FAKE_FAILED.add(fail); // once per message: the Retry then succeeds
+    return [{ type: 'error', message: 'Fake failure requested ([fake-fail]).' }];
+  }
   const ev: AgentEvent[] = [];
   const echo = inputs.filter((i) => i !== opts.prompt);
   if (echo.length) ev.push({ type: 'text', text: `Noted: ${echo.join(' / ')}` });
@@ -121,6 +157,8 @@ class FakeSession implements AgentSessionHandle {
           usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
           costUsd: 0.001,
           isError: true,
+          errorKind: 'agent',
+          ...(this.opts.model ? { model: this.opts.model } : {}),
         });
         break;
       }
@@ -144,6 +182,7 @@ class FakeSession implements AgentSessionHandle {
         costUsd: 0.02,
         isError: false,
         lastMessageId: `msg_${this.turn}`,
+        model: this.opts.model ?? 'fake',
       });
     }
     this.running = false;

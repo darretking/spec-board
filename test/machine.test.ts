@@ -207,7 +207,9 @@ function expectTask(c: TaskContext, e: TaskEvent): Exp<TaskStatus> {
 function oDerive(cur: RequestStatus, tasks: TaskStatus[]): RequestStatus {
   if (cur === 'cancelled') return 'cancelled';
   const closed = tasks.every((t) => t === 'done' || t === 'abandoned');
-  return closed && tasks.includes('done') ? 'done' : 'active';
+  if (!(closed && tasks.includes('done'))) return 'active';
+  // M14 (§10): a verifying request stays verifying; verify is off in this oracle's contexts
+  return cur === 'verifying' ? 'verifying' : 'done';
 }
 
 function expectRequest(c: RequestContext, e: RequestEvent): Exp<RequestStatus> {
@@ -235,9 +237,13 @@ function expectRequest(c: RequestContext, e: RequestEvent): Exp<RequestStatus> {
     case 'reject_proposal':
       return gate(s === 'proposed', ['user'], a, () => !blank(e.reason), () => 'clarifying');
     case 'tasks_changed':
-      return gate(['active', 'done', 'cancelled'].includes(s), ['system'], a, () => true, () => oDerive(s, c.taskStatuses));
+      return gate(['active', 'verifying', 'done', 'cancelled'].includes(s), ['system'], a, () => true, () => oDerive(s, c.taskStatuses));
     case 'cancel':
-      return gate(['intake', 'clarifying', 'proposed', 'active', 'cancelled'].includes(s), ['user'], a, () => true, () => 'cancelled');
+      return gate(['intake', 'clarifying', 'proposed', 'active', 'verifying', 'cancelled'].includes(s), ['user'], a, () => true, () => 'cancelled');
+    case 'verification_passed':
+      return gate(s === 'verifying', ['system'], a, () => true, () => 'done');
+    case 'override_verification':
+      return gate(s === 'verifying', ['user'], a, () => !blank(e.reason), () => 'done');
   }
 }
 

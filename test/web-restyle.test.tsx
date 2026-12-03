@@ -487,3 +487,39 @@ describe('review fix 4: tab dots are announced through text, not aria-label on a
     expect(dot.hasAttribute('aria-label')).toBe(false);
   });
 });
+
+describe('W15: the icon rail is the default at every width from 1024px', () => {
+  it('starts as the rail (nothing stored), Expand opens the full menu and is remembered in sb.rail; the footer collapses to the state dot', async () => {
+    try {
+      localStorage.removeItem('sb.rail');
+    } catch {
+      /* none */
+    }
+    const p = proj('p', 'Proj');
+    vi.stubGlobal('matchMedia', (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} })); // 1440px: no drawer
+    vi.stubGlobal('fetch', async (url: string, init: { method?: string } = {}) => {
+      const k = `${init.method ?? 'GET'} ${url}`;
+      let data: unknown = {};
+      if (k === 'GET /api/projects') data = [p];
+      else if (k === 'GET /api/settings') data = { notifications: false };
+      else if (k.startsWith('GET /api/projects/p/board'))
+        data = { project: p, config: { base_branch: 'main' }, repoState: { state: 'ok', branch: 'main' }, baseBehind: [], requests: [], tasks: [], proposals: [], needsYou: [], questions: [], agents: { running: 1, max: 3 }, generatedAt: '' };
+      else if (k.startsWith('GET /api/projects/p/outside')) data = { sessions: [], adopted: [] };
+      return { ok: true, status: 200, json: async () => data } as unknown as Response;
+    });
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const { App } = await import('../web/src/App');
+    const { container } = render(<App />);
+    await screen.findByText('Watching repo');
+    const toggle = screen.getByRole('button', { name: 'Expand menu' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('.foot-state')!.getAttribute('title')).toMatch(/Branch: main/);
+    expect(screen.getByRole('button', { name: 'Board' }).getAttribute('title')).toBe('Board');
+    fireEvent.click(toggle);
+    expect(screen.getByRole('button', { name: 'Collapse menu' }).getAttribute('aria-expanded')).toBe('true');
+    expect(localStorage.getItem('sb.rail')).toBe('expanded');
+    const css = fs.readFileSync(path.join(__dirname, '..', 'web', 'src', 'styles.css'), 'utf8');
+    expect(css).toMatch(/@media \(min-width: 1024px\) \{\n[^@]*\.app:not\(\[data-rail='expanded'\]\) \.sidebar \{ flex-basis: 56px/);
+    expect(css).not.toMatch(/and \(max-width: 1279\.98px\) \{\n\s*\.app:not\(\[data-rail='expanded'\]\) \.sidebar/);
+  });
+});

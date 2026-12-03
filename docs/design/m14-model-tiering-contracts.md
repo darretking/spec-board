@@ -52,7 +52,7 @@ Today a per-task model would lose to `model_implementer`. This change fixes that
 | 1 | Task tier `model` | task frontmatter | implementer of that task, only when `models.per_task` is true |
 | 2 | Project role override `models.roles.<role>` (a tier) | `board/config.yml` | that role |
 | 3 | Global role override `model_<role>` (a model id) | Settings | that role |
-| 4 | Built-in role default: `plan_reviewer → opus`, nothing for other roles | code | that role |
+| 4 | Built-in role default (the Settings "Suggested" model; amended by W17): `clarifier → sonnet`, `planner → opus`, `plan_reviewer → opus`, `implementer → sonnet` (when the task has no tier), `reviewer → sonnet`, `verifier → sonnet`. Clamped by `max_tier`. Because every role has one, layers 5–7 apply only to sessions outside the role table | code | that role |
 | 5 | Project default `models.default` (a tier) | `board/config.yml` | all roles |
 | 6 | Global default `model` (a model id). Darret's install uses `sonnet` | Settings | all roles |
 | 7 | Claude Code's own default (no `--model`) | — | — |
@@ -877,3 +877,118 @@ Live runs 1, 3 and 4 use Haiku and Sonnet. Run 2 needs Opus once.
   - Classifier fixtures from structured SDK errors, and agent prose containing "403" or "529".
   - A scheduled run on a done request does not verify.
   - A policy test for the verifier role.
+
+## Addendum A — usage-limit pause and automatic resume (binding)
+
+Added at the user's request: work must continue by itself when the Claude usage window resets.
+
+- **A-1 Detection.** A `rate_limit_event` with status `rejected`, or a turn classified as infra `rate_limit` (R14-5), creates one global **limit pause**. Store it in a DB row: window, `resetsAt` (from the event; if missing, now + 30 min, re-probed), `createdAt`. A newer event updates the pause; it never shortens it unless the server says the window has reset.
+- **A-2 While paused.** The orchestrator launches nothing: no queue pump, Auto pickup, schedules, reviews or verifications. Explicit user actions are still allowed, after a confirm that says the limit is in effect. The interrupted turn is not an error: the session is marked `waiting_limit`, with status line "Paused — usage limit; resumes at 15:00". No needs-you error is raised, no escalation (R14-5 already says infra never escalates), and no failure count.
+- **A-3 Resume.** At `resetsAt` + 2 min, the waiting sessions are re-enqueued in their original order as `resume` with "The usage limit has reset — continue where you left off." They resume the same session id and model. Then the normal queue continues. A timer plus the recovery sweep on server start handle a pause that expired while the server was down or the machine slept. Respect max agents.
+- **A-4 Probe.** If the first resumed turn is rejected again, the pause is extended (new `resetsAt`, or +30 min) and only that one session was spent. Never resume all waiting sessions until one turn has succeeded.
+- **A-5 Weekly / Opus window.** If the rejected window is the weekly Opus window (or `model_not_found`/billing per R14-5), the pause applies only to Opus launches. With "Retry on Sonnet" (R14-11), waiting Opus sessions can be moved down by the user. Never downgrade automatically.
+- **A-6 Setting.** `limits.auto_resume` (global, default true). When false, a limit still pauses launching, but sessions wait for the user ("Resume now").
+- **A-7 UI.**
+  - A board banner (Warning, amber): "Claude usage limit reached — Specboard paused. Work resumes automatically at 15:00 (in 2h 14m)." It has two actions: **Resume now** and **Don't auto-resume**.
+  - Affected cards show "Paused · resumes 15:00".
+  - The Usage view shows the pause.
+  - A browser notification fires when work resumes (if notifications are on).
+- **A-8 Tests.**
+  - A pause stops pump, pickup and schedules.
+  - The resume fires at `resetsAt` with fake timers.
+  - A pause that expired while the server was down resumes on start.
+  - A re-rejected probe extends the pause and resumes only one session.
+  - A weekly Opus window pauses only Opus launches.
+  - `auto_resume: false` waits for the user.
+  - Interrupted sessions are not errors and do not escalate.
+
+## Addendum B — Auto confirms reviewed task plans (binding)
+
+The user's request: with Auto on, a task's plan should not wait for the user.
+
+- **B-1 Rule.** When the project's Auto toggle is on and `auto.confirm_plans` is true (default **true**), Specboard confirms a task plan by itself as soon as the task's plan review returns **approved**, at or above `min_confidence` (M14 §bar). The event is `confirm_plan`, with actor `auto`. Implementation continues in the same session, exactly as after a user confirm (orchestrator path at "After a successful confirm_plan").
+- **B-2 Still waits for the user** (normal needs-you):
+  - the plan review requested changes or was flagged below the bar;
+  - no plan review ran (`plan_review.tasks: false` or `rounds: 0`), unless `auto.confirm_unreviewed_plans: true` (default false);
+  - the planner asked the user a question;
+  - the task was created from the terminal or MCP (`created_via` terminal; terminal todos always plan first and wait);
+  - Auto was switched off before the review finished;
+  - a usage-limit pause is in effect (Addendum A): confirm after the resume.
+- **B-3 Unchanged.** Accepting a request's plan and spec proposal, Merge and Open PR stay manual. Auto never accepts proposals or merges.
+- **B-4 State machine.** `confirm_plan` gains actor `auto`: `who: ['user','auto']`. It is allowed only through the orchestrator's guarded path (B-1/B-2 checks inside the project's serial unit). The HTTP API still accepts it only from the user.
+- **B-5 Visibility.**
+  - Add a conversation and timeline row: "Plan confirmed automatically — Auto is on and the plan review approved it (confidence 94%)."
+  - The task keeps its Plan tab.
+  - The Auto toggle tooltip reads: "Auto starts planned tasks and confirms task plans the AI plan review approved. You still accept requests and merge."
+  - Settings → Board gets the `auto.confirm_plans` switch (and the unreviewed switch), with a short explanation.
+- **B-6 Tests.**
+  - Auto on plus an approved review: the task proceeds to in_progress without user input, and the row is written.
+  - Changes requested, below the bar, no review, a terminal-created task, or Auto turned off mid-review: each waits for the user.
+  - The HTTP API rejects `confirm_plan` with actor auto.
+  - `auto.confirm_plans: false` keeps today's behaviour.
+
+
+## Addendum C — withdrawn
+
+Auto-accepting request plans and spec proposals was proposed and withdrawn by the user. B-3 stands: accepting a request's plan and spec proposal, Merge and Open PR always stay with the user.
+
+## Addendum D — readable agent activity in the Conversation tab (binding)
+
+User feedback: the raw tool log (Glob/Read paths, `mcp__specboard__…` names, `node_modules` search results) is noise.
+
+- **D-1 Group exploration.** Consecutive read-only tool calls (Glob, Grep, Read, LS, WebFetch and similar) between two agent messages render as ONE collapsed row with a 16px icon, e.g. "Looked at 4 files · 3 searches (1 failed)". It is a native `<details>`; expanding it shows one line per call: the tool, its target shortened relative to the repo root, and ok or failed. Result bodies are shown only on a second expand, at most 20 lines. Failed calls in the group show an amber "1 failed" in the summary.
+- **D-2 Specboard's own tools as sentences.** Calls to the in-process Specboard MCP tools render as plain timeline rows, not tool calls. Examples:
+  - record_clarification: "Round 1: 60% sure (needs 90%) — asking more questions"
+  - ask_user: "Asked you 3 questions"
+  - submit / record plan: "Plan submitted for review"
+  - plan review verdicts: "Plan review: changes requested (round 1/2)"
+  - task completion: "Finished: <first line of summary>"
+  Unknown Specboard tools fall back to a humanised name ("record clarification"), never `mcp__specboard__…`.
+- **D-3 Edits and commands stay visible.** Write, Edit and Bash calls stay as individual rows: "Edited src/a.ts (+12 −3)", "Ran npm test — passed / failed". Their output stays collapsed by default.
+- **D-4 Paths.** Show paths relative to the repo or worktree root. Never show the absolute home or worktree path when a relative one exists.
+- **D-5 Search hygiene in prompts.** The clarifier, planner, plan reviewer, reviewer and verifier prompts (src/agent/roles.ts) gain one rule: do not search or read dependency, build or VCS folders (node_modules, dist, build, .next, .git, vendor, coverage, .venv, target) unless the request is about them; prefer targeted globs such as `src/**/*.ts` over whole-repo patterns. No tool-level blocking.
+- **D-6 Raw view.** A small "Show raw activity" toggle on the Conversation tab restores today's full log, for debugging. It is per browser, stored in localStorage with try/catch.
+- **D-7 Tests.**
+  - A run of Glob/Read calls renders as one summary row with the correct counts and failure count.
+  - record_clarification and ask_user render as sentences.
+  - No `mcp__specboard__` text in the default view.
+  - Absolute paths are relativised.
+  - The raw toggle shows the full log.
+  - The role prompts contain the search-hygiene rule.
+
+## Addendum E — "Your next step" first, activity hidden by default (binding; amends D)
+
+User feedback: the user has to search through the log to find what they must do next.
+
+- **E-1 Next-step card.** Every request and task detail panel shows a "Your next step" card at the very top, under the title and above the tabs, whenever the item needs the user. It holds the action itself, not a link to it:
+  - clarifier questions: the answer form, all questions, with a Send button;
+  - plan to confirm: a 3–5 line plan summary, plus Confirm plan / Revise / Open full plan;
+  - proposal to accept: the summary, plan review verdict and confidence, plus Accept / Reject / Open proposal;
+  - ready for review: the completion summary and change counts, plus Merge (or Mark done) / Open PR / View changes;
+  - error or limit pause: what happened in one sentence, plus Retry / Retry on Sonnet / Resume now;
+  - verification failed: the failed criteria, plus Create follow-ups / Mark done anyway.
+
+  It uses the amber needs-you surface, so the "needs you" state is never colour-only. When nothing needs the user, the card shows one muted status line instead, e.g. "Agent is working — planning (2m)" or "Waiting for TASK-002".
+- **E-2 J / Shift+J land on the card.** Opening an item from needs-you focuses the card's first control.
+- **E-3 Conversation shows the dialogue only, by default.** The default view shows agent messages, your messages, questions and answers, and the D-2 milestone sentences. All tool activity is hidden, D-1 groups included. A "Show agent activity (23)" toggle at the top of the tab (count in tabular mono) reveals the D-1/D-3 rows; "Show raw activity" (D-6) sits inside that mode. The choice is remembered per browser.
+- **E-4 Board card hint.** A card that needs the user shows its next step in one line, replacing the status line: "Answer 3 questions", "Confirm plan", "Accept plan", "Review & merge", "Fix: usage limit".
+- **E-5 Tests.**
+  - The next-step card renders for each needs-you kind with working actions, and is the first focusable control.
+  - The muted status line shows when nothing is needed.
+  - Tool activity is hidden by default and its count is correct.
+  - The toggle persists.
+  - The board card hint text appears for each kind.
+- **E-6 Collapsible sections.** Every section of the request and task detail panels below the next-step card is a native `<details>`/`<summary>` with a chevron icon and a one-line summary when closed: the fields table (Plan first, AI review, Depends on, Spec, Created via, model/tier), the plan, the completion summary and the other request sections, the imported-demo and other info banners, the usage block, earlier review rounds, and long agent messages (over about 12 lines: the first lines plus "Show more").
+  - Defaults: collapsed — the fields table, info banners, usage, earlier review rounds; open — the next-step card (never collapsible), the newest agent message, and the current plan while it awaits confirmation.
+  - The open or closed state is remembered per browser by section kind, not per item (localStorage, wrapped in try/catch).
+  - Tests: the defaults, toggling, persistence, and the next-step card always open.
+
+## Addendum F — concise agent messages (binding)
+
+User request: "set Claude's output mode to concise for the app".
+
+- **F-1 Setting.** Global `agent_style`: `concise` (default) or `normal`. Settings → Models has a two-button control: "Concise: short messages and summaries; the work itself is unchanged."
+- **F-2 Prompt block.** When concise, every role's system prompt (clarifier, planner, plan reviewer, implementer, reviewer, verifier) gets one shared block: lead with the outcome; no preamble, restating or narration; bullets over paragraphs; completion summaries at most 5 bullets; clarifier questions one sentence with short options; no pleasantries.
+- **F-3 Scope.** Prose messages only. Plans, acceptance criteria, review findings, spec proposals and tool arguments stay complete.
+- **F-4 When.** Read at every launch, so new sessions and resumes both follow the current setting.
+- **F-5 Tests.** The block is present for each role when concise and absent when normal; the default is concise; the setting validates.

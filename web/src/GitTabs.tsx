@@ -13,7 +13,7 @@ type Toast = (msg: string, error?: boolean) => void;
 
 const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
 
-export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task: TaskView; refreshKey: string; toast: Toast }) {
+export function ChangesTab({ pid, task, refreshKey, toast, proposals = [] }: { pid: string; task: TaskView; refreshKey: string; toast: Toast; proposals?: string[] }) {
   const [view, setView] = useState<ChangesView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expand, setExpand] = useState<string[]>([]);
@@ -44,7 +44,13 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
         <span class="mono">{view.branch}</span> does not exist here, and no merge commit of {task.id} was found on {view.base}.
       </Banner>
     );
-  if (!view.files.length) return <div class="placeholder">The branch has no changes against {view.base}.</div>;
+  // M14 fix: a task whose result is a summary and spec proposals, not code — its work is not lost
+  if (!view.files.length)
+    return (
+      <Banner tone="info" class="no-file-changes" label="No file changes">
+        This task didn't change any files. Its result is in the Conversation (summary){proposals.length ? <> and the spec proposals it made: {proposals.map((id, i) => <span key={id}>{i ? ', ' : ''}<span class="mono">{id}</span></span>)}</> : ' and any spec proposals it made'}.
+      </Banner>
+    );
 
   const canRevert = view.worktree && !task.running && task.queuePosition === null && !['done', 'abandoned', 'draft'].includes(task.status);
   const revertWhy = !view.worktree ? 'The worktree is gone; Revert needs it.' : task.running || task.queuePosition !== null ? 'Stop the agent first.' : '';
@@ -178,6 +184,22 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
 
   const idle = !task.running && task.queuePosition === null;
   const canMerge = task.status === 'review' && idle;
+  // M14 fix: a branch with no file changes against its target — Merge marks it done; no PR possible
+  const [empty, setEmpty] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (task.status !== 'review') {
+      setEmpty(false);
+      return;
+    }
+    api
+      .changes(pid, task.id)
+      .then((v) => live && setEmpty((v.source === 'worktree' || v.source === 'branch') && v.files.length === 0))
+      .catch(() => live && setEmpty(false));
+    return () => {
+      live = false;
+    };
+  }, [pid, task.id, task.status, refreshKey]);
   const open = pr?.pr && (pr.pr.state === 'open' || pr.pr.state === 'merged_pending');
   const hasWorktree = !['draft', 'planned'].includes(task.status) || !!task.branch;
   // R13-10: a finished task whose branch this checkout does not have — no branch actions
@@ -189,7 +211,7 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
     );
 
   const merge = async () => {
-    if (!(await askConfirm({ title: `Merge ${task.id} into ${target}?`, confirmLabel: 'Merge' }))) return;
+    if (!(await askConfirm(empty ? { title: `Mark ${task.id} done?`, message: `It changed no files, so nothing is merged into ${target}.`, confirmLabel: 'Mark done' } : { title: `Merge ${task.id} into ${target}?`, confirmLabel: 'Merge' }))) return;
     setBusy(true);
     setAct('merge');
     try {
@@ -225,11 +247,11 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
     }
   };
 
-  const prDisabled = !pr ? 'Checking gh…' : open ? (pr.gh.available ? null : (pr.gh.reason ?? 'gh is not available')) : pr.disabled;
+  const prDisabled = !pr ? 'Checking gh…' : open ? (pr.gh.available ? null : (pr.gh.reason ?? 'gh is not available')) : empty ? 'GitHub refuses a pull request with no commits: this task changed no files (use Mark done)' : pr.disabled;
   return (
     <>
-      <button class="btn primary" disabled={busy || !canMerge} aria-busy={act === 'merge' ? 'true' : undefined} title={canMerge ? `Merge into ${target}` : 'Merge is available in Review while no agent runs'} onClick={() => void merge()}>
-        <BusyLabel busy={act === 'merge'} label={<><Icon icon={GitMerge} />Merge</>} busyLabel="Merging…" />
+      <button class={`btn${task.status === 'review' ? ' primary' : ''}`} disabled={busy || !canMerge} aria-busy={act === 'merge' ? 'true' : undefined} title={!canMerge ? 'Merge is available in Review while no agent runs' : empty ? 'No file changes to merge' : `Merge into ${target}`} onClick={() => void merge()}>
+        <BusyLabel busy={act === 'merge'} label={<><Icon icon={GitMerge} />{empty ? 'Mark done' : 'Merge'}</>} busyLabel={empty ? 'Marking done…' : 'Merging…'} />
       </button>
       <button
         class="btn"

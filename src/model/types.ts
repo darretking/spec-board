@@ -14,6 +14,7 @@ export const REQUEST_STATUSES = [
   'clarifying', // clarifier session asking questions
   'proposed', // planner wrote plan + tasks + proposal; waiting for user Accept/Reject ("Needs you: approve")
   'active', // proposal accepted; tasks exist and are being worked
+  'verifying', // M14 (D14-15): every task closed; a verifier checks the request on the base branch
   'done', // all tasks done
   'cancelled',
 ] as const;
@@ -42,6 +43,8 @@ export interface RequestFrontmatter {
   terminal_label?: string;
   /** options from the New request dialog, applied to tasks created for this request (D-13) */
   task_defaults?: TaskDefaults;
+  /** M14 (§7): the latest verification verdict; absent until the first one */
+  verification?: RequestVerification;
   created: string; // ISO 8601 with offset
   updated: string;
 }
@@ -55,6 +58,24 @@ export const REQUEST_SECTIONS = [
   'Plan',
   'Spec impact',
 ] as const;
+
+/** M14 (§7): request frontmatter `verification`. */
+export interface RequestVerification {
+  result: 'pass' | 'fail' | 'overridden';
+  run: number;
+  base_commit: string | null;
+  at: string;
+  reason?: string;
+}
+
+// ---------- Model tiers (M14) ----------
+
+/** M14 (§0): tiers in ascending order. Repo files store only tiers, never model ids (D14-1). */
+export const MODEL_TIERS = ['haiku', 'sonnet', 'opus'] as const;
+export type ModelTier = (typeof MODEL_TIERS)[number];
+/** Who set a task's tier (§2.1). */
+export const MODEL_SET_BY = ['planner', 'user', 'verifier'] as const;
+export type ModelSetBy = (typeof MODEL_SET_BY)[number];
 
 // ---------- Task ----------
 
@@ -73,7 +94,8 @@ export const TASK_STATUSES = [
 ] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
-export type Actor = 'user' | 'agent' | 'system';
+/** M14 Addendum B: 'auto' — the project's Auto toggle (confirm_plan only, through the orchestrator's guarded path) */
+export type Actor = 'user' | 'agent' | 'system' | 'auto';
 
 export interface TaskFrontmatter {
   id: EntityId;
@@ -102,6 +124,12 @@ export interface TaskFrontmatter {
   created_by: Actor;
   /** how the task was created (D-3). Only 'todo' forces plan_first. */
   created_via: CreatedVia;
+  /** M14 (§2.1): model tier for this task's implementer; absent/null = inherit */
+  model?: ModelTier | null;
+  /** M14: one line, ≤ 200 chars: why this tier */
+  model_reason?: string | null;
+  /** M14: who set the tier */
+  model_set_by?: ModelSetBy | null;
   created: string;
   updated: string;
 }
@@ -205,7 +233,15 @@ export interface ProjectConfig {
    * request plan per planning round (0 = off). `tasks` (default true): a task that plans first
    * gets an AI plan review (review_at gains "plan", review_rounds ≥ 1). A missing key means on.
    */
-  plan_review: { rounds: number; tasks: boolean };
+  plan_review: { rounds: number; tasks: boolean; min_confidence: number };
+  /** M14 (§8): model tiers. (R14-13: project role overrides are cut.) */
+  models: { per_task: boolean; default: ModelTier | null; max_tier: ModelTier };
+  /** M14 (§8, R14-1): escalation of author roles */
+  escalation: { on_error: boolean; after_changes_requested: number };
+  /** M14 (§8): request verification on the base branch */
+  verify: { enabled: boolean; commands: string[]; command_timeout_s: number };
+  /** M14 Addendum B: with Auto on, confirm task plans the AI plan review approved (and, opt-in, unreviewed ones) */
+  auto: { confirm_plans: boolean; confirm_unreviewed_plans: boolean };
 }
 
 // ---------- Validation ----------
@@ -228,6 +264,8 @@ export type RequestEvent =
   | { type: 'accept_proposal' } // proposed -> active (user, via accepting the planning proposal)
   | { type: 'reject_proposal'; reason: string } // proposed -> clarifying (user)
   | { type: 'tasks_changed' } // recompute from task statuses (system)
+  | { type: 'verification_passed' } // M14: verifying -> done (system)
+  | { type: 'override_verification'; reason: string } // M14: verifying -> done (user, reason required)
   | { type: 'cancel' }; // -> cancelled (user)
 
 export type TaskEvent =
@@ -286,6 +324,8 @@ export interface RequestContext {
   threshold?: number;
   /** R2-15c: for actor 'agent', the entity whose session is calling (must be this request) */
   callerEntityId?: EntityId | null;
+  /** M14 (§5.1): closing the last task goes to 'verifying' instead of 'done' (default false) */
+  verify?: boolean;
 }
 
 export type TransitionResult<S> =
@@ -308,7 +348,7 @@ export type Column = (typeof COLUMNS)[number];
 export type ReviewStage = 'plan' | 'changes';
 
 /** How a task came to exist (D-3). */
-export const CREATED_VIA = ['user', 'planner', 'todo', 'subtask', 'schedule', 'adopted'] as const;
+export const CREATED_VIA = ['user', 'planner', 'todo', 'subtask', 'schedule', 'adopted', 'verifier'] as const;
 export type CreatedVia = (typeof CREATED_VIA)[number];
 
 /** New-request dialog options stored on the request (D-13). */

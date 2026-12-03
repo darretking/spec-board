@@ -1,7 +1,8 @@
 import YAML from 'yaml';
 import { ModelError } from './errors.js';
 import { normalizeNewlines, stringifyYaml } from './markdown.js';
-import type { MergeStrategy, ProjectConfig } from './types.js';
+import { MODEL_TIERS } from './types.js';
+import type { MergeStrategy, ModelTier, ProjectConfig } from './types.js';
 
 export const MERGE_STRATEGIES: readonly MergeStrategy[] = ['squash', 'merge', 'rebase'];
 const REVIEW_AT = ['plan', 'changes'] as const;
@@ -20,8 +21,37 @@ export function DEFAULT_CONFIG(name: string): ProjectConfig {
     board_autocommit: true,
     confidence_threshold: 90,
     auto_clarify: true,
-    plan_review: { rounds: DEFAULT_PLAN_REVIEW_ROUNDS, tasks: true },
+    plan_review: { rounds: DEFAULT_PLAN_REVIEW_ROUNDS, tasks: true, min_confidence: DEFAULT_MIN_CONFIDENCE },
+    models: { per_task: true, default: null, max_tier: 'opus' },
+    escalation: { on_error: true, after_changes_requested: DEFAULT_ESCALATE_AFTER },
+    verify: { enabled: true, commands: [], command_timeout_s: DEFAULT_VERIFY_TIMEOUT_S },
+    auto: { confirm_plans: true, confirm_unreviewed_plans: false },
   };
+}
+
+/** M14 (§4): the plan confidence bar (0 = off). */
+export const DEFAULT_MIN_CONFIDENCE = 90;
+/** M14 (R14-1): escalate after K changes-requested verdicts that led to a revision (0 = off). */
+export const DEFAULT_ESCALATE_AFTER = 1;
+export const MAX_ESCALATE_AFTER = 5;
+/** M14 (§8): per verify command timeout. */
+export const DEFAULT_VERIFY_TIMEOUT_S = 900;
+export const MAX_VERIFY_COMMANDS = 5;
+
+/** M14 (§8): tier order (haiku < sonnet < opus). */
+export function tierRank(t: ModelTier): number {
+  return MODEL_TIERS.indexOf(t);
+}
+
+/**
+ * M14 (§8, same rule as reviewer_bash_allow): why a verify command is invalid, or null. No shell
+ * operators: ; | & < > backtick $( or newlines. Non-empty, ≤ 300 chars.
+ */
+export function verifyCommandProblem(c: unknown): string | null {
+  if (typeof c !== 'string' || !c.trim()) return 'must be a non-empty string';
+  if (c.length > 300) return 'must be at most 300 characters';
+  if (/[;|&<>`\r\n]|\$\(/.test(c)) return 'must not contain shell operators (; | & < > ` $( or newlines)';
+  return null;
 }
 
 /** M12 (R12-8): maximum plan reviews per planning round (0 disables request plan review). */
@@ -52,6 +82,10 @@ export function parseConfig(text: string, path?: string, defaultName = ''): Proj
 
   const str = (v: unknown, key: string): string => (typeof v === 'string' && v.trim() ? v : fail(`"${key}" must be a non-empty string`));
   const bool = (v: unknown, key: string): boolean => (typeof v === 'boolean' ? v : fail(`"${key}" must be true or false`));
+  const int = (v: unknown, key: string, min: number, max: number): number =>
+    typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : fail(`"${key}" must be an integer from ${min} to ${max}`);
+  const tier = (v: unknown, key: string): ModelTier =>
+    typeof v === 'string' && (MODEL_TIERS as readonly string[]).includes(v) ? (v as ModelTier) : fail(`"${key}" must be one of: ${MODEL_TIERS.join(', ')}`);
 
   if (data.name !== undefined && data.name !== null) cfg.name = typeof data.name === 'number' ? String(data.name) : str(data.name, 'name');
   if (data.base_branch !== undefined && data.base_branch !== null) cfg.base_branch = str(data.base_branch, 'base_branch');
@@ -82,6 +116,42 @@ export function parseConfig(text: string, path?: string, defaultName = ''): Proj
       cfg.plan_review.rounds = r as number;
     }
     if (p.tasks != null) cfg.plan_review.tasks = bool(p.tasks, 'plan_review.tasks');
+    if (p.min_confidence != null) cfg.plan_review.min_confidence = int(p.min_confidence, 'plan_review.min_confidence', 0, 100);
+  }
+  // M14 (§8): a missing key means its default
+  const mo = data.models;
+  if (mo !== undefined && mo !== null) {
+    if (!isObj(mo)) fail('"models" must be a mapping');
+    const m = mo as Record<string, unknown>;
+    if (m.per_task != null) cfg.models.per_task = bool(m.per_task, 'models.per_task');
+    if (m.default !== undefined && m.default !== null) cfg.models.default = tier(m.default, 'models.default');
+    if (m.max_tier != null) cfg.models.max_tier = tier(m.max_tier, 'models.max_tier');
+    if (m.roles !== undefined) fail('"models.roles" is not supported (project role overrides were removed); use the model settings in Specboard');
+    if (cfg.models.default && tierRank(cfg.models.default) > tierRank(cfg.models.max_tier)) fail('models.default is above models.max_tier');
+  }
+  const es = data.escalation;
+  if (es !== undefined && es !== null) {
+    if (!isObj(es)) fail('"escalation" must be a mapping');
+    const e = es as Record<string, unknown>;
+    if (e.on_error != null) cfg.escalation.on_error = bool(e.on_error, 'escalation.on_error');
+    if (e.after_changes_requested != null) cfg.escalation.after_changes_requested = int(e.after_changes_requested, 'escalation.after_changes_requested', 0, MAX_ESCALATE_AFTER);
+  }
+  const vf = data.verify;
+  if (vf !== undefined && vf !== null) {
+    if (!isObj(vf)) fail('"verify" must be a mapping');
+    const v = vf as Record<string, unknown>;
+    if (v.enabled != null) cfg.verify.enabled = bool(v.enabled, 'verify.enabled');
+    if (v.commands != null) {
+      if (!Array.isArray(v.commands)) fail('"verify.commands" must be a list of strings');
+      const list = v.commands as unknown[];
+      if (list.length > MAX_VERIFY_COMMANDS) fail(`"verify.commands" may list at most ${MAX_VERIFY_COMMANDS} commands`);
+      list.forEach((c, i) => {
+        const pr = verifyCommandProblem(c);
+        if (pr) fail(`"verify.commands[${i}]" ${pr}`);
+      });
+      cfg.verify.commands = (list as string[]).map((c) => c.trim());
+    }
+    if (v.command_timeout_s != null) cfg.verify.command_timeout_s = int(v.command_timeout_s, 'verify.command_timeout_s', 30, 7200);
   }
   const d = data.defaults;
   if (d !== undefined && d !== null) {
@@ -102,6 +172,13 @@ export function parseConfig(text: string, path?: string, defaultName = ''): Proj
       cfg.defaults.review_at = [...(ra as ('plan' | 'changes')[])];
     }
   }
+  const au = data.auto;
+  if (au !== undefined && au !== null) {
+    if (!isObj(au)) fail('"auto" must be a mapping');
+    const a = au as Record<string, unknown>;
+    if (a.confirm_plans != null) cfg.auto.confirm_plans = bool(a.confirm_plans, 'auto.confirm_plans');
+    if (a.confirm_unreviewed_plans != null) cfg.auto.confirm_unreviewed_plans = bool(a.confirm_unreviewed_plans, 'auto.confirm_unreviewed_plans');
+  }
   return cfg;
 }
 
@@ -120,6 +197,10 @@ export function serializeConfig(cfg: ProjectConfig): string {
     board_autocommit: cfg.board_autocommit,
     confidence_threshold: cfg.confidence_threshold,
     auto_clarify: cfg.auto_clarify,
-    plan_review: { rounds: cfg.plan_review.rounds, tasks: cfg.plan_review.tasks },
+    plan_review: { rounds: cfg.plan_review.rounds, tasks: cfg.plan_review.tasks, min_confidence: cfg.plan_review.min_confidence },
+    models: { per_task: cfg.models.per_task, default: cfg.models.default, max_tier: cfg.models.max_tier },
+    escalation: { on_error: cfg.escalation.on_error, after_changes_requested: cfg.escalation.after_changes_requested },
+    verify: { enabled: cfg.verify.enabled, commands: [...cfg.verify.commands], command_timeout_s: cfg.verify.command_timeout_s },
+    auto: { confirm_plans: cfg.auto.confirm_plans, confirm_unreviewed_plans: cfg.auto.confirm_unreviewed_plans },
   });
 }

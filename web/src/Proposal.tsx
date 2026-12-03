@@ -2,7 +2,8 @@
 // All proposal and spec text renders as text; nothing here renders HTML.
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ProposalDetail } from './api';
-import { askConfirm } from './ConfirmDialog';
+import { askConfirm, askConfirmChoice } from './ConfirmDialog';
+import { Banner } from './Banner';
 import { Check, X } from 'lucide-preact';
 import { BusyLabel, Icon } from './Icon';
 import { Skeleton } from './Skeleton';
@@ -117,10 +118,29 @@ export function ProposalDock({
         if (!ok) return;
       }
     }
+    // M14 (§4, R14-9): a plan below the bar, or with a skipped due review, needs the acknowledgement
+    const pr0 = detail?.planReview;
+    let ack = false;
+    if (pr0?.ackRequired) {
+      const c = pr0.confidence;
+      const what = c ? `a plan rated ${c.value}%, below the ${c.bar}% bar` : 'a plan whose independent review was skipped';
+      const r0 = await askConfirmChoice({
+        title: `Accept ${fm.id}?`,
+        message: c ? `The reviewer rates this plan below the bar (${c.value}% — bar ${c.bar}%).` : 'The independent plan review was skipped.',
+        confirmLabel: 'Accept',
+        checkbox: { label: `I accept ${what}`, checked: false },
+      });
+      if (!r0.ok) return;
+      if (!r0.checked) {
+        toast('Tick the box to accept a plan below the bar.', true);
+        return;
+      }
+      ack = true;
+    }
     setBusy(true);
     setAccepting(true);
     try {
-      const r = await api.acceptProposal(pid, fm.id, confirmed);
+      const r = await api.acceptProposal(pid, fm.id, confirmed, ack);
       toast(r.commit ? `${fm.id} accepted · committed ${r.commit.slice(0, 7)}` : `${fm.id} accepted`);
       if (onResolved) onResolved({ id: fm.id, request: fm.request, status: 'accepted' });
       else setDetail(await api.proposal(pid, fm.id));
@@ -278,6 +298,7 @@ const AREA_LABEL: Record<string, string> = {
   spec: 'Spec',
   scope: 'Scope',
   risk: 'Risks',
+  models: 'Model tiers',
   other: 'Other',
 };
 
@@ -335,6 +356,12 @@ function PlanReviewSection({ pr, files, onFile, onTask }: { pr: PlanReview; file
           </span>
         )}
       </h3>
+      {pr.confidence && <PlanConfidenceMeter value={pr.confidence.value} bar={pr.confidence.bar} />}
+      {pr.confidence?.belowBar && (
+        <Banner tone="warning" label={`Plan review: ${pr.confidence.value}% — below the ${pr.confidence.bar}% bar`}>
+          The reviewer rates this plan below the bar. Accepting asks you to acknowledge it.
+        </Banner>
+      )}
       {pr.openFindings && <p class="warn">The plan reviewer still requested changes. Decide with its open findings in view.</p>}
       {pr.skipped && <p class="hint">You skipped the independent plan review{last ? ' after an earlier review' : ''}.</p>}
       {last && <p>{last.summary}</p>}
@@ -411,6 +438,19 @@ function DiffBox({ file }: { file: FileDiff }) {
           ))}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** M14 (§14): the plan reviewer's confidence with the bar marked ("82% — bar 90%"). */
+export function PlanConfidenceMeter({ value, bar }: { value: number; bar: number }) {
+  return (
+    <div class="confidence">
+      <div class="meter" role="meter" aria-label="Plan review confidence" aria-valuemin={0} aria-valuemax={100} aria-valuenow={value}>
+        <div class="meter-fill" style={{ width: `${value}%` }} />
+        {bar > 0 && <div class="meter-mark" style={{ left: `${bar}%` }} title={`Bar ${bar}%`} />}
+      </div>
+      <span class="hint">{bar > 0 ? `${value}% — bar ${bar}%` : `${value}%`}</span>
     </div>
   );
 }

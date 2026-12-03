@@ -56,9 +56,12 @@ export const PROJECT_TABLES = [
   'terminal_items',
   'adopted_tasks',
   'demo_installs',
+  'model_escalations',
+  'verifications',
 ] as const;
 
-export type SessionStatus = 'starting' | 'running' | 'idle' | 'interrupted' | 'ended' | 'error';
+/** M14 Addendum A: 'waiting_limit' — stopped by a usage limit, resumed when the window resets */
+export type SessionStatus = 'starting' | 'running' | 'idle' | 'interrupted' | 'ended' | 'error' | 'waiting_limit';
 export interface SessionRow {
   id: string;
   projectId: string;
@@ -85,6 +88,16 @@ export interface SessionRow {
   todoCount: number;
   /** M10 review #2: the source Claude session of a fork that has not produced its own id yet */
   forkSource: string | null;
+  /** M14 (§7): model id passed to the SDK (null = Claude Code's default) */
+  model: string | null;
+  /** M14: resolved tier after escalation (null = unknown / custom id) */
+  modelTier: string | null;
+  /** M14: the §1 precedence layer that decided the model */
+  modelSource: string | null;
+  /** M14: escalation level applied at launch */
+  escalationLevel: number;
+  /** M14 Addendum A: when the session started waiting for the usage limit (resume order) */
+  limitWaitAt: string | null;
 }
 
 export type TurnStatus = 'running' | 'done' | 'error' | 'interrupted' | 'undone';
@@ -109,6 +122,18 @@ export interface TurnRow {
   firstUserUuid: string | null;
   /** M9 (R9-6): 'agent' (a session turn) or 'revert' (a server-made Revert commit) */
   kind: 'agent' | 'revert';
+  /** M14 (R14-10): the model the SDK reported in its init message */
+  model: string | null;
+  /** M14 (R14-10): per-model usage deltas of this turn */
+  modelUsage: Record<string, ModelUsageEntry> | null;
+}
+/** M14 (R14-10): one model's usage in a turn. */
+export interface ModelUsageEntry {
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
 }
 
 export interface WorktreeRow {
@@ -188,7 +213,7 @@ function toQuestion(r: Record<string, unknown>): QuestionRow {
   };
 }
 
-export type NeedsYouReason = 'approve' | 'plan' | 'question' | 'proposal' | 'review' | 'error';
+export type NeedsYouReason = 'approve' | 'plan' | 'question' | 'proposal' | 'review' | 'error' | 'verify';
 export interface NeedsYouItem {
   id: number;
   projectId: string;
@@ -199,7 +224,7 @@ export interface NeedsYouItem {
 }
 
 /** R6-1: `review` takes a slot and runs a fresh reviewer session; it fires no transition. */
-export type QueueKind = 'start' | 'resume' | 'answer' | 'restart' | 'request' | 'review';
+export type QueueKind = 'start' | 'resume' | 'answer' | 'restart' | 'request' | 'review' | 'verify';
 
 // ---------- M6–M8 rows ----------
 
@@ -214,7 +239,7 @@ export interface ReviewFinding {
   text: string;
 }
 /** M12: areas of a request plan review finding (§1). */
-export const PLAN_REVIEW_AREAS = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk'] as const;
+export const PLAN_REVIEW_AREAS = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk', 'models'] as const;
 export type PlanReviewArea = (typeof PLAN_REVIEW_AREAS)[number];
 /** M12 (R12-1): the plan_state of a request's planning round. */
 export type PlanState = 'planning' | 'reviewing' | 'revising' | 'proposed';
@@ -254,6 +279,110 @@ export interface ReviewRow {
   findings: ReviewFinding[];
   sessionId: string | null;
   createdAt: string;
+  /** M14 (§4): the reviewer's plan confidence (0–100); plan stages only */
+  confidence: number | null;
+  /** M14 (§4): the confidence was below the bar */
+  belowBar: boolean;
+}
+
+// ---------- M14 rows ----------
+
+export type EscalationReason = 'failed_turn' | 'changes_requested' | 'user_model_change' | 'user_reset' | 'new_epoch';
+export type EscalationState = 'pending' | 'applied' | 'declined';
+export interface EscalationRow {
+  id: number;
+  projectId: string;
+  entityId: string;
+  role: string;
+  level: number;
+  fromTier: string | null;
+  toTier: string | null;
+  reason: EscalationReason;
+  state: EscalationState;
+  detail: string | null;
+  sessionId: string | null;
+  planEpoch: number | null;
+  createdAt: string;
+}
+
+export type VerificationState =
+  | 'waiting_base'
+  | 'queued'
+  | 'preparing'
+  | 'testing'
+  | 'reviewing'
+  | 'passed'
+  | 'failed'
+  | 'error'
+  | 'superseded'
+  | 'overridden';
+/** States in which a run is still open (not decided, not superseded). */
+export const OPEN_VERIFICATION_STATES: readonly VerificationState[] = ['waiting_base', 'queued', 'preparing', 'testing', 'reviewing'];
+export interface VerifyCommand {
+  cmd: string;
+  source: 'config' | 'detected';
+}
+export interface VerifyResult {
+  cmd: string;
+  source: 'config' | 'detected';
+  exit: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  outputTail: string;
+  /** R14-4: a failed auto-detected command is evidence only */
+  binding: boolean;
+}
+export interface VerifyCriterion {
+  index: number;
+  text: string;
+  status: 'met' | 'not_met' | 'unverifiable';
+  evidence: string;
+}
+export interface VerifyFollowup {
+  title: string;
+  description: string;
+  acceptance: string;
+  model: string;
+  model_reason: string;
+  created_task?: string;
+}
+export interface VerificationRow {
+  id: number;
+  projectId: string;
+  requestId: string;
+  run: number;
+  attempt: number;
+  state: VerificationState;
+  baseCommit: string | null;
+  worktree: string | null;
+  commands: VerifyCommand[];
+  results: VerifyResult[] | null;
+  verdict: 'pass' | 'fail' | null;
+  summary: string | null;
+  criteria: VerifyCriterion[] | null;
+  followups: VerifyFollowup[] | null;
+  sessionId: string | null;
+  decidedBy: 'agent' | 'user' | null;
+  overrideReason: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** M14 Addendum A: the global usage-limit pause. */
+export interface LimitPauseRow {
+  window: string | null;
+  /** A-5: the weekly Opus window — only Opus launches wait */
+  opusOnly: boolean;
+  resetsAt: string;
+  /** resetsAt was not reported (now + 30 min, re-probed) */
+  estimated: boolean;
+  /** A-4: the session resumed first as the probe */
+  probeSession: string | null;
+  /** A-6: "Don't auto-resume" — wait for the user */
+  hold: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SubtaskMergeRow {
@@ -363,8 +492,12 @@ export interface Settings {
   model_planner: string | null;
   model_implementer: string | null;
   model_reviewer: string | null;
-  /** M12 (§0, R12-5): model of request plan reviews (falls back to model_reviewer, then model) */
+  /** M12 (§0, R12-5): model of request plan reviews. M14 (D14-3): the built-in default is opus */
   model_plan_reviewer: string | null;
+  /** M14 (§9): model of the request verifier */
+  model_verifier: string | null;
+  /** M14 (§9, D14-1): tier → model id (Claude Code's aliases by default) */
+  model_tiers: { haiku: string; sonnet: string; opus: string };
   /** M4: worktree setup hook timeout */
   setup_timeout_s: number;
   /** M4 (§2): read-only commands the reviewer may run (token-exact prefixes) */
@@ -373,9 +506,14 @@ export interface Settings {
   gh_command: string[];
   /** M9 (R9-8): git push timeout */
   push_timeout_s: number;
+  /** M14 Addendum A (A-6): resume automatically when a usage-limit window resets */
+  limits: { auto_resume: boolean };
+  /** M14 Addendum F: how agents write their prose messages (structured outputs are unchanged) */
+  agent_style: 'concise' | 'normal';
 }
 
-export const MODEL_ROLE_KEYS = ['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer', 'model_plan_reviewer'] as const;
+export const MODEL_ROLE_KEYS = ['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer', 'model_plan_reviewer', 'model_verifier'] as const;
+const MODEL_NAME_RE = /^[A-Za-z0-9._:\[\]@/-]*$/;
 
 export function defaultSettings(): Settings {
   return {
@@ -392,10 +530,14 @@ export function defaultSettings(): Settings {
     model_implementer: null,
     model_reviewer: null,
     model_plan_reviewer: null,
+    model_verifier: null,
+    model_tiers: { haiku: 'haiku', sonnet: 'sonnet', opus: 'opus' },
     setup_timeout_s: 600,
     reviewer_bash_allow: ['npm test', 'npm run test', 'npm run lint', 'pnpm test', 'yarn test', 'pytest', 'cargo test', 'go test'],
     gh_command: ['gh'],
     push_timeout_s: 600,
+    limits: { auto_resume: true },
+    agent_style: 'concise',
   };
 }
 
@@ -436,9 +578,22 @@ export function validateSettingsPatch(patch: Record<string, unknown>): Partial<S
       case 'model_implementer':
       case 'model_reviewer':
       case 'model_plan_reviewer':
-        if (v !== null && (typeof v !== 'string' || !/^[A-Za-z0-9._:\[\]@/-]*$/.test(v))) throw new Error(`${k} must be a model name or null`);
+      case 'model_verifier':
+        if (v !== null && (typeof v !== 'string' || !MODEL_NAME_RE.test(v))) throw new Error(`${k} must be a model name or null`);
         out[k] = v === null || !(v as string).trim() ? null : (v as string).trim();
         break;
+      case 'model_tiers': {
+        // M14 (§9): exactly haiku/sonnet/opus, each a non-empty model name
+        if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('model_tiers must be {haiku, sonnet, opus}');
+        const o = v as Record<string, unknown>;
+        if (Object.keys(o).sort().join(',') !== 'haiku,opus,sonnet') throw new Error('model_tiers must have exactly the keys haiku, sonnet and opus');
+        for (const t of ['haiku', 'sonnet', 'opus']) {
+          const x = o[t];
+          if (typeof x !== 'string' || !x.trim() || !MODEL_NAME_RE.test(x.trim())) throw new Error(`model_tiers.${t} must be a non-empty model name`);
+        }
+        out.model_tiers = { haiku: (o.haiku as string).trim(), sonnet: (o.sonnet as string).trim(), opus: (o.opus as string).trim() };
+        break;
+      }
       case 'setup_timeout_s':
         if (!Number.isInteger(v) || (v as number) < 5 || (v as number) > 7200) throw new Error('setup_timeout_s must be 5–7200');
         out.setup_timeout_s = v as number;
@@ -457,6 +612,17 @@ export function validateSettingsPatch(patch: Record<string, unknown>): Partial<S
         if (!Number.isInteger(v) || (v as number) < 10 || (v as number) > 7200) throw new Error('push_timeout_s must be 10–7200');
         out.push_timeout_s = v as number;
         break;
+      case 'agent_style':
+        if (v !== 'concise' && v !== 'normal') throw new Error('agent_style must be "concise" or "normal"');
+        out.agent_style = v;
+        break;
+      case 'limits': {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('limits must be {auto_resume}');
+        const o = v as Record<string, unknown>;
+        if (Object.keys(o).some((x) => x !== 'auto_resume') || typeof o.auto_resume !== 'boolean') throw new Error('limits must be {auto_resume: true|false}');
+        out.limits = { auto_resume: o.auto_resume };
+        break;
+      }
       default:
         throw new Error(`unknown setting: ${k}`);
     }
@@ -500,6 +666,60 @@ function toSession(r: Record<string, unknown>): SessionRow {
     round: Number(r.round ?? 0),
     todoCount: Number(r.todo_count ?? 0),
     forkSource: (r.fork_source as string | null) ?? null,
+    model: (r.model as string | null) ?? null,
+    modelTier: (r.model_tier as string | null) ?? null,
+    modelSource: (r.model_source as string | null) ?? null,
+    escalationLevel: Number(r.escalation_level ?? 0),
+    limitWaitAt: (r.limit_wait_at as string | null) ?? null,
+  };
+}
+function jsonOr<T>(v: unknown, d: T): T {
+  if (v === null || v === undefined) return d;
+  try {
+    return JSON.parse(v as string) as T;
+  } catch {
+    return d;
+  }
+}
+function toEscalation(r: Record<string, unknown>): EscalationRow {
+  return {
+    id: Number(r.id),
+    projectId: r.project_id as string,
+    entityId: r.entity_id as string,
+    role: r.role as string,
+    level: Number(r.level),
+    fromTier: (r.from_tier as string | null) ?? null,
+    toTier: (r.to_tier as string | null) ?? null,
+    reason: r.reason as EscalationReason,
+    state: r.state as EscalationState,
+    detail: (r.detail as string | null) ?? null,
+    sessionId: (r.session_id as string | null) ?? null,
+    planEpoch: r.plan_epoch === null || r.plan_epoch === undefined ? null : Number(r.plan_epoch),
+    createdAt: r.created_at as string,
+  };
+}
+function toVerification(r: Record<string, unknown>): VerificationRow {
+  return {
+    id: Number(r.id),
+    projectId: r.project_id as string,
+    requestId: r.request_id as string,
+    run: Number(r.run),
+    attempt: Number(r.attempt),
+    state: r.state as VerificationState,
+    baseCommit: (r.base_commit as string | null) ?? null,
+    worktree: (r.worktree as string | null) ?? null,
+    commands: jsonOr<VerifyCommand[]>(r.commands, []),
+    results: jsonOr<VerifyResult[] | null>(r.results, null),
+    verdict: (r.verdict as VerificationRow['verdict']) ?? null,
+    summary: (r.summary as string | null) ?? null,
+    criteria: jsonOr<VerifyCriterion[] | null>(r.criteria, null),
+    followups: jsonOr<VerifyFollowup[] | null>(r.followups, null),
+    sessionId: (r.session_id as string | null) ?? null,
+    decidedBy: (r.decided_by as VerificationRow['decidedBy']) ?? null,
+    overrideReason: (r.override_reason as string | null) ?? null,
+    error: (r.error as string | null) ?? null,
+    createdAt: r.created_at as string,
+    updatedAt: r.updated_at as string,
   };
 }
 function toTurn(r: Record<string, unknown>): TurnRow {
@@ -522,6 +742,8 @@ function toTurn(r: Record<string, unknown>): TurnRow {
     costUsd: r.cost_usd === null || r.cost_usd === undefined ? null : Number(r.cost_usd),
     firstUserUuid: (r.first_user_uuid as string | null) ?? null,
     kind: r.kind === 'revert' ? 'revert' : 'agent',
+    model: (r.model as string | null) ?? null,
+    modelUsage: jsonOr<Record<string, ModelUsageEntry> | null>(r.model_usage, null),
   };
 }
 function toReview(r: Record<string, unknown>): ReviewRow {
@@ -548,6 +770,8 @@ function toReview(r: Record<string, unknown>): ReviewRow {
     findings,
     sessionId: (r.session_id as string | null) ?? null,
     createdAt: r.created_at as string,
+    confidence: r.confidence === null || r.confidence === undefined ? null : Number(r.confidence),
+    belowBar: b(r.below_bar),
   };
 }
 function toMessage(r: Record<string, unknown>): MessageView {
@@ -699,12 +923,17 @@ export class Store {
     origin?: 'board' | 'adopted';
     claudeSessionId?: string | null;
     round?: number;
+    /** M14 (§11): the resolved model of this session */
+    model?: string | null;
+    modelTier?: string | null;
+    modelSource?: string | null;
+    escalationLevel?: number;
   }): SessionRow {
     const id = randomUUID();
     const t = nowIso();
     this.db.run(
-      `INSERT INTO sessions (id, project_id, entity_id, request_id, origin, role, claude_session_id, status, cwd, mode, created_at, updated_at, round)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?)`,
+      `INSERT INTO sessions (id, project_id, entity_id, request_id, origin, role, claude_session_id, status, cwd, mode, created_at, updated_at, round, model, model_tier, model_source, escalation_level)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       s.projectId,
       s.entityId,
@@ -717,8 +946,16 @@ export class Store {
       t,
       t,
       s.round ?? 0,
+      s.model ?? null,
+      s.modelTier ?? null,
+      s.modelSource ?? null,
+      s.escalationLevel ?? 0,
     );
     return this.getSession(id)!;
+  }
+  /** M14 (§11): record the resolved model on a session row (a launch that reuses a row). */
+  setSessionModel(id: string, m: { model: string | null; modelTier: string | null; modelSource: string | null; escalationLevel: number }): void {
+    this.db.run('UPDATE sessions SET model = ?, model_tier = ?, model_source = ?, escalation_level = ? WHERE id = ?', m.model, m.modelTier, m.modelSource, m.escalationLevel, id);
   }
   getSession(id: string): SessionRow | undefined {
     const r = this.db.get('SELECT * FROM sessions WHERE id = ?', id);
@@ -806,13 +1043,16 @@ export class Store {
       commitAfter?: string | null;
       lastMessageId?: string | null;
       claudeSessionId?: string | null;
+      /** M14 (R14-10) */
+      model?: string | null;
+      modelUsage?: Record<string, ModelUsageEntry> | null;
     },
   ): void {
     this.db.run(
       `UPDATE turns SET status = ?, ended_at = ?, summary = COALESCE(?, summary),
         input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
         cost_usd = ?, commit_after = COALESCE(?, commit_after), last_message_id = COALESCE(?, last_message_id),
-        claude_session_id = COALESCE(?, claude_session_id)
+        claude_session_id = COALESCE(?, claude_session_id), model = COALESCE(?, model), model_usage = COALESCE(?, model_usage)
        WHERE id = ?`,
       p.status,
       nowIso(),
@@ -825,6 +1065,8 @@ export class Store {
       p.commitAfter ?? null,
       p.lastMessageId ?? null,
       p.claudeSessionId ?? null,
+      p.model ?? null,
+      p.modelUsage ? JSON.stringify(p.modelUsage) : null,
       id,
     );
   }
@@ -848,6 +1090,21 @@ export class Store {
   /** Cost already recorded for a Claude session (the resumed process continues its total). */
   priorCostFor(claudeSessionId: string): number {
     return Number(this.db.get<{ c: number | null }>('SELECT SUM(cost_usd) AS c FROM turns WHERE claude_session_id = ?', claudeSessionId)?.c ?? 0);
+  }
+  /** M14 (R14-10): per-model usage already recorded for a Claude session (per-model baselines). */
+  priorModelUsageFor(claudeSessionId: string): Record<string, ModelUsageEntry> {
+    const out: Record<string, ModelUsageEntry> = {};
+    for (const r of this.db.all<{ u: string | null }>('SELECT model_usage AS u FROM turns WHERE claude_session_id = ? AND model_usage IS NOT NULL ORDER BY id', claudeSessionId)) {
+      for (const [m, x] of Object.entries(jsonOr<Record<string, ModelUsageEntry>>(r.u, {}))) {
+        const o = (out[m] ??= { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
+        o.costUsd = Math.round((o.costUsd + (x.costUsd || 0)) * 1e6) / 1e6;
+        o.inputTokens += x.inputTokens || 0;
+        o.outputTokens += x.outputTokens || 0;
+        o.cacheReadTokens += x.cacheReadTokens || 0;
+        o.cacheWriteTokens += x.cacheWriteTokens || 0;
+      }
+    }
+    return out;
   }
   turnsForSession(sessionId: string): TurnRow[] {
     return this.db.all('SELECT * FROM turns WHERE session_id = ? ORDER BY id', sessionId).map(toTurn);
@@ -963,12 +1220,25 @@ export class Store {
    * R6-1: record a verdict. The row (with its round = used + 1) is inserted in one transaction;
    * a session records at most one verdict. Returns the row and the rounds used afterwards.
    */
-  addReview(r: { projectId: string; taskId: string; stage: 'plan' | 'changes'; verdict: ReviewVerdict; summary: string; findings: ReviewFinding[]; sessionId: string }): { review: ReviewRow; used: number } {
+  addReview(r: {
+    projectId: string;
+    taskId: string;
+    stage: 'plan' | 'changes';
+    verdict: ReviewVerdict;
+    summary: string;
+    findings: ReviewFinding[];
+    sessionId: string;
+    /** M14 (§4): plan stage only */
+    confidence?: number | null;
+    belowBar?: boolean;
+    /** M14 (§3.2, R6-1): an escalation step written in the same unit as the verdict */
+    then?: (review: ReviewRow, used: number) => void;
+  }): { review: ReviewRow; used: number } {
     return this.db.tx(() => {
       if (this.db.get('SELECT id FROM reviews WHERE session_id = ?', r.sessionId)) throw new Error('This review round already has a verdict.');
       const used = this.reviewRoundsUsed(r.projectId, r.taskId, r.stage);
       const { lastInsertRowid } = this.db.run(
-        'INSERT INTO reviews (project_id, task_id, entity_id, stage, round, verdict, summary, findings, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO reviews (project_id, task_id, entity_id, stage, round, verdict, summary, findings, session_id, created_at, confidence, below_bar) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         r.projectId,
         r.taskId,
         r.taskId,
@@ -979,8 +1249,12 @@ export class Store {
         JSON.stringify(r.findings),
         r.sessionId,
         nowIso(),
+        r.confidence ?? null,
+        r.belowBar ? 1 : 0,
       );
-      return { review: this.getReview(lastInsertRowid)!, used: used + 1 };
+      const review = this.getReview(lastInsertRowid)!;
+      r.then?.(review, used + 1);
+      return { review, used: used + 1 };
     });
   }
   getReview(id: number): ReviewRow | undefined {
@@ -1032,6 +1306,11 @@ export class Store {
     summary: string;
     findings: ReviewFinding[];
     sessionId: string;
+    /** M14 (§4) */
+    confidence?: number | null;
+    belowBar?: boolean;
+    /** M14 (§3.2, R6-1): an escalation step written in the same unit as the verdict */
+    then?: (review: ReviewRow, used: number) => void;
   }): { review: ReviewRow; used: number } {
     return this.db.tx(() => {
       if (this.db.get('SELECT id FROM reviews WHERE session_id = ?', r.sessionId)) throw new Error('This plan review already has a verdict.');
@@ -1039,7 +1318,7 @@ export class Store {
       const used = this.planReviewsUsed(r.projectId, r.requestId, r.planningRound, epoch);
       const hash = this.db.get<{ h: string | null }>('SELECT plan_hash AS h FROM sessions WHERE id = ?', r.sessionId)?.h ?? null;
       const { lastInsertRowid } = this.db.run(
-        "INSERT INTO reviews (project_id, task_id, entity_id, stage, round, verdict, summary, findings, session_id, created_at, planning_round, revision, plan_epoch, plan_hash) VALUES (?, ?, ?, 'request_plan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO reviews (project_id, task_id, entity_id, stage, round, verdict, summary, findings, session_id, created_at, planning_round, revision, plan_epoch, plan_hash, confidence, below_bar) VALUES (?, ?, ?, 'request_plan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         r.projectId,
         r.requestId,
         r.requestId,
@@ -1053,8 +1332,12 @@ export class Store {
         r.revision,
         epoch,
         hash,
+        r.confidence ?? null,
+        r.belowBar ? 1 : 0,
       );
-      return { review: this.getReview(lastInsertRowid)!, used: used + 1 };
+      const review = this.getReview(lastInsertRowid)!;
+      r.then?.(review, used + 1);
+      return { review, used: used + 1 };
     });
   }
   /** R12-6: the plan reviews of a planning round are attached to the proposal it went out as. */
@@ -1326,7 +1609,7 @@ export class Store {
     const isStart = (e: QueueEntry) => e.kind === 'start' && e.entityId.startsWith('TASK-');
     const out: QueueEntry[] = [];
     for (const e of rows) {
-      if (e.kind === 'review' && e.entityId.startsWith('REQ-')) {
+      if ((e.kind === 'review' || e.kind === 'verify') && e.entityId.startsWith('REQ-')) {
         let i = out.length;
         while (i > 0 && isStart(out[i - 1]!) && out[i - 1]!.recovery === e.recovery) i--;
         out.splice(i, 0, e);
@@ -1747,6 +2030,216 @@ export class Store {
     const r = this.db.get<{ title: string | null; fork: number }>('SELECT title, fork FROM sessions WHERE id = ?', id);
     return { title: r?.title ?? null, fork: r?.fork === 1 };
   }
+  // ---------------------------------------------------------------- M14: escalation (§3, §7)
+
+  addEscalation(e: {
+    projectId: string;
+    entityId: string;
+    role: string;
+    level: number;
+    fromTier: string | null;
+    toTier: string | null;
+    reason: EscalationReason;
+    state?: EscalationState;
+    detail?: string | null;
+    sessionId?: string | null;
+    planEpoch?: number | null;
+  }): EscalationRow {
+    const { lastInsertRowid } = this.db.run(
+      'INSERT INTO model_escalations (project_id, entity_id, role, level, from_tier, to_tier, reason, state, detail, session_id, plan_epoch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      e.projectId,
+      e.entityId,
+      e.role,
+      e.level,
+      e.fromTier,
+      e.toTier,
+      e.reason,
+      e.state ?? 'applied',
+      e.detail ?? null,
+      e.sessionId ?? null,
+      e.planEpoch ?? null,
+      nowIso(),
+    );
+    return toEscalation(this.db.get('SELECT * FROM model_escalations WHERE id = ?', lastInsertRowid)!);
+  }
+  escalations(projectId: string, entityId: string): EscalationRow[] {
+    return this.db.all('SELECT * FROM model_escalations WHERE project_id = ? AND entity_id = ? ORDER BY id', projectId, entityId).map(toEscalation);
+  }
+  /** Every escalation row of a project (snapshot views compute levels with one query, §13). */
+  projectEscalations(projectId: string): EscalationRow[] {
+    return this.db.all('SELECT * FROM model_escalations WHERE project_id = ? ORDER BY id', projectId).map(toEscalation);
+  }
+  setEscalationState(id: number, state: EscalationState, sessionId?: string | null): void {
+    this.db.run('UPDATE model_escalations SET state = ?, session_id = COALESCE(?, session_id) WHERE id = ?', state, sessionId ?? null, id);
+  }
+
+  // ---------------------------------------------------------------- M14: verification (§5, §7)
+
+  insertVerification(v: { projectId: string; requestId: string; state: VerificationState; commands?: VerifyCommand[]; attempt?: number }): VerificationRow {
+    const run = (this.db.get<{ n: number | null }>('SELECT MAX(run) AS n FROM verifications WHERE project_id = ? AND request_id = ?', v.projectId, v.requestId)?.n ?? 0) + 1;
+    const t = nowIso();
+    const { lastInsertRowid } = this.db.run(
+      'INSERT INTO verifications (project_id, request_id, run, attempt, state, commands, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      v.projectId,
+      v.requestId,
+      run,
+      v.attempt ?? 1,
+      v.state,
+      JSON.stringify(v.commands ?? []),
+      t,
+      t,
+    );
+    return this.getVerification(lastInsertRowid)!;
+  }
+  getVerification(id: number): VerificationRow | undefined {
+    const r = this.db.get('SELECT * FROM verifications WHERE id = ?', id);
+    return r ? toVerification(r) : undefined;
+  }
+  verificationsFor(projectId: string, requestId: string): VerificationRow[] {
+    return this.db.all('SELECT * FROM verifications WHERE project_id = ? AND request_id = ? ORDER BY run', projectId, requestId).map(toVerification);
+  }
+  projectVerifications(projectId: string): VerificationRow[] {
+    return this.db.all('SELECT * FROM verifications WHERE project_id = ? ORDER BY request_id, run', projectId).map(toVerification);
+  }
+  latestVerification(projectId: string, requestId: string): VerificationRow | undefined {
+    const r = this.db.get('SELECT * FROM verifications WHERE project_id = ? AND request_id = ? ORDER BY run DESC LIMIT 1', projectId, requestId);
+    return r ? toVerification(r) : undefined;
+  }
+  openVerification(projectId: string, requestId: string): VerificationRow | undefined {
+    const qs = OPEN_VERIFICATION_STATES.map(() => '?').join(',');
+    const r = this.db.get(`SELECT * FROM verifications WHERE project_id = ? AND request_id = ? AND state IN (${qs}) ORDER BY run DESC LIMIT 1`, projectId, requestId, ...OPEN_VERIFICATION_STATES);
+    return r ? toVerification(r) : undefined;
+  }
+  openVerifications(): VerificationRow[] {
+    const qs = OPEN_VERIFICATION_STATES.map(() => '?').join(',');
+    return this.db.all(`SELECT * FROM verifications WHERE state IN (${qs}) ORDER BY id`, ...OPEN_VERIFICATION_STATES).map(toVerification);
+  }
+  verificationForSession(sessionId: string): VerificationRow | undefined {
+    const r = this.db.get('SELECT * FROM verifications WHERE session_id = ? ORDER BY id DESC LIMIT 1', sessionId);
+    return r ? toVerification(r) : undefined;
+  }
+  updateVerification(
+    id: number,
+    patch: Partial<{
+      state: VerificationState;
+      attempt: number;
+      baseCommit: string | null;
+      worktree: string | null;
+      commands: VerifyCommand[];
+      results: VerifyResult[] | null;
+      verdict: 'pass' | 'fail' | null;
+      summary: string | null;
+      criteria: VerifyCriterion[] | null;
+      followups: VerifyFollowup[] | null;
+      sessionId: string | null;
+      decidedBy: 'agent' | 'user' | null;
+      overrideReason: string | null;
+      error: string | null;
+    }>,
+  ): void {
+    const map: Record<string, string> = {
+      state: 'state',
+      attempt: 'attempt',
+      baseCommit: 'base_commit',
+      worktree: 'worktree',
+      commands: 'commands',
+      results: 'results',
+      verdict: 'verdict',
+      summary: 'summary',
+      criteria: 'criteria',
+      followups: 'followups',
+      sessionId: 'session_id',
+      decidedBy: 'decided_by',
+      overrideReason: 'override_reason',
+      error: 'error',
+    };
+    const json = new Set(['commands', 'results', 'criteria', 'followups']);
+    const cols: string[] = [];
+    const vals: unknown[] = [];
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      cols.push(`${map[k]} = ?`);
+      vals.push(json.has(k) ? (v === null ? null : JSON.stringify(v)) : v);
+    }
+    if (!cols.length) return;
+    cols.push('updated_at = ?');
+    vals.push(nowIso());
+    this.db.run(`UPDATE verifications SET ${cols.join(', ')} WHERE id = ?`, ...vals, id);
+  }
+  /** R6-1 style: record a verdict once (only while the run is reviewing and undecided). */
+  recordVerificationVerdict(id: number, v: { verdict: 'pass' | 'fail'; summary: string; criteria: VerifyCriterion[]; followups: VerifyFollowup[]; sessionId: string }): boolean {
+    return this.db.tx(() => {
+      const cur = this.getVerification(id);
+      if (!cur || cur.verdict || cur.state !== 'reviewing' || cur.sessionId !== v.sessionId) return false;
+      this.updateVerification(id, { verdict: v.verdict, summary: v.summary, criteria: v.criteria, followups: v.followups, decidedBy: 'agent' });
+      return true;
+    });
+  }
+
+  // ---------------------------------------------------------------- M14 Addendum A: usage-limit pause
+
+  getLimitPause(): LimitPauseRow | null {
+    const r = this.db.get('SELECT * FROM limit_pause WHERE id = 1');
+    if (!r) return null;
+    return {
+      window: (r.window as string | null) ?? null,
+      opusOnly: b(r.opus_only),
+      resetsAt: r.resets_at as string,
+      estimated: b(r.estimated),
+      probeSession: (r.probe_session as string | null) ?? null,
+      hold: b(r.hold),
+      createdAt: r.created_at as string,
+      updatedAt: r.updated_at as string,
+    };
+  }
+  /** A-1: create or extend the pause (never shortened unless `force`, i.e. the server reset it). */
+  setLimitPause(p: { window: string | null; opusOnly: boolean; resetsAt: string; estimated: boolean; force?: boolean }): LimitPauseRow {
+    const cur = this.getLimitPause();
+    const t = nowIso();
+    if (!cur) {
+      this.db.run(
+        'INSERT INTO limit_pause (id, window, opus_only, resets_at, estimated, created_at, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)',
+        p.window,
+        p.opusOnly ? 1 : 0,
+        p.resetsAt,
+        p.estimated ? 1 : 0,
+        t,
+        t,
+      );
+    } else {
+      const later = p.force || Date.parse(p.resetsAt) > Date.parse(cur.resetsAt);
+      // a full (non-Opus) pause widens an Opus-only one; never the other way round
+      const opusOnly = cur.opusOnly && p.opusOnly;
+      this.db.run(
+        'UPDATE limit_pause SET window = ?, opus_only = ?, resets_at = ?, estimated = ?, probe_session = NULL, updated_at = ? WHERE id = 1',
+        later ? p.window : cur.window,
+        opusOnly ? 1 : 0,
+        later ? p.resetsAt : cur.resetsAt,
+        later ? (p.estimated ? 1 : 0) : cur.estimated ? 1 : 0,
+        t,
+      );
+    }
+    return this.getLimitPause()!;
+  }
+  setLimitPauseProbe(sessionId: string | null): void {
+    this.db.run('UPDATE limit_pause SET probe_session = ?, updated_at = ? WHERE id = 1', sessionId, nowIso());
+  }
+  /** A-6/A-7: "Don't auto-resume" holds the pause until the user resumes. */
+  setLimitPauseHold(hold: boolean): void {
+    this.db.run('UPDATE limit_pause SET hold = ?, updated_at = ? WHERE id = 1', hold ? 1 : 0, nowIso());
+  }
+  clearLimitPause(): void {
+    this.db.run('DELETE FROM limit_pause WHERE id = 1');
+  }
+  /** A-2: sessions waiting for the usage limit, in the order they were stopped. */
+  limitWaitingSessions(): SessionRow[] {
+    return this.db.all("SELECT * FROM sessions WHERE status = 'waiting_limit' ORDER BY limit_wait_at, rowid").map(toSession);
+  }
+  markLimitWaiting(sessionId: string): void {
+    const t = nowIso();
+    this.db.run("UPDATE sessions SET status = 'waiting_limit', limit_wait_at = COALESCE(limit_wait_at, ?), updated_at = ? WHERE id = ?", t, t, sessionId);
+  }
+
   adoptedSessions(projectId: string): SessionRow[] {
     return this.db
       .all("SELECT * FROM sessions WHERE project_id = ? AND origin = 'adopted' ORDER BY created_at DESC, rowid DESC", projectId)

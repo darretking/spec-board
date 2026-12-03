@@ -25,6 +25,12 @@ import { getSection } from '../model/markdown.js';
 import { oneLine, PROPOSAL_TITLE_MAX } from '../model/proposal.js';
 import { entityWorkdir } from '../config/paths.js';
 import { OpLocks } from '../core/op-locks.js';
+import { resumeModel, tierLabel, tierOf, type ResolvedModel } from '../agent/models.js';
+import { declinePending, entityLevel, escalateOnFailure, resolveFor } from '../core/escalation.js';
+import type { EscalationRow, VerificationRow, VerifyResult } from '../db/store.js';
+import { commandArgv, parseCriteria, resolveVerifyCommands, verifierPrompt } from '../core/verify.js';
+import { sessionEnv } from '../agent/claude.js';
+import { git } from '../git/git.js';
 
 
 interface Live {
@@ -52,7 +58,21 @@ interface Live {
   promptPending: Set<number>;
   /** a task worktree session: every turn end is committed (R4-7) */
   commits: boolean;
+  /** M14 Addendum A: a rejected rate-limit event arrived in this turn */
+  limitHit?: boolean;
+  /** M14: the session's resolved tier (Opus-only limit windows, "Opus unavailable") */
+  tier?: string | null;
 }
+
+/** M14 Addendum A (A-3): the prompt of a session resumed after a usage-limit pause. */
+export const LIMIT_RESUME_PROMPT = 'The usage limit has reset — continue where you left off.';
+/** A-1: the pause when the event reports no reset time (re-probed). */
+const LIMIT_UNKNOWN_MS = 30 * 60_000;
+/** A-3: resume this long after the reset. */
+const LIMIT_GRACE_MS = 2 * 60_000;
+
+/** A verification run's command runner (tests inject a fake; default: the worktree manager's). */
+export type VerifyCommandRunner = (o: { wt: string; cwd: string; argv: string[]; timeoutS: number; env: Record<string, string | undefined>; signal: AbortSignal }) => Promise<{ exit: number | null; timedOut: boolean; durationMs: number; outputTail: string }>;
 
 export type CommitTurnFn = (
   svc: ProjectService,
@@ -76,6 +96,10 @@ export interface OrchestratorOptions {
   head?: (cwd: string) => Promise<string | null>;
   /** M4: real git worktrees (workdir, commit per turn, undo). Absent: scratch dirs (M2 behaviour). */
   worktrees?: WorktreeManager;
+  /** M14 (§5.2): runs one verify command (test seam; default: WorktreeManager.runVerifyCommand) */
+  verifyCommand?: VerifyCommandRunner;
+  /** M14 Addendum A: clock (tests) */
+  now?: () => number;
 }
 
 /** A per-session rewind instruction for the next launch (R4-8, §5). */
@@ -220,6 +244,7 @@ export class Orchestrator {
     if (this.pumping || this.closed) return;
     this.pumping = true;
     try {
+      this.recheckWaitingBase();
       const blocked = new Map<string, boolean>();
       const ok = (pid: string) => {
         if (!blocked.has(pid)) blocked.set(pid, !this.launchable(pid));
@@ -227,13 +252,14 @@ export class Orchestrator {
       };
       for (;;) {
         if (this.runningCount() >= this.maxAgents()) break;
+        const pause = this.activePause();
         const next = this.o.store
           .queue()
           // review #3: an entry whose task is held by a git action (merge, revert, PR, undo…) stays queued
-          .find((q) => !this.live.has(key(q.projectId, q.entityId)) && !this.starting.has(key(q.projectId, q.entityId)) && !this.ops.holder(q.projectId, q.entityId) && ok(q.projectId));
+          .find((q) => !this.live.has(key(q.projectId, q.entityId)) && !this.starting.has(key(q.projectId, q.entityId)) && !this.ops.holder(q.projectId, q.entityId) && ok(q.projectId) && !this.limitBlocks(q, pause));
         if (!next) {
-          // C1 / R6-12: free slots take planned tasks of auto-pickup projects (round-robin)
-          if (this.autoPickup(ok)) continue;
+          // C1 / R6-12: free slots take planned tasks of auto-pickup projects (round-robin); A-2: not while paused
+          if (!pause && this.autoPickup(ok)) continue;
           break;
         }
         this.o.store.dequeue(next.projectId, next.entityId);
@@ -353,6 +379,8 @@ export class Orchestrator {
   }
 
   private failLaunch(projectId: string, entityId: string, e: unknown): void {
+    // S3: a probe that could not even launch does not hold the pause
+    if (this.activePause()?.probeSession === key(projectId, entityId)) queueMicrotask(() => this.probeEnded(projectId, entityId));
     try {
       const svc = this.o.registry.get(projectId);
       // stopped while launching (cancel, activate_direct, stop): nobody waits for this launch
@@ -416,6 +444,8 @@ export class Orchestrator {
 
   private async launch(entry: QueueEntry): Promise<void> {
     const { projectId, entityId, kind } = entry;
+    // M14 (§11): a REQ `verify` entry runs the verifier (before the review/reviewer check)
+    if (entityId.startsWith('REQ-') && (kind === 'verify' || entry.role === 'verifier')) return this.launchVerifier(entry);
     // M12 (R12-5): a REQ `review` entry runs the independent plan reviewer
     if (entityId.startsWith('REQ-')) return kind === 'review' || entry.role === 'reviewer' ? this.launchPlanReviewer(entry) : this.launchRequest(entry);
     if (entityId.startsWith('OUT-')) return this.launchAdopted(entry);
@@ -477,6 +507,7 @@ export class Orchestrator {
     // Review #12: the folded-in messages stay 'queued' until the agent shows it received them
     // (user_delivered or its first output); an error turn with no output leaves them queued.
 
+    const m = this.launchModel(svc, entityId, role, { resume: !!resumeId, prev });
     const session = this.o.store.createSession({
       projectId,
       entityId,
@@ -485,7 +516,9 @@ export class Orchestrator {
       cwd,
       mode,
       claudeSessionId: resumeId,
+      ...this.sessionModelCols(m),
     });
+    this.applyPending(svc, entityId, m, session.id);
     // carry the rewind target until the SDK reports the session (cleared on the `session` event)
     if (resumeAt) this.o.store.updateSession(session.id, { resumeAt, dropTurnUuid: dropTurn });
     if (forkSource) this.o.store.updateSession(session.id, { forkSource });
@@ -496,7 +529,7 @@ export class Orchestrator {
       cwd,
       projectRoot: svc.root,
       prompt,
-      appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title, lead: task.frontmatter.lead, parentTask: task.frontmatter.parent_task }),
+      appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title, lead: task.frontmatter.lead, parentTask: task.frontmatter.parent_task, style: this.agentStyle() }),
       mode,
       tools,
       resumeSessionId: resumeId ?? undefined,
@@ -507,6 +540,8 @@ export class Orchestrator {
       planDir,
       promptMessageId,
       priorCostUsd: resumeId ? this.o.store.priorCostFor(resumeId) : undefined,
+      priorModelUsage: resumeId ? this.o.store.priorModelUsageFor(resumeId) : undefined,
+      model: m.model,
     });
     const turn = this.o.store.startTurn(session.id, resumeId, commitBefore, promptMessageId !== undefined ? messageUuid(promptMessageId) : null);
     this.o.store.updateSession(session.id, { status: 'running' });
@@ -525,9 +560,10 @@ export class Orchestrator {
       held: new Set(),
       cwd,
       commitBefore,
-      promptMsgIds: queued.map((m) => m.id),
-      promptPending: new Set(queued.map((m) => m.id)),
+      promptMsgIds: queued.map((x) => x.id),
+      promptPending: new Set(queued.map((x) => x.id)),
       commits,
+      tier: m.res.tier,
     };
     this.live.set(key(projectId, entityId), l);
     // Now counted as live; drop the 'starting' mark so runningCount() does not count it twice.
@@ -577,6 +613,10 @@ export class Orchestrator {
       readOnlyInPlace: true,
       promptMessageId,
       priorCostUsd: forkSource ? undefined : this.o.store.priorCostFor(resumeId),
+      // R14-2: resume on the model the session last ran on, when Specboard recorded it. An outside
+      // session adopted from the terminal has no recorded model: it keeps Claude Code's own choice
+      // (the user picked that model in their terminal; Specboard has no better one to pass).
+      model: prev.model ?? this.lastTurnModel(prev.id) ?? undefined,
     });
     const turn = this.o.store.startTurn(session.id, resumeId, null, messageUuid(promptMessageId));
     this.o.store.updateSession(session.id, { status: 'running' });
@@ -613,6 +653,11 @@ export class Orchestrator {
   private async forkOf(source: string, dir: string): Promise<{ resumeId: string; forkSource: string | null }> {
     if (this.o.runner.fork) return { resumeId: await this.o.runner.fork(source, dir), forkSource: null };
     return { resumeId: source, forkSource: source };
+  }
+
+  /** The model the SDK reported for a session's latest turn (S7), or null. */
+  private lastTurnModel(sessionId: string): string | null {
+    return [...this.o.store.turnsForSession(sessionId)].reverse().find((t) => t.model)?.model ?? null;
   }
 
   /** The last finished implementer turn's summary (reviewer turns excluded, R6-1). */
@@ -744,6 +789,11 @@ export class Orchestrator {
         break;
       case 'rate_limit':
         this.o.store.addRateLimit(l.projectId, l.entityId, ev.info); // R4-15: M8 shows the latest
+        // M14 Addendum A (A-1): a rejected window pauses Specboard
+        if ((ev.info as { status?: string } | null)?.status === 'rejected') {
+          l.limitHit = true;
+          this.limitHit(ev.info as Record<string, unknown>, l);
+        }
         break;
       case 'exit':
         break;
@@ -767,7 +817,7 @@ export class Orchestrator {
       if (l.commits) commitAfter = await this.commitTurnOf(l, ev.summary, ev.isError ? ' (error)' : '');
     } catch (e) {
       const msg = `Committing the turn failed: ${e instanceof Error ? e.message : String(e)}`;
-      store.endTurn(l.turnId, { status: 'error', summary: ev.summary, usage: ev.usage, costUsd: ev.costUsd, lastMessageId: ev.lastMessageId ?? null });
+      store.endTurn(l.turnId, { status: 'error', summary: ev.summary, usage: ev.usage, costUsd: ev.costUsd, lastMessageId: ev.lastMessageId ?? null, model: ev.model ?? null, modelUsage: ev.modelUsage ?? null });
       svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: msg } });
       svc.raiseNeedsYou(l.entityId, 'error', msg);
       this.release(l, 'error');
@@ -775,7 +825,7 @@ export class Orchestrator {
     }
     if (!this.current(l)) {
       // stopped while committing: the stop path owns the bookkeeping
-      store.endTurn(l.turnId, { status: 'interrupted', summary: ev.summary, usage: ev.usage, costUsd: ev.costUsd, commitAfter, lastMessageId: ev.lastMessageId ?? null });
+      store.endTurn(l.turnId, { status: 'interrupted', summary: ev.summary, usage: ev.usage, costUsd: ev.costUsd, commitAfter, lastMessageId: ev.lastMessageId ?? null, model: ev.model ?? null, modelUsage: ev.modelUsage ?? null });
       return;
     }
     // R6-8: a subtask merge left in progress was concluded by this turn's commit
@@ -787,7 +837,17 @@ export class Orchestrator {
       costUsd: ev.costUsd,
       commitAfter,
       lastMessageId: ev.lastMessageId ?? null,
+      model: ev.model ?? null,
+      modelUsage: ev.modelUsage ?? null,
     });
+
+    // M14 Addendum A (A-2): a turn stopped by the usage limit is not an error — the session waits
+    if (ev.isError && (l.limitHit || ev.errorCode === 'rate_limit') && !isOut) {
+      this.limitWait(l, svc, ev);
+      return;
+    }
+    // A-4 / S3: any turn end of the probe that was not limited ends the pause (success or error)
+    this.limitProbeSucceeded(l);
 
     // Review #1: the SDK already has more queued user turns (result.queued_turn_count > 0) — the
     // next turn of the same session follows on its own: like D-30, but nothing to send.
@@ -802,6 +862,11 @@ export class Orchestrator {
       return;
     }
 
+    // M14 (§5.2): the verifier's turn ends the run — its recorded verdict decides
+    if (l.role === 'verifier') {
+      this.verifierTurnEnd(l, svc, ev);
+      return;
+    }
     // M6 (R6-1): a reviewer's turn ends the round — its verdict decides; held user messages wait.
     if (l.role === 'reviewer' && isReq) {
       this.planReviewTurnEnd(l, svc, ev);
@@ -865,8 +930,23 @@ export class Orchestrator {
       return;
     }
     if (ev.isError) {
-      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: ev.summary, ...(isOut ? {} : { retry: isReq ? 'request' : 'session' }) } });
-      if (!isOut) svc.raiseNeedsYou(l.entityId, 'error', ev.summary || 'The agent turn failed.');
+      // M14 (§3.1, R14-5): an agent failure of the implementer records a pending escalation step;
+      // infrastructure never escalates. Opus unavailable on the account raises a clear needs-you.
+      let extra: Record<string, unknown> = {};
+      let text = ev.summary;
+      if (!isReq && !isOut && l.role === 'implementer' && ev.errorKind === 'agent') {
+        const step = escalateOnFailure(store, svc, { taskId: l.entityId, detail: 'after a failed turn', sessionId: l.sessionId });
+        if (step?.row && step.row.state === 'pending') extra = { escalateTo: step.row.toTier, escalateFrom: step.row.fromTier };
+        if (step?.message) svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'status', content: step.content });
+      }
+      if ((ev.errorCode === 'model_not_found' || ev.errorCode === 'invalid_request') && (l.tier === 'opus' || /opus/i.test(ev.model ?? ''))) {
+        text = 'Opus unavailable on this account — set max_tier: sonnet';
+        extra = { ...extra, opusUnavailable: true };
+      }
+      // R14-11: a plan-limit error on an Opus session offers "Retry on Sonnet"
+      if (ev.errorKind === 'infra' && (l.tier === 'opus' || /opus/i.test(ev.model ?? '')) && (l.limitHit || ev.errorCode === 'rate_limit' || ev.errorCode === 'billing_error')) extra = { ...extra, retryOnSonnet: true };
+      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text, ...(isOut ? {} : { retry: isReq ? 'request' : 'session' }), ...extra } });
+      if (!isOut) svc.raiseNeedsYou(l.entityId, 'error', text || 'The agent turn failed.');
       this.release(l, 'error');
       return;
     }
@@ -916,6 +996,10 @@ export class Orchestrator {
     switch (statusNow) {
       case 'planning': {
         if (!x.planSeen) {
+          // M14 (§3.1): a plan-first turn without a plan is a failed attempt
+          const step = escalateOnFailure(this.o.store, svc, { taskId: x.entityId, detail: 'after a planning turn without a plan' });
+          if (step?.message) svc.appendMessage({ entityId: x.entityId, role: 'system', kind: 'status', content: step.content });
+          svc.appendMessage({ entityId: x.entityId, role: 'system', kind: 'error', content: { text: 'The planning turn ended without a plan.', retry: 'session', ...(step?.row?.state === 'pending' ? { escalateTo: step.row.toTier, escalateFrom: step.row.fromTier } : {}) } });
           svc.raiseNeedsYou(x.entityId, 'error', 'The planning turn ended without a plan.');
           return;
         }
@@ -930,6 +1014,8 @@ export class Orchestrator {
           svc.raiseNeedsYou(x.entityId, 'error', r.reason);
           return;
         }
+        // M14 Addendum B (B-2): an unreviewed plan auto-confirms only with confirm_unreviewed_plans
+        if (this.maybeAutoConfirm(svc, x.entityId, null)) break;
         svc.setStatusLine(x.entityId, 'Plan ready — needs your OK');
         svc.raiseNeedsYou(x.entityId, 'plan', 'A plan is ready for you to confirm.');
         break;
@@ -1215,9 +1301,11 @@ export class Orchestrator {
   }
 
   /** "Restart session": enqueue a restart for a running-status task that has no live session. */
-  restartSession(projectId: string, taskId: string): void {
+  restartSession(projectId: string, taskId: string, opts: { escalate?: boolean } = {}): void {
     this.ops.assertFree(projectId, taskId); // review #3
     const svc = this.o.registry.get(projectId);
+    // M14 (§3.2): "Retry without escalating" declines the pending step
+    if (opts.escalate === false) declinePending(this.o.store, svc, taskId, 'implementer');
     const status = svc.getTask(taskId).frontmatter.status;
     const k = key(projectId, taskId);
     if (this.live.has(k) || this.starting.has(k)) throw new ServiceError('The agent is already running.', 'busy', 409);
@@ -1230,7 +1318,10 @@ export class Orchestrator {
   /** Stop and dequeue an entity (stop, abandon, cancel, pr_merged). */
   async stop(projectId: string, entityId: string): Promise<void> {
     this.o.store.dequeue(projectId, entityId);
+    // S3: a stopped (or abandoned / cancelled) probe does not hold the pause
+    if (this.activePause()?.probeSession === key(projectId, entityId)) queueMicrotask(() => this.probeEnded(projectId, entityId));
     const k = key(projectId, entityId);
+    this.verifyAborts.get(k)?.abort(); // M14: a verification command phase stops too
     if (this.starting.has(k)) this.cancelled.add(k);
     try {
       await this.interruptLive(projectId, entityId);
@@ -1373,9 +1464,15 @@ export class Orchestrator {
           case 'cancel':
           case 'activate_direct':
             void this.stop(projectId, requestId).catch(() => undefined);
+            // M14 (§5.3): a cancelled request's open verification run is superseded
+            if (event.type === 'cancel') void this.supersedeVerification(this.o.registry.get(projectId), requestId).catch(() => undefined);
             break;
           case 'accept_proposal':
             this.deliverHeldOnAccept(projectId, requestId);
+            break;
+          case 'tasks_changed':
+            // M14 (§5.3): a task added while verifying → active → the open run is superseded
+            this.syncVerification(this.o.registry.get(projectId), requestId);
             break;
         }
         // R6-12: newly planned tasks may be picked up automatically
@@ -1514,7 +1611,7 @@ export class Orchestrator {
     if (!resumeId) {
       head.push(
         role === 'planner'
-          ? plannerPrompt(req, { specIndex: specIndexText(svc, rid), taskDefaults: req.frontmatter.task_defaults ?? null })
+          ? plannerPrompt(req, { specIndex: specIndexText(svc, rid), taskDefaults: req.frontmatter.task_defaults ?? null, models: svc.config().models })
           : clarifierPrompt(req, { threshold, rejection: round > 0 ? lastRejection(svc, rid) : null, reviewFindings: round > 0 ? this.lastReviewFindings(projectId, rid, round - 1) : null }),
       );
     }
@@ -1530,7 +1627,9 @@ export class Orchestrator {
         content: { text: `${role === 'planner' ? 'Planner' : 'Clarifier'} started · round ${round + 1}`, boundary: { role, round } },
       });
     }
-    const session = store.createSession({ projectId, entityId: rid, requestId: rid, role, cwd, mode: 'edit', claudeSessionId: resumeId, round });
+    const m = this.launchModel(svc, rid, role, { resume: !!resumeId, prev });
+    const session = store.createSession({ projectId, entityId: rid, requestId: rid, role, cwd, mode: 'edit', claudeSessionId: resumeId, round, ...this.sessionModelCols(m) });
+    this.applyPending(svc, rid, m, session.id);
     const promptMessageId = queued.length ? queued[queued.length - 1]!.id : undefined;
     const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId: rid, role, taskId: null, requestId: rid, round, cwd });
     const handle = this.o.runner.start({
@@ -1538,13 +1637,15 @@ export class Orchestrator {
       cwd,
       projectRoot: svc.root,
       prompt,
-      appendSystemPrompt: rolePrompt(role, { threshold }),
+      appendSystemPrompt: rolePrompt(role, { threshold, style: this.agentStyle() }),
       // R5-3: never plan mode; the read-only role policy applies
       mode: 'edit',
       resumeSessionId: resumeId ?? undefined,
       tools,
       promptMessageId,
       priorCostUsd: resumeId ? store.priorCostFor(resumeId) : undefined,
+      priorModelUsage: resumeId ? store.priorModelUsageFor(resumeId) : undefined,
+      model: m.model,
     });
     const turn = store.startTurn(session.id, resumeId, null, promptMessageId !== undefined ? messageUuid(promptMessageId) : null);
     store.updateSession(session.id, { status: 'running' });
@@ -1563,9 +1664,10 @@ export class Orchestrator {
       held: new Set(),
       cwd,
       commitBefore: null,
-      promptMsgIds: queued.map((m) => m.id),
-      promptPending: new Set(queued.map((m) => m.id)),
+      promptMsgIds: queued.map((x) => x.id),
+      promptPending: new Set(queued.map((x) => x.id)),
       commits: false,
+      tier: m.res.tier,
     };
     this.live.set(k, l);
     this.starting.delete(k);
@@ -1799,6 +1901,8 @@ export class Orchestrator {
         spec_refs: t.frontmatter.spec_refs,
         description: getSection(t.sections, 'Description')?.trim() ?? '',
         acceptance: getSection(t.sections, 'Acceptance criteria')?.trim() ?? '',
+        model: t.frontmatter.model ?? null,
+        model_reason: t.frontmatter.model_reason ?? null,
       }));
     const { staged, checks } = this.stagedSummary(svc, rid, rr.round);
     const prev = store.currentPlanReviews(projectId, rid).at(-1) ?? null;
@@ -1817,13 +1921,16 @@ export class Orchestrator {
       cwd,
       projectRoot: svc.root,
       prompt,
-      appendSystemPrompt: rolePrompt('reviewer', { entityKind: 'request', requestId: rid, title: req.frontmatter.title }),
+      appendSystemPrompt: rolePrompt('reviewer', { entityKind: 'request', requestId: rid, title: req.frontmatter.title, minConfidence: svc.config().plan_review.min_confidence, style: this.agentStyle() }),
       mode: 'edit',
       planReview: true,
     };
+    // M14 (§1 layer 4): the plan reviewer runs on Opus by default (judges never escalate)
+    const pm = this.launchModel(svc, rid, 'reviewer', { resume: false, planReview: true });
+    opts.model = pm.model;
     // §0: never the planner's session — a fresh one of its own, every review
     this.assertIndependentReview(projectId, rid, opts);
-    const session = store.createSession({ projectId, entityId: rid, requestId: rid, role: 'reviewer', cwd, mode: 'edit', round: rr.round });
+    const session = store.createSession({ projectId, entityId: rid, requestId: rid, role: 'reviewer', cwd, mode: 'edit', round: rr.round, ...this.sessionModelCols(pm) });
     // review #8: the plan this reviewer is given (the dock flags a plan changed after its review)
     store.setSessionPlanHash(session.id, svc.planHash(rid, store.planningDraft(projectId, rid, rr.round)?.files ?? []));
     svc.appendMessage({
@@ -1909,6 +2016,9 @@ export class Orchestrator {
     store.setPlanState(svc.id, rid, { planState: 'revising', revision: rr.revision + 1 });
     const lines = [`An independent reviewer requested changes to your plan (review ${review.round} of ${rounds}): ${review.summary}`];
     for (const f of review.findings) lines.push(`- [${f.severity}${f.area ? ` · ${f.area}` : ''}]${f.target ? ` ${f.target}:` : ''} ${f.text}`);
+    if (review.belowBar && review.confidence !== null) lines.push(`The reviewer rated the plan ${review.confidence}% (bar ${svc.config().plan_review.min_confidence}%). Address what would raise it.`);
+    const esc = this.escalationNote(svc, rid, review);
+    if (esc) lines[0] = `${lines[0]} ${esc}`;
     lines.push('Revise the plan with your tools (fix the draft tasks, criteria, plan and staged spec proposal in place), then call finish_planning again and end your turn.');
     svc.appendMessage({ entityId: rid, role: 'system', kind: 'text', content: { text: lines.join('\n'), reviewId: review.id }, delivery: 'queued' });
     svc.setStatusLine(rid, `Plan review ${review.round}/${rounds}: changes requested — revising`);
@@ -1990,7 +2100,17 @@ export class Orchestrator {
         content: { text: `The plan reviewer still requested changes (review ${o.review.round}); ${pid} goes to you with its open findings.`, exhausted: true, reviewId: o.review.id, proposal: pid },
       });
     }
-    const note = o.audit?.kind === 'plan_review_skipped' ? ' (plan review skipped)' : o.exhausted ? ' — reviewer still requested changes' : o.review ? ' (plan review approved)' : '';
+    const bar = svc.config().plan_review.min_confidence;
+    const note =
+      o.review?.belowBar && o.review.confidence !== null
+        ? ` — plan review: ${o.review.confidence}%, below the ${bar}% bar`
+        : o.audit?.kind === 'plan_review_skipped'
+          ? ' (plan review skipped)'
+          : o.exhausted
+            ? ' — reviewer still requested changes'
+            : o.review
+              ? ' (plan review approved)'
+              : '';
     svc.setStatusLine(rid, `Plan + ${drafts} task${drafts === 1 ? '' : 's'} drafted${note}`);
     this.emitBoard(svc.id, [rid, pid]);
     return true;
@@ -2087,6 +2207,8 @@ export class Orchestrator {
     const svc = this.o.registry.get(projectId);
     const k = key(projectId, rid);
     const wasActive = this.live.has(k) || this.starting.has(k) || this.o.store.queue().some((q) => q.projectId === projectId && q.entityId === rid);
+    // M14 (§5.3): Stop while verifying stops the run (Retry verification / Mark done)
+    if (svc.getRequest(rid).frontmatter.status === 'verifying' && (await this.stopVerification(svc, rid))) return;
     const recorded = this.liveReviewVerdict(projectId, rid);
     await this.stop(projectId, rid);
     if (!wasActive) return;
@@ -2208,9 +2330,12 @@ export class Orchestrator {
       range,
       implementerSummary: this.lastSummary(projectId, entityId),
       previous: prevReview ? { round: prevReview.round, verdict: prevReview.verdict, summary: prevReview.summary } : null,
+      minConfidence: svc.config().plan_review.min_confidence,
     });
+    // R14-9: the task plan reviewer keeps the reviewer role's model
+    const rm = this.launchModel(svc, entityId, 'reviewer', { resume: false });
     // A1: fresh every round; the held user messages are not shown to the reviewer
-    const session = store.createSession({ projectId, entityId, requestId: task.frontmatter.parent, role: 'reviewer', cwd, mode: 'edit' });
+    const session = store.createSession({ projectId, entityId, requestId: task.frontmatter.parent, role: 'reviewer', cwd, mode: 'edit', ...this.sessionModelCols(rm) });
     svc.appendMessage({
       entityId,
       sessionId: session.id,
@@ -2224,9 +2349,10 @@ export class Orchestrator {
       cwd,
       projectRoot: svc.root,
       prompt,
-      appendSystemPrompt: rolePrompt('reviewer', { taskId: entityId, title: task.frontmatter.title }),
+      appendSystemPrompt: rolePrompt('reviewer', { taskId: entityId, title: task.frontmatter.title, style: this.agentStyle() }),
       mode: 'edit',
       tools,
+      model: rm.model,
     };
     this.assertIndependentReview(projectId, entityId, opts); // §0
     const handle = this.o.runner.start(opts);
@@ -2284,6 +2410,9 @@ export class Orchestrator {
     const lines = [`An AI reviewer requested changes (round ${review.round} of ${t.review_rounds}): ${review.summary}`];
     for (const f of review.findings) lines.push(`- [${f.severity}]${f.file ? ` ${f.file}${f.line ? `:${f.line}` : ''}` : ''} ${f.text}`);
     lines.push(review.stage === 'plan' ? 'Revise the plan accordingly and submit it again.' : 'Address these findings, then end your turn.');
+    if (review.stage === 'plan' && review.belowBar && review.confidence !== null) lines.push(`The reviewer rated the plan ${review.confidence}% (bar ${svc.config().plan_review.min_confidence}%): address what would raise it.`);
+    const esc = this.escalationNote(svc, taskId, review);
+    if (esc) lines[0] = `${lines[0]} ${esc}`;
     svc.appendMessage({ entityId: taskId, role: 'system', kind: 'text', content: { text: lines.join('\n'), reviewId: review.id }, delivery: 'queued' });
     svc.setStatusLine(taskId, `AI review round ${review.round} of ${t.review_rounds}: changes requested — revising`);
     this.enqueue(svc.id, taskId, 'implementer', 'resume');
@@ -2301,9 +2430,17 @@ export class Orchestrator {
       }
       const note = exhausted ? 'Rounds used up — the last review still requested changes' : '';
       if (exhausted) svc.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: `${note}.`, exhausted: true, reviewId: review?.id ?? null } });
+      // M14 Addendum B (B-1): Auto confirms a task plan the plan review approved at or above the bar
+      if (stage === 'plan' && !exhausted && this.maybeAutoConfirm(svc, taskId, review)) {
+        if (store.queuedMessages(svc.id, taskId).some((m) => (m.content as { held?: boolean } | null)?.held === true)) void this.routeQueued(svc.id, taskId).catch(() => undefined);
+        return;
+      }
       if (stage === 'plan') {
-        svc.setStatusLine(taskId, exhausted ? 'Plan ready — rounds used up, needs your OK' : 'Plan ready (AI approved) — needs your OK');
-        svc.raiseNeedsYou(taskId, 'plan', exhausted ? `${note}. A plan is ready for you to confirm.` : 'A plan is ready for you to confirm (AI review approved).');
+        const below = !!review?.belowBar && review.confidence !== null;
+        const bar = svc.config().plan_review.min_confidence;
+        const flag = below ? ` Plan review: ${review!.confidence}% — below the ${bar}% bar.` : '';
+        svc.setStatusLine(taskId, below ? `Plan ready — ${review!.confidence}%, below the ${bar}% bar — needs your OK` : exhausted ? 'Plan ready — rounds used up, needs your OK' : 'Plan ready (AI approved) — needs your OK');
+        svc.raiseNeedsYou(taskId, 'plan', (exhausted ? `${note}. A plan is ready for you to confirm.` : 'A plan is ready for you to confirm (AI review approved).') + flag);
       } else {
         this.finishedFlag(
           svc,
@@ -2404,6 +2541,8 @@ export class Orchestrator {
           }
           // a lead that ends: nobody waits for its subtasks any more
           if (t?.lead && (res.to === 'done' || res.to === 'abandoned')) this.o.store.deleteWaitsOf(projectId, taskId);
+          // M14 (§5.1, R14-7): the request is verifying → start a run; left verifying → supersede it
+          if (t) this.syncVerification(svc, t.parent);
         } catch (e) {
           process.stderr.write(`specboard: task event follow-up failed: ${e instanceof Error ? e.message : String(e)}\n`);
         }
@@ -2774,6 +2913,9 @@ export class Orchestrator {
         await this.pump();
       })();
     }
+    // M14 (§16): open verification runs, and Addendum A: a usage-limit pause that expired meanwhile
+    this.recoverVerifications();
+    this.recoverLimitPause();
     // A task left in 'queued' without a queue row (crash between the start event and enqueue).
     const inQueue = new Set(store.queue().map((q) => key(q.projectId, q.entityId)));
     for (const p of this.o.registry.list()) {
@@ -2818,6 +2960,761 @@ export class Orchestrator {
     return { interrupted: stuck.length, resumed };
   }
 
+  /** M14 Addendum F: the agents' prose style, read at every launch. */
+  private agentStyle(): 'concise' | 'normal' {
+    return this.o.store.getSettings().agent_style === 'normal' ? 'normal' : 'concise';
+  }
+
+  // ------------------------------------------------------------------ M14 Addendum B: Auto confirms reviewed task plans
+
+  /**
+   * B-1 / B-2: with Auto on and auto.confirm_plans, a task plan the AI plan review approved at or
+   * above the bar is confirmed by actor `auto` and implementation continues. Returns whether it did.
+   * Waits for the user (false) on: changes requested or below the bar, no review (unless
+   * confirm_unreviewed_plans), an open question, a terminal-filed request, Auto off, a limit pause.
+   */
+  private maybeAutoConfirm(svc: ProjectService, taskId: string, review: ReviewRow | null): boolean {
+    try {
+      const cfg = svc.config();
+      if (!this.o.store.getProject(svc.id)?.autoPickup) return false;
+      if (!cfg.auto.confirm_plans) return false;
+      if (this.activePause()) return false;
+      const t = svc.getTask(taskId);
+      if (t.frontmatter.status !== 'awaiting_plan_confirm') return false;
+      if (this.o.store.openQuestions(svc.id, taskId).length) return false;
+      // B-2: terminal-filed work waits — a terminal request, or a todo / adopted task (terminal todos are created_via 'todo')
+      if (t.frontmatter.created_via === 'todo' || t.frontmatter.created_via === 'adopted') return false;
+      const req = svc.repo.readRequest(t.frontmatter.parent);
+      if (!req || req.frontmatter.created_via === 'terminal') return false;
+      const bar = cfg.plan_review.min_confidence;
+      if (review) {
+        if (review.verdict !== 'approve' || review.belowBar) return false;
+        if (bar > 0 && (review.confidence === null || review.confidence < bar)) return false;
+      } else if (!cfg.auto.confirm_unreviewed_plans) return false;
+      const r = svc.taskEvent('auto', taskId, { type: 'confirm_plan' });
+      if (!r.ok) return false;
+      const why = review ? `Auto is on and the plan review approved it${review.confidence !== null ? ` (confidence ${review.confidence}%)` : ''}` : 'Auto is on and unreviewed plans are confirmed automatically in this project';
+      svc.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: `Plan confirmed automatically — ${why}.`, autoConfirmed: true, reviewId: review?.id ?? null } });
+      svc.setStatusLine(taskId, 'Plan confirmed automatically — implementing');
+      void this.afterConfirmPlan(svc.id, taskId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------------------------ M14: models and escalation (§1, §3, §11)
+
+  /**
+   * §11: resolve the model of a launch. Author roles apply their escalation level (a pending step is
+   * consumed by this launch); a resume always passes an explicit model (R14-2).
+   */
+  private launchModel(svc: ProjectService, entityId: string, role: string, o: { resume: boolean; prev?: SessionRow; planReview?: boolean }): { res: ResolvedModel; model: string | null; level: number; pending: EscalationRow | null } {
+    const { store } = this.o;
+    const author = role === 'implementer' || role === 'planner';
+    const lv = author ? entityLevel(store, svc, entityId, role) : { level: 0, pending: null as EscalationRow | null };
+    const level = lv.pending ? lv.pending.level : lv.level;
+    const res = resolveFor(store, svc, { role, entityId, planReview: o.planReview, level });
+    let model = res.model;
+    if (o.resume) model = resumeModel(model, o.prev?.model ?? null, store.getSettings());
+    return { res, model, level, pending: lv.pending };
+  }
+
+  private sessionModelCols(m: { res: ResolvedModel; model: string | null; level: number }) {
+    return { model: m.model, modelTier: m.res.tier ?? tierOf(m.model), modelSource: m.res.source, escalationLevel: m.level };
+  }
+
+  /** §3.2: the launch consumes a pending step (pending → applied); notes go to the conversation. */
+  private applyPending(svc: ProjectService, entityId: string, m: { res: ResolvedModel; pending: EscalationRow | null }, sessionId: string): void {
+    if (m.pending) {
+      this.o.store.setEscalationState(m.pending.id, 'applied', sessionId);
+      svc.appendMessage({ entityId, role: 'system', kind: 'status', content: { text: `Running on ${tierLabel(m.pending.toTier)} (escalated from ${tierLabel(m.pending.fromTier)} after a failed turn).`, escalation: { from: m.pending.fromTier, to: m.pending.toTier, reason: m.pending.reason, level: m.pending.level, state: 'applied' } } });
+    }
+    if (m.res.note) svc.appendMessage({ entityId, role: 'system', kind: 'status', content: { text: m.res.note } });
+  }
+
+  /** §3.2: "(now on Opus after 2 change requests)" for a revision whose verdict escalated. */
+  private escalationNote(svc: ProjectService, entityId: string, review: ReviewRow): string | null {
+    const row = this.o.store.escalations(svc.id, entityId).find((r) => r.reason === 'changes_requested' && r.sessionId === review.sessionId && r.state === 'applied');
+    return row ? `(now on ${tierLabel(row.toTier)} ${row.detail ?? ''})`.replace(/\s+\)/, ')') : null;
+  }
+
+  // ------------------------------------------------------------------ M14 Addendum A: usage-limit pause
+
+  private limitTimer: NodeJS.Timeout | null = null;
+
+  private nowMs(): number {
+    return this.o.now?.() ?? Date.now();
+  }
+
+  /** The global pause, or null. */
+  activePause() {
+    return this.o.store.getLimitPause();
+  }
+
+  /** A-2 / A-4 / A-5: whether a queue entry must wait for the pause. */
+  private limitBlocks(q: QueueEntry, pause: ReturnType<Store['getLimitPause']>): boolean {
+    if (!pause) return false;
+    const opus = () => this.entryTier(q) === 'opus';
+    if (pause.probeSession) {
+      if (pause.probeSession === key(q.projectId, q.entityId)) return false;
+      return pause.opusOnly ? opus() : true;
+    }
+    return pause.opusOnly ? opus() : true;
+  }
+
+  /** The tier an entry would launch on (Opus-only windows, A-5). */
+  private entryTier(q: QueueEntry): string | null {
+    try {
+      const svc = this.o.registry.get(q.projectId);
+      const role = q.kind === 'verify' ? 'verifier' : q.role;
+      const planReview = q.entityId.startsWith('REQ-') && (q.kind === 'review' || q.role === 'reviewer');
+      const author = role === 'implementer' || role === 'planner';
+      const lv = author ? entityLevel(this.o.store, svc, q.entityId, role) : null;
+      const level = lv ? (lv.pending ? lv.pending.level : lv.level) : 0;
+      return resolveFor(this.o.store, svc, { role, entityId: q.entityId, planReview, level }).tier;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A-1: a rejected window (or an infra rate_limit turn) creates or extends the global pause:
+   * resetsAt from the event, else now + 30 min (estimated, re-probed). The weekly Opus window pauses
+   * only Opus launches (A-5).
+   */
+  limitHit(info: Record<string, unknown>, l?: Live): void {
+    const ra = info.resetsAt;
+    const at = typeof ra === 'number' && ra > 0 ? new Date(ra < 1e12 ? ra * 1000 : ra) : typeof ra === 'string' && Date.parse(ra) ? new Date(ra) : null;
+    const window = typeof info.rateLimitType === 'string' ? info.rateLimitType : typeof info.window === 'string' ? info.window : null;
+    const opusOnly = !!window && /opus/i.test(window);
+    const valid = at && at.getTime() > this.nowMs() - 60_000;
+    this.o.store.setLimitPause({ window, opusOnly, resetsAt: (valid ? at! : new Date(this.nowMs() + LIMIT_UNKNOWN_MS)).toISOString(), estimated: !valid });
+    this.scheduleLimitResume();
+    for (const p of this.o.registry.list()) this.emitBoard(p.id, l && l.projectId === p.id ? [l.entityId] : []);
+  }
+
+  /** A-2: the interrupted turn is not an error — the session waits for the limit. */
+  private limitWait(l: Live, svc: ProjectService, ev: Extract<AgentEvent, { type: 'turn_end' }>): void {
+    const before = this.activePause();
+    // A-4: no pause yet, or the probe was limited again without a rejected event of its own: the
+    // pause is (re)set to now + 30 min and the probe cleared, so nothing relaunches at once
+    if (!before || (before.probeSession === key(l.projectId, l.entityId) && !l.limitHit)) this.limitHit({ errorCode: ev.errorCode ?? 'rate_limit' }, l);
+    else if (before.probeSession === key(l.projectId, l.entityId)) this.o.store.setLimitPauseProbe(null);
+    this.release(l, 'waiting_limit');
+    this.o.store.markLimitWaiting(l.sessionId);
+    const p = this.activePause();
+    // a re-rejected probe extends the pause (setLimitPause cleared the probe); A-4
+    svc.setStatusLine(l.entityId, this.pauseLine(p));
+    svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'status', content: { text: `${this.pauseLine(p)}.`, limitPause: true } });
+    this.scheduleLimitResume();
+  }
+
+  private pauseLine(p: ReturnType<Store['getLimitPause']>): string {
+    if (!p) return 'Paused — usage limit';
+    const auto = this.o.store.getSettings().limits?.auto_resume !== false && !p.hold;
+    const t = new Date(Date.parse(p.resetsAt) + LIMIT_GRACE_MS);
+    const hhmm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+    return auto ? `Paused — usage limit; resumes at ${hhmm}` : 'Paused — usage limit; waiting for you to resume';
+  }
+
+  private scheduleLimitResume(): void {
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    this.limitTimer = null;
+    const p = this.activePause();
+    if (!p || this.closed) return;
+    const delay = Math.max(0, Date.parse(p.resetsAt) + LIMIT_GRACE_MS - this.nowMs());
+    this.limitTimer = setTimeout(() => this.limitResume(false), Math.min(delay, 2 ** 31 - 1));
+    this.limitTimer.unref?.();
+  }
+
+  /**
+   * A-3 / A-4: at resetsAt + 2 min (or "Resume now") the first waiting session resumes as the probe;
+   * the others follow when its turn succeeds. With auto_resume off (or held) only the user resumes.
+   */
+  limitResume(manual: boolean): { resumed: string | null } {
+    const { store } = this.o;
+    const p = this.activePause();
+    if (!p || this.closed) return { resumed: null };
+    if (!manual) {
+      if (p.hold || store.getSettings().limits?.auto_resume === false) return { resumed: null };
+      if (this.nowMs() < Date.parse(p.resetsAt) + LIMIT_GRACE_MS) {
+        this.scheduleLimitResume();
+        return { resumed: null };
+      }
+    } else if (p.hold) store.setLimitPauseHold(false);
+    // A-4: the first waiting session that can actually be relaunched becomes the probe; sessions
+    // with nothing left to run are dropped from the wait and the next one is tried
+    for (const s of store.limitWaitingSessions()) {
+      const k = key(s.projectId, s.entityId ?? '');
+      store.setLimitPauseProbe(k);
+      if (!this.requeueWaiting(s)) {
+        store.setLimitPauseProbe(null);
+        continue;
+      }
+      this.armProbeFallback(k);
+      void this.pump();
+      return { resumed: s.entityId };
+    }
+    store.clearLimitPause();
+    this.notifyLimitResumed();
+    void this.pump();
+    return { resumed: null };
+  }
+
+  private probeTimer: NodeJS.Timeout | null = null;
+  /** S3: a probe that never ends (never launched, or launched and lost) is given up after 30 min. */
+  private armProbeFallback(probe: string): void {
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.activePause()?.probeSession !== probe) return;
+      this.o.store.setLimitPauseProbe(null);
+      this.limitResume(false);
+    }, LIMIT_UNKNOWN_MS);
+    this.probeTimer.unref?.();
+  }
+
+  /**
+   * S3: the probe session ended without hitting the limit (an error, a Stop, an abandon, a failed
+   * launch): the API answered, so the pause ends and the other waiting sessions resume.
+   */
+  private probeEnded(projectId: string, entityId: string): void {
+    const p = this.activePause();
+    if (!p?.probeSession || p.probeSession !== key(projectId, entityId)) return;
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.o.store.clearLimitPause();
+    for (const s of this.o.store.limitWaitingSessions()) this.requeueWaiting(s);
+    this.notifyLimitResumed();
+    void this.pump();
+  }
+
+  /** A-4: the probe's turn succeeded → the pause ends and every other waiting session resumes in order. */
+  private limitProbeSucceeded(l: Live): void {
+    this.probeEnded(l.projectId, l.entityId);
+  }
+
+  private notifyLimitResumed(): void {
+    for (const p of this.o.registry.list()) {
+      this.emitBoard(p.id, []);
+      try {
+        this.o.registry.get(p.id);
+      } catch {
+        /* gone */
+      }
+    }
+    this.o.bus.emit({ type: 'notice', level: 'info', text: 'The usage limit has reset — Specboard resumed work.' } as never);
+  }
+
+  /** A-3: re-enqueue one waiting session the way its role continues (same session id and model). */
+  private requeueWaiting(s: SessionRow): boolean {
+    const { store } = this.o;
+    store.updateSession(s.id, { status: 'interrupted' });
+    if (!s.entityId) return false;
+    // queued, or already picked up by the pump (enqueue pumps synchronously up to the launch)
+    const queued = () => this.entityBusy(s.projectId, s.entityId!);
+    try {
+      const svc = this.o.registry.get(s.projectId);
+      const eid = s.entityId;
+      if (eid.startsWith('REQ-')) {
+        const req = svc.repo.readRequest(eid);
+        if (!req) return false;
+        if (s.role === 'verifier') {
+          if (!store.openVerification(s.projectId, eid) || req.frontmatter.status !== 'verifying') return false;
+          svc.setStatusLine(eid, 'Resuming after the usage limit…');
+          this.enqueue(s.projectId, eid, 'verifier', 'verify');
+          return queued();
+        }
+        const role = this.requestRoleFor(svc, req);
+        if (!role) return false;
+        svc.setStatusLine(eid, 'Resuming after the usage limit…');
+        if (role === 'reviewer') {
+          this.enqueue(s.projectId, eid, 'reviewer', 'review');
+          return queued();
+        }
+        svc.appendMessage({ entityId: eid, role: 'user', kind: 'text', content: { text: LIMIT_RESUME_PROMPT }, delivery: 'queued' });
+        this.enqueue(s.projectId, eid, role, 'resume');
+        return queued();
+      }
+      const st = svc.repo.readTask(eid)?.frontmatter.status;
+      if (!st || !(OPEN_RUNNING.includes(st) || st === 'awaiting_plan_confirm')) return false; // stopped, abandoned, done meanwhile
+      svc.setStatusLine(eid, 'Resuming after the usage limit…');
+      if (s.role === 'reviewer') {
+        this.resumeRound(s.projectId, eid);
+        return queued();
+      }
+      svc.appendMessage({ entityId: eid, role: 'user', kind: 'text', content: { text: LIMIT_RESUME_PROMPT }, delivery: 'queued' });
+      this.enqueue(s.projectId, eid, 'implementer', 'resume');
+      return queued();
+    } catch {
+      return false; /* project gone */
+    }
+  }
+
+  /** A-3: on start, a pause that expired while the server was down resumes; else its timer is set. */
+  private recoverLimitPause(): void {
+    const p = this.activePause();
+    if (!p) return;
+    if (p.probeSession) this.o.store.setLimitPauseProbe(null); // the probe died with the server: probe again
+    if (this.nowMs() >= Date.parse(p.resetsAt) + LIMIT_GRACE_MS) queueMicrotask(() => this.limitResume(false));
+    else this.scheduleLimitResume();
+  }
+
+  /** A-7 "Don't auto-resume" / undo it. */
+  holdLimitPause(hold: boolean): void {
+    if (!this.activePause()) throw new ServiceError('There is no usage-limit pause.', 'no_pause', 409);
+    this.o.store.setLimitPauseHold(hold);
+    for (const p of this.o.registry.list()) this.emitBoard(p.id, []);
+    if (!hold) this.scheduleLimitResume();
+  }
+
+  // ------------------------------------------------------------------ M14: request verification (§5, §11, §16)
+
+  /** running verification command phases (Stop aborts them) */
+  private verifyAborts = new Map<string, AbortController>();
+
+  /** R14-7: a request now verifying gets a run; one that left verifying has its open run superseded. */
+  syncVerification(svc: ProjectService, rid: string): void {
+    const { store } = this.o;
+    const req = svc.repo.readRequest(rid);
+    if (!req) return;
+    const open = store.openVerification(svc.id, rid);
+    if (req.frontmatter.status === 'verifying') {
+      if (open) return;
+      if (store.openNeedsYou(svc.id).some((n) => n.entityId === rid && (n.reason === 'verify' || n.reason === 'error'))) return; // the user decides
+      const latest = store.latestVerification(svc.id, rid);
+      void latest;
+      this.startVerification(svc, rid);
+    } else if (open) void this.supersedeVerification(svc, rid).catch(() => undefined);
+  }
+
+  /** §5.1: insert a run (queued, or waiting_base when a GitHub merge is missing locally) and enqueue it. */
+  startVerification(svc: ProjectService, rid: string): VerificationRow {
+    const { store } = this.o;
+    const req = svc.getRequest(rid);
+    const behind = svc.baseBehind().filter((b) => req.frontmatter.tasks.includes(b.taskId));
+    const run = store.insertVerification({ projectId: svc.id, requestId: rid, state: behind.length ? 'waiting_base' : 'queued' });
+    const base = svc.config().base_branch;
+    if (behind.length) {
+      svc.setStatusLine(rid, `${WAIT_PULL_PREFIX} ${base} (${behind.map((b) => b.taskId).join(', ')} merged on GitHub)`);
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `Verification run ${run.run} waits for you to pull ${base}.`, verification: { run: run.run, state: 'waiting_base' } } });
+    } else {
+      svc.setStatusLine(rid, `Verifying on ${base}…`);
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `Every task is closed: verification run ${run.run} checks the request on ${base}.`, verification: { run: run.run, state: 'queued' } } });
+      this.enqueue(svc.id, rid, 'verifier', 'verify');
+    }
+    this.emitBoard(svc.id, [rid]);
+    return run;
+  }
+
+  /** §5.1: waiting_base runs re-check after the user pulls (HEAD watch / PR poller → pump). */
+  private recheckWaitingBase(): void {
+    for (const v of this.o.store.openVerifications()) {
+      if (v.state !== 'waiting_base') continue;
+      try {
+        const svc = this.o.registry.get(v.projectId);
+        const req = svc.getRequest(v.requestId);
+        if (svc.baseBehind().some((b) => req.frontmatter.tasks.includes(b.taskId))) continue;
+        this.o.store.updateVerification(v.id, { state: 'queued' });
+        svc.setStatusLine(v.requestId, `Verifying on ${svc.config().base_branch}…`);
+        this.o.store.enqueue(v.projectId, v.requestId, 'verifier', 'verify');
+        this.emitBoard(v.projectId, [v.requestId]);
+      } catch {
+        /* project gone */
+      }
+    }
+  }
+
+  /** §5.2: prepare a fresh worktree, run the commands, then a fresh read-only verifier session. */
+  private async launchVerifier(entry: QueueEntry): Promise<void> {
+    const { projectId, entityId: rid } = entry;
+    const { store } = this.o;
+    const k = key(projectId, rid);
+    const svc = this.o.registry.get(projectId);
+    const req = svc.getRequest(rid);
+    const run0 = store.openVerification(projectId, rid);
+    if (!run0 || req.frontmatter.status !== 'verifying' || run0.state === 'waiting_base') return;
+    const runId = run0.id;
+    if (run0.attempt > 3) return this.verificationError(svc, rid, runId, 'Verification keeps getting interrupted');
+    const abort = new AbortController();
+    this.verifyAborts.set(k, abort);
+    const stillOpen = () => {
+      const v = store.getVerification(runId);
+      return !!v && (v.state === 'queued' || v.state === 'preparing' || v.state === 'testing' || v.state === 'reviewing') && !this.cancelled.has(k) && !this.closed && !abort.signal.aborted;
+    };
+    try {
+      let wt = run0.worktree;
+      let cwd = wt;
+      let base = run0.baseCommit;
+      let results: VerifyResult[] | null = run0.state === 'reviewing' ? run0.results : null;
+      let notes: string[] = [];
+      let attempt = run0.attempt;
+      const wm = this.o.worktrees && (await this.o.worktrees.repoInfo(svc.root)) ? this.o.worktrees : null;
+      const reuse = !!results && !!wt && (wm ? (await wm.verifyHead(wt)) === base : fs.existsSync(wt!));
+      if (reuse && wm) {
+        const info = await wm.repoInfo(svc.root);
+        cwd = info?.prefix ? path.join(wt!, info.prefix) : wt!;
+      }
+      if (!reuse) {
+        // R14-12 / R14-3: a missing or moved worktree is recreated on a new path (attempt + 1)
+        if (wt) attempt = Math.max(attempt, run0.attempt) + (results ? 1 : 0);
+        store.updateVerification(runId, { state: 'preparing', attempt });
+        svc.setStatusLine(rid, 'Preparing the verification worktree…');
+        try {
+          if (wm) {
+            const r = await wm.addVerifyWorktree(svc, rid, run0.run, attempt, results ? base : null);
+            wt = r.path;
+            cwd = r.cwd;
+            base = r.baseCommit;
+          } else {
+            wt = cwd = path.join(entityWorkdir(projectId, `${rid}-verify-${run0.run}-${attempt}`, this.o.home));
+            fs.mkdirSync(wt, { recursive: true });
+            base = svc.gitDir ? (await git.out(svc.root, ['rev-parse', '--verify', `refs/heads/${svc.config().base_branch}^{commit}`]).catch(() => '')).trim() || null : null;
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          const tail = e instanceof SetupError && e.tail ? ` — ${e.tail.split('\n').slice(-3).join(' / ')}` : '';
+          return this.verificationError(svc, rid, runId, `Verification setup failed: ${msg}${tail}`);
+        }
+        store.updateVerification(runId, { worktree: wt, baseCommit: base });
+        if (!stillOpen()) return void (this.closed ? undefined : this.removeVerifyWorktreeSafe(svc, rid, wt));
+        if (!results) {
+          const resolved = resolveVerifyCommands(svc.config(), cwd!);
+          notes = resolved.notes;
+          store.updateVerification(runId, { state: 'testing', commands: resolved.commands });
+          for (const n of notes) svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: n } });
+          results = [];
+          const runner: VerifyCommandRunner =
+            this.o.verifyCommand ?? ((o) => (this.o.worktrees ? this.o.worktrees.runVerifyCommand(o.wt, o.cwd, o.argv, o.timeoutS, o.env, o.signal) : Promise.resolve({ exit: 127, timedOut: false, durationMs: 0, outputTail: 'no command runner' })));
+          for (const c of resolved.commands) {
+            if (!stillOpen()) return void (this.closed ? undefined : this.removeVerifyWorktreeSafe(svc, rid, wt));
+            svc.setStatusLine(rid, `Verification: running ${c.cmd}…`);
+            const r = await runner({ wt: wt!, cwd: cwd!, argv: commandArgv(c.cmd), timeoutS: svc.config().verify.command_timeout_s, env: sessionEnv({ CI: '1' }), signal: abort.signal });
+            results.push({ cmd: c.cmd, source: c.source, exit: r.exit, timedOut: r.timedOut, durationMs: r.durationMs, outputTail: r.outputTail, binding: c.source === 'config' });
+            store.updateVerification(runId, { results });
+            svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `\`${c.cmd}\` ${r.timedOut ? 'timed out' : r.exit === 0 ? 'passed' : `failed (exit ${r.exit})`} in ${Math.round(r.durationMs / 1000)} s.`, verification: { run: run0.run, cmd: c.cmd } } });
+          }
+        }
+      }
+      if (!stillOpen()) return void (this.closed ? undefined : this.removeVerifyWorktreeSafe(svc, rid, wt));
+      store.updateVerification(runId, { state: 'reviewing' });
+      const run = store.getVerification(runId)!;
+      const fresh = svc.getRequest(rid);
+      const criteria = parseCriteria(getSection(fresh.sections, 'Acceptance criteria'));
+      const tasks = fresh.frontmatter.tasks.map((t) => svc.repo.readTask(t)).filter((t): t is TaskDoc => !!t && t.frontmatter.status !== 'draft');
+      const merges = new Map<string, string>();
+      for (const t of tasks) {
+        const mr = store.mergeRecord(projectId, t.frontmatter.id);
+        const pr = store.getPr(projectId, t.frontmatter.id);
+        if (pr?.state === 'merged') merges.set(t.frontmatter.id, `PR #${pr.number}${pr.mergedSha ? ` (${pr.mergedSha.slice(0, 7)})` : ''}`);
+        else if (mr) merges.set(t.frontmatter.id, (mr.resultSha ?? mr.mergedSha).slice(0, 10));
+      }
+      if (entry.recovery) svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: 'Specboard restarted during verification; the verifier starts again.' } });
+      const prompt = verifierPrompt({ req: fresh, criteria, tasks, merges, results: run.results ?? [], notes, baseCommit: run.baseCommit, baseBranch: svc.config().base_branch, run: run.run });
+      const m = this.launchModel(svc, rid, 'verifier', { resume: false });
+      const session = store.createSession({ projectId, entityId: rid, requestId: rid, role: 'verifier', cwd: cwd!, mode: 'edit', ...this.sessionModelCols(m) });
+      store.updateVerification(runId, { sessionId: session.id });
+      svc.appendMessage({ entityId: rid, sessionId: session.id, role: 'system', kind: 'status', content: { text: `Verifier started · run ${run.run}`, boundary: { role: 'verifier', run: run.run } } });
+      const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId: rid, role: 'verifier', taskId: null, requestId: rid, round: 0, cwd: cwd! });
+      const opts: StartSessionOptions = {
+        role: 'verifier',
+        cwd: cwd!,
+        projectRoot: svc.root,
+        prompt,
+        appendSystemPrompt: rolePrompt('verifier', { requestId: rid, title: fresh.frontmatter.title, style: this.agentStyle() }),
+        mode: 'edit',
+        tools,
+        model: m.model,
+        verifyCommands: (run.commands ?? []).map((c) => c.cmd),
+      };
+      // §5.2 step 3 (§0 of M12): the verifier never resumes or forks a session
+      if (opts.resumeSessionId || opts.forkSession) throw new ServiceError('Refused to start the verifier: it never resumes or forks a session.', 'not_independent', 409);
+      const handle = this.o.runner.start(opts);
+      const turn = store.startTurn(session.id, null, null, null);
+      store.updateSession(session.id, { status: 'running' });
+      const l: Live = {
+        projectId,
+        entityId: rid,
+        role: 'verifier',
+        sessionId: session.id,
+        handle,
+        mode: 'edit',
+        turnId: turn.id,
+        statusAtTurnStart: null,
+        planSeen: false,
+        stale: false,
+        busy: true,
+        held: new Set(),
+        cwd: cwd!,
+        commitBefore: null,
+        promptMsgIds: [],
+        promptPending: new Set(),
+        commits: false,
+        tier: m.res.tier,
+      };
+      this.live.set(k, l);
+      this.starting.delete(k);
+      svc.clearNeedsYou(rid, 'error');
+      svc.setStatusLine(rid, `Verifying on ${svc.config().base_branch}…`);
+      this.emitBoard(projectId, [rid]);
+      void this.consume(l);
+    } finally {
+      this.verifyAborts.delete(k);
+    }
+  }
+
+  /** The verifier's turn ended: apply its verdict, or report the failure (Retry / Mark done). */
+  private verifierTurnEnd(l: Live, svc: ProjectService, ev: Extract<AgentEvent, { type: 'turn_end' }>): void {
+    const { store } = this.o;
+    this.release(l, ev.isError ? 'error' : 'ended');
+    const run = store.verificationForSession(l.sessionId);
+    if (!run) return;
+    if (run.verdict) return this.applyVerificationDeferred(svc, run.requestId, run.id);
+    if (run.state !== 'reviewing') return;
+    this.verificationError(svc, run.requestId, run.id, ev.isError ? `Verification failed to run: ${ev.summary || 'the verifier turn failed.'}` : 'The verifier ended without a verdict');
+  }
+
+  /** §5.2: error, or no verdict → needs-you error with Retry verification / Mark done anyway. */
+  private verificationError(svc: ProjectService, rid: string, runId: number, msg: string): void {
+    const v = this.o.store.getVerification(runId);
+    this.o.store.updateVerification(runId, { state: 'error', error: msg });
+    if (v?.worktree) void this.removeVerifyWorktreeSafe(svc, rid, v.worktree);
+    svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: msg.endsWith('.') ? msg : `${msg}.`, retry: 'verification', markDone: true } });
+    svc.raiseNeedsYou(rid, 'error', msg.slice(0, 500));
+    svc.setStatusLine(rid, msg.slice(0, 140));
+    this.emitBoard(svc.id, [rid]);
+  }
+
+  private applyVerificationDeferred(svc: ProjectService, rid: string, runId: number): void {
+    try {
+      this.applyVerification(svc, rid, runId);
+    } catch (e) {
+      if (!isDeferrable(e)) throw e;
+      svc.defer(`${rid} verification verdict`, () => this.applyVerification(svc, rid, runId));
+    }
+  }
+
+  /** §5.2 step 4: pass → done; fail → stays verifying with needs-you `verify` and stored follow-ups. */
+  private applyVerification(svc: ProjectService, rid: string, runId: number): void {
+    const { store } = this.o;
+    const run = store.getVerification(runId);
+    if (!run || run.state !== 'reviewing' || !run.verdict) return;
+    const req = svc.getRequest(rid);
+    if (req.frontmatter.status !== 'verifying') {
+      store.updateVerification(runId, { state: 'superseded' });
+      if (run.worktree) void this.removeVerifyWorktreeSafe(svc, rid, run.worktree);
+      return;
+    }
+    const at = new Date(this.nowMs()).toISOString();
+    const sha = run.baseCommit ? run.baseCommit.slice(0, 7) : '?';
+    const base = svc.config().base_branch;
+    if (run.verdict === 'pass') {
+      const r = svc.recordVerification(rid, { result: 'pass', run: run.run, base_commit: run.baseCommit, at }, 'verification_passed');
+      if (r && !r.ok) return this.verificationError(svc, rid, runId, r.reason);
+      store.updateVerification(runId, { state: 'passed' });
+      const unver = (run.criteria ?? []).filter((c) => c.status === 'unverifiable').length;
+      svc.setStatusLine(rid, `Verified on ${base} @${sha}`);
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `Verified on ${base} @${sha}: ${run.summary ?? ''}${unver ? ` (${unver} criteri${unver === 1 ? 'on' : 'a'} unverifiable)` : ''}`, verification: { run: run.run, verdict: 'pass' } } });
+      svc.clearNeedsYou(rid, 'verify');
+    } else {
+      svc.recordVerification(rid, { result: 'fail', run: run.run, base_commit: run.baseCommit, at }, null);
+      store.updateVerification(runId, { state: 'failed' });
+      const crit = run.criteria ?? [];
+      const notMet = crit.filter((c) => c.status === 'not_met').length;
+      const failedCmds = (run.results ?? []).filter((r) => r.binding && (r.timedOut || r.exit !== 0)).map((r) => `\`${r.cmd}\` failed`);
+      const detail = `Verification failed: ${notMet} of ${crit.length} criteria not met${failedCmds.length ? `, ${failedCmds.join(', ')}` : ''}`;
+      svc.setStatusLine(rid, 'Verification failed — needs you');
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `${detail}. ${run.followups?.length ?? 0} follow-up task(s) proposed.`, verification: { run: run.run, verdict: 'fail' } } });
+      svc.raiseNeedsYou(rid, 'verify', detail);
+    }
+    if (run.worktree) void this.removeVerifyWorktreeSafe(svc, rid, run.worktree);
+    this.emitBoard(svc.id, [rid]);
+  }
+
+  /** §16: a failed removal (a Windows lock) raises needs-you naming the path. */
+  private async removeVerifyWorktreeSafe(svc: ProjectService, rid: string, wt: string | null): Promise<void> {
+    if (!wt) return;
+    try {
+      if (this.o.worktrees && (await this.o.worktrees.repoInfo(svc.root))) await this.o.worktrees.removeVerifyWorktree(svc, wt);
+      else fs.rmSync(wt, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (e) {
+      try {
+        const msg = e instanceof Error ? e.message : String(e);
+        svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: msg, retry: 'verify_cleanup', path: wt } });
+        svc.raiseNeedsYou(rid, 'error', msg.slice(0, 500));
+      } catch {
+        /* project gone */
+      }
+    }
+  }
+
+  /** §5.3: the request left verifying (a task added, cancel) → the open run is superseded. */
+  async supersedeVerification(svc: ProjectService, rid: string): Promise<void> {
+    const { store } = this.o;
+    const run = store.openVerification(svc.id, rid);
+    if (!run) return;
+    store.updateVerification(run.id, { state: 'superseded' });
+    this.verifyAborts.get(key(svc.id, rid))?.abort();
+    const l = this.live.get(key(svc.id, rid));
+    if (l && l.role === 'verifier') await this.interruptLive(svc.id, rid);
+    this.o.store.dequeue(svc.id, rid);
+    svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `Verification run ${run.run} was superseded.`, verification: { run: run.run, state: 'superseded' } } });
+    await this.removeVerifyWorktreeSafe(svc, rid, run.worktree);
+    this.emitBoard(svc.id, [rid]);
+  }
+
+  private assertVerifying(svc: ProjectService, rid: string): RequestDoc {
+    const req = svc.getRequest(rid);
+    if (req.frontmatter.status !== 'verifying') throw new ServiceError(`${rid} is ${req.frontmatter.status}; it is not being verified.`, 'invalid_state', 409);
+    return req;
+  }
+
+  /** §5.3 "Re-run verification": a new run (409 unless verifying and no run is open). */
+  retryVerification(projectId: string, rid: string): VerificationRow {
+    const svc = this.o.registry.get(projectId);
+    this.assertVerifying(svc, rid);
+    if (this.o.store.openVerification(projectId, rid)) throw new ServiceError(`A verification run of ${rid} is still open.`, 'busy', 409);
+    svc.clearNeedsYou(rid, 'verify');
+    svc.clearNeedsYou(rid, 'error');
+    return this.startVerification(svc, rid);
+  }
+
+  /** §5.3 / R14-12 "Mark done anyway…": stops an open run (overridden) and fires the user's override. */
+  async overrideVerification(projectId: string, rid: string, reason: string): Promise<void> {
+    const svc = this.o.registry.get(projectId);
+    const why = String(reason ?? '').trim();
+    if (!why) throw new ServiceError('Marking a request done without a passing verification needs a reason.', 'invalid', 400);
+    this.assertVerifying(svc, rid);
+    const { store } = this.o;
+    const open = store.openVerification(projectId, rid);
+    if (open) {
+      store.updateVerification(open.id, { state: 'overridden', decidedBy: 'user', overrideReason: why });
+      this.verifyAborts.get(key(projectId, rid))?.abort();
+      await this.stop(projectId, rid);
+      void this.removeVerifyWorktreeSafe(svc, rid, open.worktree);
+    }
+    const latest = store.latestVerification(projectId, rid);
+    if (latest && !open) store.updateVerification(latest.id, { state: 'overridden', decidedBy: 'user', overrideReason: why });
+    const r = svc.recordVerification(rid, { result: 'overridden', run: latest?.run ?? 0, base_commit: latest?.baseCommit ?? null, at: new Date(this.nowMs()).toISOString(), reason: why }, 'override_verification', 'user');
+    if (r && !r.ok) throw new ServiceError(r.reason, r.code, 409);
+    svc.clearNeedsYou(rid, 'verify');
+    svc.clearNeedsYou(rid, 'error');
+    svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `Marked done without a passing verification: ${why}`, audit: 'verification_overridden' } });
+    svc.setStatusLine(rid, 'Done (verification overridden)');
+    this.emitBoard(projectId, [rid]);
+  }
+
+  /**
+   * §5.3 / R14-13: create proposed follow-ups as planned, plan-first tasks (created_via verifier,
+   * the suggested tier). Idempotent per index (0-based); a second call returns the existing id.
+   */
+  createFollowups(projectId: string, rid: string, runNo: number, items: { index: number }[]): { created: string[] } {
+    const svc = this.o.registry.get(projectId);
+    const { store } = this.o;
+    const run = store.verificationsFor(projectId, rid).find((v) => v.run === runNo);
+    if (!run || !run.followups?.length) throw new ServiceError(`Run ${runNo} of ${rid} has no follow-ups.`, 'not_found', 404);
+    if (!Array.isArray(items) || !items.length) throw new ServiceError('items must list follow-up indexes.', 'invalid', 400);
+    const followups = run.followups.map((f) => ({ ...f }));
+    const created: string[] = [];
+    for (const it of items) {
+      const i = Number(it?.index);
+      const f = followups[i];
+      if (!Number.isInteger(i) || !f) throw new ServiceError(`There is no follow-up ${it?.index} in run ${runNo}.`, 'invalid', 400);
+      if (f.created_task) {
+        created.push(f.created_task);
+        continue;
+      }
+      const st = svc.getRequest(rid).frontmatter.status;
+      if (st !== 'verifying' && st !== 'active') throw new ServiceError(`${rid} is ${st}; follow-ups can't be created.`, 'invalid_state', 409);
+      const tier = (['haiku', 'sonnet', 'opus'] as const).find((t) => t === f.model) ?? null;
+      const doc = svc.createTask('user', {
+        request: rid,
+        title: f.title,
+        description: f.description,
+        acceptance: f.acceptance,
+        createdVia: 'verifier',
+        plan_first: true,
+        model: tier,
+        model_reason: tier ? f.model_reason : null,
+        model_set_by: tier ? 'verifier' : null,
+      });
+      f.created_task = doc.frontmatter.id;
+      created.push(doc.frontmatter.id);
+      store.updateVerification(run.id, { followups });
+    }
+    svc.clearNeedsYou(rid, 'verify');
+    this.emitBoard(projectId, [rid, ...created]);
+    void this.pump();
+    return { created };
+  }
+
+  /** §5.3 Stop while verifying: the run stops; needs-you error with Retry verification / Mark done. */
+  private async stopVerification(svc: ProjectService, rid: string): Promise<boolean> {
+    const run = this.o.store.openVerification(svc.id, rid);
+    if (!run) return false;
+    this.verifyAborts.get(key(svc.id, rid))?.abort();
+    await this.stop(svc.id, rid);
+    this.verificationError(svc, rid, run.id, 'Verification stopped');
+    return true;
+  }
+
+  /** GET …/verification */
+  verificationState(projectId: string, rid: string) {
+    const svc = this.o.registry.get(projectId);
+    return { state: svc.getRequest(rid).frontmatter.status, runs: this.o.store.verificationsFor(projectId, rid) };
+  }
+
+  /** §16: open runs after a restart. */
+  private recoverVerifications(): void {
+    const { store } = this.o;
+    for (const v of store.openVerifications()) {
+      try {
+        const svc = this.o.registry.get(v.projectId);
+        const req = svc.repo.readRequest(v.requestId);
+        if (!req || req.frontmatter.status !== 'verifying') {
+          store.updateVerification(v.id, { state: 'superseded' });
+          void this.removeVerifyWorktreeSafe(svc, v.requestId, v.worktree);
+          continue;
+        }
+        if (v.verdict) {
+          queueMicrotask(() => {
+            try {
+              this.applyVerificationDeferred(svc, v.requestId, v.id);
+            } catch {
+              /* reported later */
+            }
+          });
+          continue;
+        }
+        if (v.state === 'waiting_base') continue;
+        if (v.attempt >= 3) {
+          this.verificationError(svc, v.requestId, v.id, 'Verification keeps getting interrupted');
+          continue;
+        }
+        if (v.state === 'reviewing' && v.results) {
+          // keep the stored results; launchVerifier reuses the worktree at base_commit or recreates it
+          store.updateVerification(v.id, { attempt: v.attempt + 1 });
+        } else {
+          // R14-3: the old path is never reused or force-removed (the m9 cleanup lists it)
+          store.updateVerification(v.id, { state: 'queued', attempt: v.attempt + 1, results: null, worktree: null });
+        }
+        store.enqueue(v.projectId, v.requestId, 'verifier', 'verify', true);
+      } catch {
+        /* project gone */
+      }
+    }
+    // a crash between tasks_changed and the insert: verifying with no open run and nobody asked
+    for (const p of this.o.registry.list()) {
+      try {
+        const svc = this.o.registry.get(p.id);
+        for (const r of svc.repo.listRequests()) if (r.frontmatter.status === 'verifying') this.syncVerification(svc, r.frontmatter.id);
+      } catch {
+        /* unreadable */
+      }
+    }
+  }
+
   /** Startup recovery's async part (review #13: commits before resumes). */
   recovering: Promise<void> = Promise.resolve();
 
@@ -2838,6 +3735,10 @@ export class Orchestrator {
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    for (const a of this.verifyAborts.values()) a.abort();
+    await this.o.worktrees?.shutdown().catch(() => undefined);
     await this.recovering.catch(() => undefined);
     await Promise.allSettled([...this.launching.keys()]);
     for (const l of [...this.live.values()]) {

@@ -663,14 +663,14 @@ describe('M12 queue, defaults and task plans', () => {
     await r.svc.setPlanReviewConfig({ tasks: false });
     const d = r.svc.createTask('user', { request: rid, title: 'Off' }).frontmatter;
     expect([d.review_rounds, d.review_at]).toEqual([0, ['changes']]);
-    expect(r.svc.config().plan_review).toEqual({ rounds: 2, tasks: false });
+    expect(r.svc.config().plan_review).toMatchObject({ rounds: 2, tasks: false });
     expect(fs.readFileSync(path.join(r.svc.root, 'board', 'config.yml'), 'utf8')).toContain('plan_review:\n  rounds: 2\n  tasks: false\n');
     await expect(r.svc.setPlanReviewConfig({ rounds: 4 })).rejects.toThrow(/0 to 3/);
   });
 
   it('existing projects without the key review plans (missing key = on); the dialogs prefill from the config', () => {
     const cfg = DEFAULT_CONFIG('X');
-    expect(cfg.plan_review).toEqual({ rounds: 2, tasks: true });
+    expect(cfg.plan_review).toMatchObject({ rounds: 2, tasks: true });
     expect(dialogDefaults(cfg)).toMatchObject({ planFirst: true, rounds: 1, atPlan: true, atChanges: false, planReviewRounds: 2, taskPlanReview: true });
     expect(dialogDefaults({ ...cfg, plan_review: { rounds: 0, tasks: false } })).toMatchObject({ rounds: 0, atPlan: false, planReviewRounds: 0, taskPlanReview: false });
     expect(dialogDefaults({ defaults: { ...cfg.defaults, review_rounds: 2, review_at: ['changes'] } })).toMatchObject({ rounds: 2, atPlan: true, atChanges: true, taskPlanReview: true });

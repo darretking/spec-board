@@ -2,6 +2,7 @@ import { useState } from 'preact/hooks';
 import type { BoardSnapshot, RequestView, TaskView } from './api';
 import { COLUMNS, type Column, type TaskContext, type TaskStatus } from '../../src/model/types';
 import { dragEvent } from '../../src/state/machine';
+import { nextStepHint } from './next-hint';
 
 export const COLUMN_LABEL: Record<Column, string> = {
   intake: 'Intake',
@@ -30,7 +31,14 @@ const NEEDS_TEXT: Record<string, string> = {
   approve: 'Awaiting approval',
   proposal: 'Spec proposal for you',
   error: 'Error — needs you',
+  verify: 'Verification failed — needs you',
 };
+
+/** M14 Addendum A (A-7): "15:00" — when a paused session resumes (resetsAt + 2 min). */
+export function resumeTime(resetsAt: string): string {
+  const t = new Date(Date.parse(resetsAt) + 2 * 60_000);
+  return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+}
 
 export function taskContextFor(snap: BoardSnapshot, t: TaskView): TaskContext {
   const byId = new Map(snap.tasks.map((x) => [x.id, x]));
@@ -53,7 +61,10 @@ export function taskContextFor(snap: BoardSnapshot, t: TaskView): TaskContext {
 }
 
 export function taskNote(t: TaskView, snap: BoardSnapshot): { text: string; kind: 'live' | 'wait' | '' } {
-  if (t.needsYou) return { text: NEEDS_TEXT[t.needsYou] ?? 'Needs you', kind: 'wait' };
+  // M14 Addendum A (A-7): a session waiting for the usage limit
+  if (t.limitWaiting) return { text: snap.limitPause ? `Paused · resumes ${resumeTime(snap.limitPause.resetsAt)}` : 'Paused · usage limit', kind: 'wait' };
+  // M14 E-4: the card's next step in one line
+  if (t.needsYou) return { text: nextStepHint(t.needsYou, snap, t.id), kind: 'wait' };
   if (t.queuePosition) return { text: `Queued #${t.queuePosition}`, kind: '' };
   if (t.running) return { text: t.statusLine ?? 'Claude working…', kind: 'live' };
   // M7 (B2): a lead's note — "waiting on TASK-x" or "n of m subtasks done"
@@ -91,6 +102,8 @@ function laneStatus(r: RequestView, snap: BoardSnapshot): { text: string; wait: 
       return { text: `Clarifying${r.confidence !== null ? ` · ${r.confidence}% sure` : ''}`, wait: false };
     case 'intake':
       return { text: 'New', wait: false };
+    case 'verifying':
+      return { text: r.needsYou ? 'Verification needs you' : 'Verifying', wait: !!r.needsYou };
     case 'done':
       return { text: 'Done', wait: false };
     default:
@@ -99,6 +112,15 @@ function laneStatus(r: RequestView, snap: BoardSnapshot): { text: string; wait: 
 }
 
 export function requestCard(r: RequestView, snap: BoardSnapshot): { title: string; note: string; kind: 'live' | 'wait' | '' } {
+  const c = requestCardBase(r, snap);
+  // W13 (A-7): a request whose agent waits for the usage limit
+  if (r.limitWaiting) return { ...c, note: snap.limitPause ? `Paused · resumes ${resumeTime(snap.limitPause.resetsAt)}` : 'Paused · usage limit', kind: 'wait' };
+  // W10 (E-4): a card that needs you says its next step
+  if (r.needsYou) return { ...c, note: nextStepHint(r.needsYou, snap, r.id), kind: 'wait' };
+  return c;
+}
+
+function requestCardBase(r: RequestView, snap: BoardSnapshot): { title: string; note: string; kind: 'live' | 'wait' | '' } {
   const flag = snap.needsYou.find((n) => n.entityId === r.id);
   const drafts = snap.tasks.filter((t) => t.parent === r.id && t.status === 'draft').length;
   // M12 (R12-11): an independent review of the plan (or the planner's revision after it)
@@ -138,6 +160,14 @@ export function requestCard(r: RequestView, snap: BoardSnapshot): { title: strin
           };
     case 'proposed':
       return { title: `Plan + ${drafts} task${drafts === 1 ? '' : 's'} drafted`, note: 'Awaiting approval', kind: 'wait' };
+    case 'verifying': {
+      // M14 (§14): the request card in its row's Review column
+      const base = snap.config.base_branch;
+      if (r.needsYou === 'verify') return { title: 'Verification failed', note: 'Verification failed — needs you', kind: 'wait' };
+      if (r.needsYou === 'error') return { title: 'Verification needs you', note: r.statusLine ?? 'Retry verification or mark done', kind: 'wait' };
+      if (r.verificationRun?.state === 'waiting_base') return { title: 'Verifying', note: `Waiting for you to pull ${base}`, kind: 'wait' };
+      return { title: 'Verifying', note: r.running ? (r.statusLine ?? `Verifying on ${base}…`) : `Verifying on ${base}…`, kind: r.running ? 'live' : '' };
+    }
     default:
       return { title: r.title, note: r.status === 'cancelled' ? 'Cancelled' : shortDate(r.updated), kind: '' };
   }
@@ -331,6 +361,16 @@ function TaskCard({
           {t.needsYou && <span class="needs-dot" aria-hidden="true" />}
           {t.id}
           {t.lead ? ' · lead' : ''}
+          {t.model && (
+            <span class={`chip tier tier-${t.model}`} title={t.model_reason ?? undefined}>
+              {t.model[0]!.toUpperCase() + t.model.slice(1)}
+            </span>
+          )}
+          {t.effectiveModel?.level > 0 && (
+            <span class="chip tier escalated" title={`Escalated ${t.effectiveModel.level} tier(s)`} aria-label="escalated">
+              ↑
+            </span>
+          )}
         </span>
         <span class="card-title">{t.title}</span>
         <CardNote text={note.text} kind={note.kind} />

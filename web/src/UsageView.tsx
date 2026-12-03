@@ -74,6 +74,9 @@ export function UsageBody({ u, now = Date.now() }: { u: UsageReport; now?: numbe
         title="By task"
         rows={taskRows(u)}
       />
+      {(u.byModel ?? []).length > 0 && (
+        <UsageTable title="By model" rows={(u.byModel ?? []).map((m) => ({ key: m.model, id: m.model, title: m.tier ? m.tier[0]!.toUpperCase() + m.tier.slice(1) : 'custom', totals: m }))} />
+      )}
       {u.outside.turns > 0 && (
         <p class="hint">
           Sessions outside the board: {fmtTokens(tokens(u.outside))} tokens · {money(u.outside.costUsd)} est.
@@ -140,13 +143,14 @@ function DayBars({ days }: { days: UsageReport['byDay'] }) {
   const W = 600;
   const H = 160;
   const padL = 48;
+  const padR = 24; // M14 UI fix: room for the last x-axis label
   const padB = 28;
-  const bw = (W - padL) / days.length;
+  const bw = (W - padL - padR) / days.length;
   return (
     <figure class="day-bars">
       <figcaption>Tokens per day (last 30 days, server-local dates)</figcaption>
       <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Tokens per day">
-        <line x1={padL} y1={H - padB} x2={W} y2={H - padB} class="axis" />
+        <line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} class="axis" />
         <line x1={padL} y1={4} x2={padL} y2={H - padB} class="axis" />
         <text x={padL - 6} y={12} class="axis-label" text-anchor="end">
           {fmtTokens(max)}
@@ -164,7 +168,7 @@ function DayBars({ days }: { days: UsageReport['byDay'] }) {
         })}
         {[0, Math.floor(days.length / 2), days.length - 1].map((i) =>
           days[i] ? (
-            <text key={i} x={padL + i * bw + bw / 2} y={H - 8} class="axis-label" text-anchor="middle">
+            <text key={i} x={i === days.length - 1 ? padL + (i + 1) * bw : padL + i * bw + bw / 2} y={H - 8} class="axis-label" text-anchor={i === days.length - 1 ? 'end' : 'middle'}>
               {days[i]!.day.slice(5)}
             </text>
           ) : null,

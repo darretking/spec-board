@@ -20,6 +20,11 @@ export interface PolicyContext {
   planDir?: string;
   /** setting reviewer_bash_allow (token-exact prefixes) */
   reviewerBashAllow?: string[];
+  /**
+   * M14 (R14-8): the verifier's shell allowlist — exactly the resolved verify commands (read-only
+   * git is added by the policy). Absent for other roles.
+   */
+  verifierBashAllow?: string[];
   /** M12 review #9: what the session works on — a request's plan reviewer gets no shell */
   entityKind?: 'task' | 'request';
   /** test hook: platform for case folding / path forms (default process.platform) */
@@ -76,7 +81,10 @@ export const DENIED_TOOLS = new Set([
   'Workflow',
 ]);
 
-const READ_ONLY: AgentRole[] = ['clarifier', 'planner', 'reviewer'];
+/** Roles that never modify files (M14 R14-8: the verifier too). */
+export const READ_ONLY: AgentRole[] = ['clarifier', 'planner', 'reviewer', 'verifier'];
+/** M14 (R14-8): read-only git that the verifier may run besides the verify commands. */
+export const VERIFIER_GIT_READ = ['git status', 'git diff', 'git log', 'git show'];
 
 const allow: Decision = { allow: true };
 const deny = (message: string): Decision => ({ allow: false, message });
@@ -85,7 +93,7 @@ const deny = (message: string): Decision => ({ allow: false, message });
 export function disallowedTools(role: AgentRole, mode: AgentMode): string[] {
   const out = ['AskUserQuestion', ...DENIED_TOOLS];
   if (role === 'clarifier' || role === 'planner') out.push('Bash', 'PowerShell', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit');
-  if (role === 'reviewer') out.push('Write', 'Edit', 'MultiEdit', 'NotebookEdit');
+  if (role === 'reviewer' || role === 'verifier') out.push('Write', 'Edit', 'MultiEdit', 'NotebookEdit');
   if (mode === 'edit') out.push('EnterPlanMode');
   return out;
 }
@@ -529,7 +537,7 @@ const SAFE_QUOTED = /^(["'])[^()[\]{}@$`;|<>&'"\r\n%!*?~^]*\1$/;
 const UNSAFE_CHARS = /[()[\]{}@$`;|<>&\r\n%!*?~^]|--output/;
 
 /** R4-14 / review #4: token-exact allowlist for read-only shells (reviewer, and everyone in plan mode). */
-export function readOnlyCommandAllowed(cmd: string, allowList: string[]): boolean {
+export function readOnlyCommandAllowed(cmd: string, allowList: string[], base: readonly string[] = READONLY_BASE): boolean {
   const raw = cmd.trim();
   if (/[\r\n]/.test(raw)) return false;
   const tokens = raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
@@ -542,7 +550,7 @@ export function readOnlyCommandAllowed(cmd: string, allowList: string[]): boolea
     } else if (!SAFE_TOKEN.test(t) || UNSAFE_CHARS.test(t)) return false;
   }
   if (tokens.join(' ').length !== raw.replace(/\s+/g, ' ').length) return false; // stray characters between tokens
-  for (const entry of [...READONLY_BASE, ...allowList]) {
+  for (const entry of [...base, ...allowList]) {
     const et = entry.trim().split(/\s+/).filter(Boolean);
     if (!et.length || et.length > tokens.length) continue;
     if (et.every((t, i) => tokens[i] === t)) return true;
@@ -639,6 +647,12 @@ function shellDecision(role: AgentRole, mode: AgentMode, cmd: string, ctx: Polic
     if (prot) return deny(`Commands may not modify ${prot} (protected path).`);
   }
 
+  if (role === 'verifier') {
+    // R14-8: exactly the resolved verify commands plus read-only git
+    const inner = readOnlyCore(cmd, ctx, home, win);
+    if (inner !== null && readOnlyCommandAllowed(inner, ctx.verifierBashAllow ?? [], VERIFIER_GIT_READ)) return allow;
+    return deny('The verifier may run only the project verify commands and read-only git (status, diff, log, show).');
+  }
   if (role === 'reviewer' || mode === 'plan') {
     const inner = readOnlyCore(cmd, ctx, home, win);
     if (inner !== null && readOnlyCommandAllowed(inner, ctx.reviewerBashAllow ?? DEFAULT_REVIEWER_BASH_ALLOW)) return allow;
@@ -700,7 +714,7 @@ export function decide(role: AgentRole, mode: AgentMode, toolName: string, input
       if (prot) return deny(`Writing ${prot} is not allowed (protected path).`);
       const hit = secretHit(t, ctx, win);
       if (hit) return deny(hit);
-      if (role !== 'implementer') return deny(`The ${role} may not modify files.`);
+      if (role !== 'implementer' || READ_ONLY.includes(role)) return deny(`The ${role} may not modify files.`);
       const cwd = canonical(ctx.cwd, ctx.cwd, win);
       if (!inside(t, cwd)) return deny('Writes are allowed only inside your worktree.');
       const rel = t.slice(cwd.length).replace(/^\//, '');

@@ -9,6 +9,7 @@ import type { Store } from '../db/store.js';
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
 import { RepoStateError, ServiceError, type ProjectService } from '../core/project-service.js';
+import { resetEscalation } from '../core/escalation.js';
 import type { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../model/types.js';
 import { ModelError } from '../model/errors.js';
@@ -226,14 +227,59 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return remover.remove(req.params.pid, { deleteFolder: b.deleteFolder === true, forceFolder: b.forceFolder === true, discardDirtyWorktrees: b.discardDirtyWorktrees === true });
   });
 
-  app.patch<{ Params: P; Body: { autoPickup?: boolean; planReview?: { rounds?: unknown; tasks?: unknown } } }>('/api/projects/:pid', async (req) => {
+  app.patch<{
+    Params: P;
+    Body: {
+      autoPickup?: boolean;
+      planReview?: { rounds?: unknown; tasks?: unknown; minConfidence?: unknown };
+      models?: { perTask?: unknown; default?: unknown; maxTier?: unknown };
+      escalation?: { onError?: unknown; afterChangesRequested?: unknown };
+      verify?: { enabled?: unknown; commands?: unknown; commandTimeoutS?: unknown };
+      auto?: { confirmPlans?: unknown; confirmUnreviewedPlans?: unknown };
+    };
+  }>('/api/projects/:pid', async (req) => {
     const p = svc(req.params.pid);
     if (typeof req.body?.autoPickup === 'boolean') store.updateProject(p.id, { autoPickup: req.body.autoPickup });
     // M12 (R12-9, R12-11): plan review settings live in board/config.yml
     const pr = req.body?.planReview;
     if (pr !== undefined) {
-      if (!pr || typeof pr !== 'object') throw new ServiceError('planReview must be {rounds?, tasks?}.', 'invalid', 400);
-      await p.setPlanReviewConfig(pr);
+      if (!pr || typeof pr !== 'object') throw new ServiceError('planReview must be {rounds?, tasks?, minConfidence?}.', 'invalid', 400);
+      const { minConfidence: _mc, ...rest } = pr;
+      if (rest.rounds !== undefined || rest.tasks !== undefined) await p.setPlanReviewConfig(rest);
+      bus.emit({ type: 'board_changed', projectId: p.id, entityIds: [] });
+    }
+    // M14 (§8, §13): models, escalation, verify and the confidence bar (validated by parseConfig)
+    const entries: [string[], unknown][] = [];
+    const obj = (v: unknown, name: string) => {
+      if (v === undefined) return null;
+      if (!v || typeof v !== 'object' || Array.isArray(v)) throw new ServiceError(`${name} must be an object.`, 'invalid', 400);
+      return v as Record<string, unknown>;
+    };
+    if (pr && (pr as { minConfidence?: unknown }).minConfidence !== undefined) entries.push([['plan_review', 'min_confidence'], (pr as { minConfidence?: unknown }).minConfidence]);
+    const mo = obj(req.body?.models, 'models');
+    if (mo) {
+      if (mo.perTask !== undefined) entries.push([['models', 'per_task'], mo.perTask]);
+      if (mo.default !== undefined) entries.push([['models', 'default'], mo.default]);
+      if (mo.maxTier !== undefined) entries.push([['models', 'max_tier'], mo.maxTier]);
+    }
+    const es = obj(req.body?.escalation, 'escalation');
+    if (es) {
+      if (es.onError !== undefined) entries.push([['escalation', 'on_error'], es.onError]);
+      if (es.afterChangesRequested !== undefined) entries.push([['escalation', 'after_changes_requested'], es.afterChangesRequested]);
+    }
+    const vf = obj(req.body?.verify, 'verify');
+    if (vf) {
+      if (vf.enabled !== undefined) entries.push([['verify', 'enabled'], vf.enabled]);
+      if (vf.commands !== undefined) entries.push([['verify', 'commands'], vf.commands]);
+      if (vf.commandTimeoutS !== undefined) entries.push([['verify', 'command_timeout_s'], vf.commandTimeoutS]);
+    }
+    const au = obj(req.body?.auto, 'auto');
+    if (au) {
+      if (au.confirmPlans !== undefined) entries.push([['auto', 'confirm_plans'], au.confirmPlans]);
+      if (au.confirmUnreviewedPlans !== undefined) entries.push([['auto', 'confirm_unreviewed_plans'], au.confirmUnreviewedPlans]);
+    }
+    if (entries.length) {
+      await p.setConfigKeys(entries);
       bus.emit({ type: 'board_changed', projectId: p.id, entityIds: [] });
     }
     bus.emit({ type: 'projects_changed' });
@@ -318,8 +364,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     svc(req.params.pid).getRequest(req.params.rid);
     return orchestrator.planReviewState(req.params.pid, req.params.rid);
   });
-  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/retry', async (req) => {
+  app.post<{ Params: PR; Body: { escalate?: unknown } | undefined }>('/api/projects/:pid/requests/:rid/retry', async (req) => {
     svc(req.params.pid).getRequest(req.params.rid);
+    if (req.body?.escalate !== undefined && typeof req.body.escalate !== 'boolean') throw new ServiceError('escalate must be true or false.', 'invalid', 400);
     const role = orchestrator.retryRequest(req.params.pid, req.params.rid);
     return { ok: true, role };
   });
@@ -348,6 +395,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       reviewAt?: ReviewStage[];
       dependsOn?: string[];
       startNow?: boolean;
+      /** M14 (§13): optional tier (null/absent = inherit) */
+      model?: unknown;
       /** M8 (C2): a repeat rule {kind, time, weekday?, tz?} — stores a schedule instead of a task */
       repeat?: unknown;
     };
@@ -358,7 +407,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (b.repeat !== undefined && b.repeat !== null) {
       // C2: a scheduled task stores a schedule row; a task is created now only with "Start now"
       const r = p.getRequest(b.request).frontmatter.status;
-      if (r !== 'active' && r !== 'done') throw new ServiceError(`Request ${b.request} is ${r}; activate it before scheduling tasks.`, 'request_not_active');
+      if (r !== 'active' && r !== 'done' && r !== 'verifying') throw new ServiceError(`Request ${b.request} is ${r}; activate it before scheduling tasks.`, 'request_not_active');
       const template: ScheduleTemplate = {
         request: b.request,
         title: b.title,
@@ -381,6 +430,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       review_rounds: b.reviewRounds,
       review_at: b.reviewAt,
       depends_on: b.dependsOn,
+      model: parseTier(b.model),
     });
     const id = doc.frontmatter.id;
     if (b.startNow) {
@@ -475,10 +525,69 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return { ok: true };
   });
 
-  // error card "Restart session"
-  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/restart', async (req) => {
+  // error card "Restart session"; M14 (§3.2): {escalate: false} = "Retry without escalating"
+  app.post<{ Params: PT; Body: { escalate?: unknown } | undefined }>('/api/projects/:pid/tasks/:tid/restart', async (req) => {
     svc(req.params.pid);
-    orchestrator.restartSession(req.params.pid, req.params.tid);
+    const e = req.body?.escalate;
+    if (e !== undefined && typeof e !== 'boolean') throw new ServiceError('escalate must be true or false.', 'invalid', 400);
+    orchestrator.restartSession(req.params.pid, req.params.tid, { escalate: e !== false });
+    return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- M14: models (§2.4, §3.4)
+  app.post<{ Params: PT; Body: { tier?: unknown } }>('/api/projects/:pid/tasks/:tid/model', async (req) => {
+    const p = svc(req.params.pid);
+    const t = req.body?.tier;
+    if (t !== null && !(typeof t === 'string' && ['haiku', 'sonnet', 'opus'].includes(t))) throw new ServiceError('tier must be haiku, sonnet, opus or null.', 'invalid', 400);
+    p.setTaskModel(req.params.tid, t as 'haiku' | 'sonnet' | 'opus' | null);
+    return p.snapshot().tasks.find((x) => x.id === req.params.tid);
+  });
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/escalation/reset', async (req) => {
+    const p = svc(req.params.pid);
+    const t = p.getTask(req.params.tid).frontmatter;
+    if (t.status === 'done' || t.status === 'abandoned') throw new ServiceError(`Task ${t.id} is ${t.status}.`, 'not_editable', 409);
+    resetEscalation(store, p, t.id, 'implementer', 'user_reset');
+    p.appendMessage({ entityId: t.id, role: 'system', kind: 'status', content: { text: 'Model reset: the next launch runs on the base tier.', escalation: { reset: true } } });
+    bus.emit({ type: 'board_changed', projectId: p.id, entityIds: [t.id] });
+    return { level: 0 };
+  });
+
+  // ---------------------------------------------------------------- M14: verification (§5.3, §13)
+  app.get<{ Params: PR }>('/api/projects/:pid/requests/:rid/verification', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    return orchestrator.verificationState(req.params.pid, req.params.rid);
+  });
+  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/verification/retry', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    const run = orchestrator.retryVerification(req.params.pid, req.params.rid);
+    return { ok: true, run: run.run };
+  });
+  app.post<{ Params: PR; Body: { reason?: unknown } }>('/api/projects/:pid/requests/:rid/verification/override', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    const reason = req.body?.reason;
+    if (typeof reason !== 'string' || !reason.trim()) throw new ServiceError('A reason is required.', 'invalid', 400);
+    await orchestrator.overrideVerification(req.params.pid, req.params.rid, reason);
+    return { ok: true };
+  });
+  app.post<{ Params: PR; Body: { run?: unknown; items?: unknown } }>('/api/projects/:pid/requests/:rid/verification/followups', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    const run = req.body?.run;
+    const items = req.body?.items;
+    if (typeof run !== 'number' || !Number.isInteger(run)) throw new ServiceError('run must be the run number.', 'invalid', 400);
+    if (!Array.isArray(items) || !items.every((x) => x && typeof x === 'object' && Number.isInteger((x as { index?: unknown }).index))) throw new ServiceError('items must be [{index}].', 'invalid', 400);
+    return orchestrator.createFollowups(req.params.pid, req.params.rid, run, items as { index: number }[]);
+  });
+
+  // ---------------------------------------------------------------- M14 Addendum A: usage-limit pause
+  app.get('/api/limits', async () => ({ pause: orchestrator.activePause(), autoResume: store.getSettings().limits?.auto_resume !== false }));
+  app.post('/api/limits/resume', async () => {
+    if (!orchestrator.activePause()) throw new ServiceError('There is no usage-limit pause.', 'no_pause', 409);
+    return { ok: true, ...orchestrator.limitResume(true) };
+  });
+  app.post<{ Body: { hold?: unknown } }>('/api/limits/hold', async (req) => {
+    const h = req.body?.hold;
+    if (typeof h !== 'boolean') throw new ServiceError('hold must be true or false.', 'invalid', 400);
+    orchestrator.holdLimitPause(h);
     return { ok: true };
   });
 
@@ -694,13 +803,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     listProposals(svc(req.params.pid), req.query?.status ?? 'pending'),
   );
   app.get<{ Params: PP }>('/api/projects/:pid/proposals/:id', async (req) => proposalDetail(svc(req.params.pid), req.params.id));
-  app.post<{ Params: PP; Body: { force?: unknown } }>('/api/projects/:pid/proposals/:id/accept', async (req) => {
+  app.post<{ Params: PP; Body: { force?: unknown; acknowledgeBelowBar?: unknown } }>('/api/projects/:pid/proposals/:id/accept', async (req) => {
     // R7: force = the stale paths the user was shown and confirmed
     const f = req.body?.force;
     if (f !== undefined && !(Array.isArray(f) && f.every((x) => typeof x === 'string'))) {
       throw new ServiceError('force must be a list of spec paths.', 'invalid', 400);
     }
-    const r = await svc(req.params.pid).acceptProposal('user', req.params.id, { force: (f as string[] | undefined) ?? [] });
+    // M14 (§4, R14-9): a plan below the bar (or with a skipped due review) needs the acknowledgement
+    const r = await svc(req.params.pid).acceptProposal('user', req.params.id, { force: (f as string[] | undefined) ?? [], acknowledgeBelowBar: req.body?.acknowledgeBelowBar === true });
     return { ok: true, commit: r.commit };
   });
   app.post<{ Params: PP; Body: { reason?: string } }>('/api/projects/:pid/proposals/:id/reject', async (req) => {
@@ -800,4 +910,11 @@ function toTaskDefaults(v: Record<string, unknown> | undefined): TaskDefaults | 
     review_at: rounds > 0 && at.length === 0 ? ['changes'] : at,
     start_now: v.startNow === true,
   };
+}
+
+/** M14 (§13): an optional tier from a request body (null/absent = inherit). */
+function parseTier(v: unknown): 'haiku' | 'sonnet' | 'opus' | null {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'string' && ['haiku', 'sonnet', 'opus'].includes(v)) return v as 'haiku' | 'sonnet' | 'opus';
+  throw new ServiceError('model must be haiku, sonnet, opus or null.', 'invalid', 400);
 }

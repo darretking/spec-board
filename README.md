@@ -23,8 +23,15 @@ Everything runs on your machine: a server on `127.0.0.1`, opened in your browser
   nothing changes until you accept.
 - **See what needs you**: a count in the header, the tab title and the favicon, browser
   notifications, and **J** / **Shift+J** to jump to the next card or project.
-- **Let it run**: **Auto** picks up planned tasks when agent slots are free; **schedules** repeat a
-  task hourly, daily, on weekdays or weekly.
+- **Let it run**: **Auto** picks up planned tasks when agent slots are free and confirms task plans
+  the AI plan review approved; **schedules** repeat a task hourly, daily, on weekdays or weekly; a
+  usage-limit pause resumes by itself when your Claude window resets.
+- **Right model for each job**: the planner picks Haiku, Sonnet or Opus per task; failures can
+  escalate one tier; you can always override.
+- **Know it's really done**: a request is verified (tests run, every acceptance criterion
+  checked) before it counts as Done.
+- **Find your next step fast**: every request and task opens with a *Your next step* card; the
+  agents' file reading and searching stays hidden until you ask for it.
 - **Review and undo**: per-file diffs with **Revert** for a hunk or a file, and **Undo turn**.
 - **Watch the cost**: tokens and estimated cost per task, request and project, plus your Claude
   plan-limit windows when Claude Code reports them.
@@ -107,6 +114,10 @@ specboard doctor    # checks node, git, gh, Claude Code, the port and the runtim
 
 `specboard doctor --probe` also runs one tiny real Claude Code turn to prove your login works (it
 costs a few cents).
+
+On Windows you can also double-click **`start-specboard.bat`** (installs and builds on the first
+run, then starts the server) and **`rebuild-specboard.bat`** (after pulling new code; add `start`
+to start it afterwards).
 
 ### Try the demo project
 
@@ -241,14 +252,44 @@ approves anything for you.
   page.
 - **Task plans**: with `plan_review.tasks` on, a task that plans first gets an AI plan review
   (`review_at` gains `plan`, at least one round); the changes review stays as configured.
-- Setting `model_plan_reviewer` runs the plan reviewer on another model than the planner.
+- **The 90% bar**: the plan reviewer also rates how likely the plan is to succeed as written
+  (0–100). Below `plan_review.min_confidence` (default 90) it must ask for changes; a request plan
+  still below the bar when the reviews run out reaches you flagged, and accepting it needs an
+  explicit acknowledgement.
+
+### Models, escalation and verification
+
+- **Model per task**: the planner gives every task a tier (Haiku, Sonnet or Opus) with a reason;
+  the plan reviewer checks it and you can change it before you confirm. **Settings → Models**
+  shows each role with a **Suggested** model and why (clarifier, implementer, reviewer and
+  verifier on Sonnet; planner and plan reviewer on Opus), the model each role will actually run
+  on, a tier → model map and **Use suggested settings**. A tier you choose always beats the AI's.
+  A project's max tier (e.g. Sonnet) turns Opus off for it.
+- **Escalation**: after an agent error, or after a review asks for changes that lead to a
+  revision, the next attempt can move up one tier (Retry on Opus / Retry without escalating).
+  Login, network and usage-limit errors never escalate.
+- **Request verification**: when all of a request's tasks are done, a read-only verifier runs the
+  project's test commands (`verify.commands`) in a fresh worktree and checks every acceptance
+  criterion with evidence. The request is **Done** only on a pass, or when you mark it done anyway
+  with a reason; on a fail it suggests follow-up tasks (it never edits code).
+- **Usage limits**: when Claude reports your usage limit, Specboard pauses (nothing new launches),
+  marks interrupted work *Paused · resumes 15:00* instead of failing it, and when the window
+  resets resumes one session first, then the rest, in the same conversation. A banner offers
+  **Resume now** and **Don't auto-resume**; a weekly Opus limit pauses only Opus work.
+- **Auto confirms reviewed task plans**: with **Auto** on, a task plan that the AI plan review
+  approved at or above the bar is confirmed automatically and implementation continues (recorded
+  in the conversation). It still waits for you when the review asked for changes, no review ran,
+  the agent asked a question, or the task came from your terminal. Accepting a request's plan and
+  spec changes, Merge and Open PR always stay with you. Switch it off in Settings.
+- **Concise agents**: by default agents write short, outcome-first messages (Settings: Concise /
+  Normal); plans, findings and proposals stay complete.
 
 ### Settings
 
 The **Settings** page applies to all projects: Appearance (theme and density, stored in this
 browser), max concurrent agents (default 3), port (4317), editor and terminal commands (JSON argv
-arrays containing `{path}`), Claude model (optional, per role too, and for the plan reviewer),
-per-project independent plan review, setup timeout, reviewer's allowed test commands,
+arrays containing `{path}`), **Models** (above), agent style, Auto plan confirmation, per-project
+independent plan review and confidence bar, setup timeout, reviewer's allowed test commands,
 notifications, `gh` command, terminal tokens, and a **Clean up** list of stale worktrees.
 
 ### Worktree setup
@@ -322,8 +363,8 @@ the "Outside the board" row. **Continue** talks to such a session read-only from
 ## Restarting
 
 Stop the server with Ctrl+C. When you start it again, interrupted agent sessions resume where
-they stopped (their in-progress work is committed first), queued tasks stay queued, and missed
-scheduled runs fire once.
+they stopped (their in-progress work is committed first), queued tasks stay queued, missed
+scheduled runs fire once, and a usage-limit pause that expired meanwhile resumes its work.
 
 ## Development
 

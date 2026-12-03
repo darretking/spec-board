@@ -1,6 +1,6 @@
 // AgentRunner interface (architecture.md "AgentRunner"). Fixed in M2; ClaudeAgentRunner in M4.
 
-export type AgentRole = 'clarifier' | 'planner' | 'implementer' | 'reviewer';
+export type AgentRole = 'clarifier' | 'planner' | 'implementer' | 'reviewer' | 'verifier';
 export type AgentMode = 'plan' | 'edit';
 
 /**
@@ -29,8 +29,8 @@ export interface StartSessionOptions {
   /** role instructions */
   appendSystemPrompt: string;
   mode: AgentMode;
-  model?: string;
-  /** M12 (§0, R12-5): a request plan review — model setting model_plan_reviewer → model_reviewer → model */
+  model?: string | null;
+  /** M12 (§0, R12-5): a request plan review (policy context: request). M14: the model is resolved by the orchestrator */
   planReview?: boolean;
   resumeSessionId?: string;
   /** undo rewind (R4-8): SDK `resumeSessionAt` */
@@ -44,6 +44,8 @@ export interface StartSessionOptions {
    * outside session). Never honoured for the implementer.
    */
   readOnlyInPlace?: boolean;
+  /** M14 (R14-8): the verifier's Bash allowlist (the resolved verify commands, as command lines) */
+  verifyCommands?: string[];
   /** Specboard tools served in-process as the `specboard` MCP server (M5) */
   tools?: SpecboardToolset;
   env?: Record<string, string>;
@@ -56,6 +58,8 @@ export interface StartSessionOptions {
    * cumulative `total_cost_usd` from its transcript, so the first per-turn delta subtracts this.
    */
   priorCostUsd?: number;
+  /** M14 (R14-10): per-model usage already recorded for the resumed Claude session (baselines) */
+  priorModelUsage?: Record<string, { costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>;
 }
 
 export interface Usage {
@@ -81,6 +85,14 @@ export type AgentEvent =
       lastMessageId?: string;
       /** review #1: the SDK runs another queued user turn right away (result.queued_turn_count > 0) */
       continues?: boolean;
+      /** M14 (R14-10): the model the SDK reported in its init message for this process */
+      model?: string;
+      /** M14 (R14-5): on isError, whether the failure was the agent's or infrastructure's */
+      errorKind?: 'agent' | 'infra';
+      /** M14 (R14-5): the structured SDK error code of a failed turn, when one was reported */
+      errorCode?: string;
+      /** M14 (R14-10): per-model usage of this turn (deltas against per-model baselines) */
+      modelUsage?: Record<string, { costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>;
     }
   | { type: 'rate_limit'; info: unknown }
   | { type: 'error'; message: string }

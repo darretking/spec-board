@@ -144,14 +144,23 @@ export const REQUEST_TRANSITIONS: readonly Row<RequestStatus, RequestContext, Re
   }),
   reqRow({
     event: 'tasks_changed',
-    from: ['active', 'done', 'cancelled'],
+    from: ['active', 'verifying', 'done', 'cancelled'],
     who: ['system'],
     // A cancelled request stays cancelled (no-op edge so cascades don't fail, D-8).
-    to: (ctx) => deriveRequestStatusFromTasks(ctx.request.status, ctx.taskStatuses),
+    to: (ctx) => deriveRequestStatusFromTasks(ctx.request.status, ctx.taskStatuses, ctx.verify ?? false),
+  }),
+  // M14 (§10): the verifier's pass, and the user's override (with a reason)
+  reqRow({ event: 'verification_passed', from: ['verifying'], who: ['system'], to: 'done' }),
+  reqRow({
+    event: 'override_verification',
+    from: ['verifying'],
+    who: ['user'],
+    guard: (_ctx, e) => (isBlank(e.reason) ? 'Marking a request done without a passing verification needs a non-empty reason.' : null),
+    to: 'done',
   }),
   reqRow({
     event: 'cancel',
-    from: ['intake', 'clarifying', 'proposed', 'active', 'cancelled'],
+    from: ['intake', 'clarifying', 'proposed', 'active', 'verifying', 'cancelled'],
     who: ['user'],
     to: 'cancelled',
   }),
@@ -256,7 +265,7 @@ export const TASK_TRANSITIONS: readonly Row<TaskStatus, TaskContext, TaskEvent>[
     guard: (ctx) => (reviewDue(ctx, 'plan') ? 'This plan must go through AI review first (start_ai_review).' : null),
     to: 'awaiting_plan_confirm',
   }),
-  taskRow({ event: 'confirm_plan', from: ['awaiting_plan_confirm'], who: ['user'], to: 'in_progress' }),
+  taskRow({ event: 'confirm_plan', from: ['awaiting_plan_confirm'], who: ['user', 'auto'], to: 'in_progress' }),
   taskRow({
     event: 'revise_plan',
     from: ['awaiting_plan_confirm'],
@@ -382,15 +391,43 @@ export function transitionProposal(ctx: ProposalContext, event: ProposalEvent): 
 // ---------------------------------------------------------------------------
 
 /**
- * Request status implied by its tasks. Only `active` and `done` requests are driven by tasks:
- * `done` when every task is done or abandoned and at least one is done, otherwise `active`.
- * Any other status (including cancelled) is returned unchanged.
+ * Request status implied by its tasks. Only `active`, `verifying` and `done` requests are
+ * driven by tasks: `active` while a task is open (or none is done); otherwise a done request stays
+ * done, a verifying one stays verifying, and an active one becomes `verifying` when `verify` is
+ * set (M14 §10), else `done`. Any other status (including cancelled) is returned unchanged.
  */
-export function deriveRequestStatusFromTasks(current: RequestStatus, taskStatuses: readonly TaskStatus[]): RequestStatus {
-  if (current !== 'active' && current !== 'done') return current;
+export function deriveRequestStatusFromTasks(current: RequestStatus, taskStatuses: readonly TaskStatus[], verify = false): RequestStatus {
+  if (current !== 'active' && current !== 'verifying' && current !== 'done') return current;
   const allClosed = taskStatuses.every((s) => s === 'done' || s === 'abandoned');
   const anyDone = taskStatuses.some((s) => s === 'done');
-  return allClosed && anyDone ? 'done' : 'active';
+  if (!allClosed || !anyDone) return 'active';
+  if (current === 'done') return 'done';
+  if (current === 'verifying') return 'verifying';
+  return verify ? 'verifying' : 'done';
+}
+
+/** M14 (§10): representative request events, to probe what is currently possible. */
+function sampleRequestEvents(): RequestEvent[] {
+  return [
+    { type: 'start_clarifying' },
+    { type: 'skip_clarification', reason: 'r' },
+    { type: 'clarified' },
+    { type: 'propose', proposal: 'PROP-001' },
+    { type: 'activate_direct', reason: 'r' },
+    { type: 'accept_proposal' },
+    { type: 'reject_proposal', reason: 'r' },
+    { type: 'tasks_changed' },
+    { type: 'verification_passed' },
+    { type: 'override_verification', reason: 'r' },
+    { type: 'cancel' },
+  ];
+}
+
+/** Event types `ctx.actor` can fire on this request right now (payload guards assumed satisfiable). */
+export function allowedRequestEvents(ctx: RequestContext): RequestEvent['type'][] {
+  const out: RequestEvent['type'][] = [];
+  for (const e of sampleRequestEvents()) if (!out.includes(e.type) && transitionRequest(ctx, e).ok) out.push(e.type);
+  return out;
 }
 
 const TASK_COLUMN: Record<TaskStatus, Column> = {
@@ -417,6 +454,8 @@ const REQUEST_COLUMN: Record<RequestStatus, Column | null> = {
   proposed: 'clarifying',
   // An active request is not a card: its tasks occupy their own columns in the request's row.
   active: null,
+  // M14 (§10): the request card shows in its row's Review column while it is verified
+  verifying: 'review',
   done: 'done',
   cancelled: 'done',
 };

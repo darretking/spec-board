@@ -8,7 +8,7 @@ import { Store } from '../src/db/store.js';
 import { EventBus } from '../src/core/bus.js';
 import { ProjectRegistry } from '../src/core/registry.js';
 import { ProjectService as ProjectServiceCtor, type ProjectService } from '../src/core/project-service.js';
-import { Orchestrator } from '../src/orchestrator/orchestrator.js';
+import { Orchestrator , type VerifyCommandRunner } from '../src/orchestrator/orchestrator.js';
 import { EventChannel, type AgentEvent, type AgentRunner, type AgentSessionHandle, type StartSessionOptions } from '../src/agent/types.js';
 import { initProject } from '../src/init/init.js';
 import { WorktreeManager } from '../src/git/worktree.js';
@@ -21,12 +21,24 @@ import { parseConfig, serializeConfig } from '../src/model/config.js';
  * test projects default to plan_review {rounds: 0, tasks: false}; M12 tests pass `planReview`.
  */
 export type PlanReviewOpt = boolean | { rounds?: number; tasks?: boolean };
-export function setPlanReview(root: string, pr: PlanReviewOpt): void {
+/**
+ * M14: the confidence bar, escalation and request verification are on by default (D14-25). Tests
+ * written before M14 run with them off; M14 tests pass `m14` (true = the init defaults).
+ */
+export type M14Opt = boolean | { minConfidence?: number; verify?: boolean; afterChangesRequested?: number; onError?: boolean; verifyCommands?: string[]; maxTier?: 'haiku' | 'sonnet' | 'opus'; perTask?: boolean };
+export function setPlanReview(root: string, pr: PlanReviewOpt, m14: M14Opt = false): void {
   const file = path.join(root, 'board', 'config.yml');
   const cfg = parseConfig(fs.readFileSync(file, 'utf8'), file);
-  if (pr === true) return; // init defaults (rounds 2, tasks on)
-  const v = pr === false ? { rounds: 0, tasks: false } : { rounds: pr.rounds ?? cfg.plan_review.rounds, tasks: pr.tasks ?? cfg.plan_review.tasks };
-  fs.writeFileSync(file, serializeConfig({ ...cfg, plan_review: v }));
+  const v = pr === true ? cfg.plan_review : pr === false ? { ...cfg.plan_review, rounds: 0, tasks: false } : { ...cfg.plan_review, rounds: pr.rounds ?? cfg.plan_review.rounds, tasks: pr.tasks ?? cfg.plan_review.tasks };
+  const o = m14 === true ? {} : m14 === false ? { minConfidence: 0, verify: false, afterChangesRequested: 0, onError: false, perTask: false } : m14;
+  const next = {
+    ...cfg,
+    plan_review: { ...v, min_confidence: o.minConfidence ?? cfg.plan_review.min_confidence },
+    models: { ...cfg.models, per_task: o.perTask ?? cfg.models.per_task, max_tier: o.maxTier ?? cfg.models.max_tier },
+    escalation: { on_error: o.onError ?? cfg.escalation.on_error, after_changes_requested: o.afterChangesRequested ?? cfg.escalation.after_changes_requested },
+    verify: { ...cfg.verify, enabled: o.verify ?? cfg.verify.enabled, commands: o.verifyCommands ?? cfg.verify.commands },
+  };
+  fs.writeFileSync(file, serializeConfig(next));
 }
 
 const dirs: string[] = [];
@@ -59,7 +71,7 @@ export function gitIn(root: string, ...args: string[]): string {
 }
 
 /** A git repo on `main` with one commit (README.md). Optionally Specboard-initialised and committed. */
-export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: PlanReviewOpt } = {}): string {
+export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: PlanReviewOpt; m14?: M14Opt } = {}): string {
   const root = tmpDir('sb-repo-');
   gitIn(root, 'init', '-q', '-b', 'main');
   gitIn(root, 'config', 'user.name', 'Specboard Test');
@@ -71,7 +83,7 @@ export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: 
   gitIn(root, 'commit', '-q', '-m', 'initial');
   if (opts.init) {
     initProject(root, { name: opts.name ?? 'Test Project', baseBranch: 'main' });
-    setPlanReview(root, opts.planReview ?? false);
+    setPlanReview(root, opts.planReview ?? false, opts.m14 ?? false);
     gitIn(root, 'add', '-A');
     gitIn(root, 'commit', '-q', '-m', 'specboard init');
   }
@@ -79,10 +91,10 @@ export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: 
 }
 
 /** A Specboard-initialised folder that is not a git repo. */
-export function makePlainProject(name = 'Plain Project', planReview: PlanReviewOpt = false): string {
+export function makePlainProject(name = 'Plain Project', planReview: PlanReviewOpt = false, m14: M14Opt = false): string {
   const root = tmpDir('sb-plain-');
   initProject(root, { name, baseBranch: 'main' });
-  setPlanReview(root, planReview);
+  setPlanReview(root, planReview, m14);
   return root;
 }
 
@@ -128,6 +140,10 @@ export function makeRuntime(
     /** M4: real git worktrees (needs a git root) */
     worktrees?: boolean;
     setupTimeoutS?: number;
+    /** M14: the verify command runner seam */
+    verifyCommand?: VerifyCommandRunner;
+    /** M14 Addendum A: the orchestrator clock */
+    now?: () => number;
   } = {},
 ): Runtime {
   const home = tmpHome();
@@ -139,7 +155,7 @@ export function makeRuntime(
   bus.subscribe((e) => events.push(e));
   const registry = new ProjectRegistry(store, bus, { commitDelayMs: 0 });
   const worktrees = opts.worktrees ? new WorktreeManager({ store, home, setupTimeoutS: () => opts.setupTimeoutS ?? 60 }) : undefined;
-  const orch = new Orchestrator({ registry, store, runner, bus, home, workdir: opts.workdir, worktrees });
+  const orch = new Orchestrator({ registry, store, runner, bus, home, workdir: opts.workdir, worktrees, verifyCommand: opts.verifyCommand, now: opts.now });
   const root = opts.root ?? makePlainProject();
   const pid = registry.add(root).id;
   const svc = registry.get(pid);

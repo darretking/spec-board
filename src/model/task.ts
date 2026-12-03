@@ -1,8 +1,8 @@
 import { withPath } from './errors.js';
 import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc } from './markdown.js';
 import { orderKeys } from './request.js';
-import { CREATED_VIA, TASK_SECTIONS, TASK_STATUSES } from './types.js';
-import type { Actor, CreatedVia, EntityId, ProjectConfig, ReviewStage, TaskDoc, TaskFrontmatter } from './types.js';
+import { CREATED_VIA, MODEL_SET_BY, MODEL_TIERS, TASK_SECTIONS, TASK_STATUSES } from './types.js';
+import type { Actor, CreatedVia, EntityId, ModelSetBy, ModelTier, ProjectConfig, ReviewStage, TaskDoc, TaskFrontmatter } from './types.js';
 
 export const TASK_KEYS = [
   'id',
@@ -21,6 +21,9 @@ export const TASK_KEYS = [
   'plan_confirmed_at',
   'created_by',
   'created_via',
+  'model',
+  'model_reason',
+  'model_set_by',
   'created',
   'updated',
 ] as const satisfies readonly (keyof TaskFrontmatter)[];
@@ -48,6 +51,10 @@ export function readTaskFrontmatter(data: unknown, path?: string): TaskFrontmatt
     plan_confirmed_at: f.stringOrNull('plan_confirmed_at'),
     created_by: f.oneOf('created_by', ACTORS),
     created_via: f.oneOf('created_via', CREATED_VIA),
+    // M14 (§2.1): absent reads as null, so older files stay valid
+    model: f.has('model') && f.obj.model !== null ? f.oneOf('model', MODEL_TIERS) : null,
+    model_reason: f.has('model_reason') ? f.stringOrNull('model_reason') : null,
+    model_set_by: f.has('model_set_by') && f.obj.model_set_by !== null ? f.oneOf('model_set_by', MODEL_SET_BY) : null,
     created: f.string('created'),
     updated: f.string('updated'),
   };
@@ -70,7 +77,16 @@ export function normalizeSpecRef(ref: string): string {
 }
 
 export function serializeTask(doc: TaskDoc): string {
-  const fm = { ...doc.frontmatter, spec_refs: doc.frontmatter.spec_refs.map(normalizeSpecRef) };
+  const fm: Record<string, unknown> = { ...doc.frontmatter, spec_refs: doc.frontmatter.spec_refs.map(normalizeSpecRef) };
+  // M14 (§2.1): the model fields are written only when a tier is set (old files are not rewritten)
+  if (!doc.frontmatter.model) {
+    delete fm.model;
+    delete fm.model_reason;
+    delete fm.model_set_by;
+  } else {
+    fm.model_reason ??= null;
+    fm.model_set_by ??= null;
+  }
   return serializeMarkdownDoc(orderKeys(fm, TASK_KEYS), doc.preamble, doc.sections);
 }
 
@@ -92,6 +108,10 @@ export interface NewTaskInput {
   spec_refs?: string[];
   review_rounds?: number;
   review_at?: ReviewStage[];
+  /** M14: model tier (null/absent = inherit), its reason and who set it */
+  model?: ModelTier | null;
+  model_reason?: string | null;
+  model_set_by?: ModelSetBy | null;
   /** project defaults (board/config.yml `defaults`) used for unspecified fields */
   defaults?: Partial<ProjectConfig['defaults']>;
   now?: () => Date;
@@ -128,6 +148,9 @@ export function newTask(input: NewTaskInput): TaskDoc {
       plan_confirmed_at: null,
       created_by: input.created_by ?? 'user',
       created_via: createdVia,
+      model: input.model ?? null,
+      model_reason: input.model ? (input.model_reason ?? null) : null,
+      model_set_by: input.model ? (input.model_set_by ?? null) : null,
       created: ts,
       updated: ts,
     },

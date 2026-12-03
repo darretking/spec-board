@@ -9,7 +9,7 @@ import { git, GitError, type GitResult } from './git.js';
 import type { Store } from '../db/store.js';
 import type { ProjectService } from '../core/project-service.js';
 import { ServiceError } from '../core/project-service.js';
-import { which } from '../util/spawn.js';
+import { resolveSpawn, which } from '../util/spawn.js';
 import { killTree } from '../util/proc.js';
 import { scrubEnv } from '../util/env.js';
 
@@ -685,6 +685,153 @@ export class WorktreeManager {
     }
   }
 
+  // ---------------------------------------------------------------- M14 verification worktrees (§5.2, R14-3)
+
+  /** R14-3: `<home>/worktrees/<project>/<REQ>-verify-<run>-<attempt>` — a fresh path per attempt. */
+  verifyPath(projectId: string, requestId: string, run: number, attempt: number): string {
+    return path.join(this.o.home, 'worktrees', projectId, `${requestId}-verify-${run}-${attempt}`);
+  }
+
+  /**
+   * §5.2 step 1: a detached worktree at the base tip (or at `at`), prepared like a task worktree
+   * (copy set + setup script). Its own store key, so the request's `worktrees` row is untouched.
+   * Never reuses or force-removes an existing path (R14-3): an existing path is an error.
+   */
+  async addVerifyWorktree(svc: ProjectService, requestId: string, run: number, attempt: number, at?: string | null): Promise<{ path: string; cwd: string; baseCommit: string }> {
+    const info = await this.repoInfo(svc.root);
+    if (!info) throw new ServiceError(`${svc.root} is not a git repository.`, 'not_repo');
+    const base = svc.config().base_branch;
+    const wt = this.verifyPath(svc.id, requestId, run, attempt);
+    if (fs.existsSync(wt)) throw new ServiceError(`The verification worktree ${wt} already exists.`, 'verify_path_exists', 409);
+    fs.mkdirSync(path.dirname(wt), { recursive: true });
+    let sha = '';
+    await git.serial(info.top, async () => {
+      sha = at ?? (await gOk(info.top, ['rev-parse', '--verify', `refs/heads/${base}^{commit}`])).trim();
+      await gOk(info.top, ['worktree', 'add', '--detach', wt, sha]);
+    });
+    const key = `${requestId}-verify-${run}-${attempt}`;
+    await this.prepare(svc, key, info, wt, base);
+    return { path: wt, cwd: info.prefix ? path.join(wt, info.prefix) : wt, baseCommit: sha };
+  }
+
+  /** HEAD of a verification worktree, or null when it is missing (recovery, §16). */
+  async verifyHead(wt: string): Promise<string | null> {
+    if (!fs.existsSync(path.join(wt, '.git'))) return null;
+    const r = await g(wt, ['rev-parse', 'HEAD']);
+    return r.code === 0 ? r.stdout.trim() : null;
+  }
+
+  /**
+   * R14-3: run one verify command (no shell; .cmd shims through resolveSpawn) with piped output,
+   * registered in the per-worktree PID registry, killTree on timeout or on `signal`.
+   */
+  runVerifyCommand(wt: string, cwd: string, argv: string[], timeoutS: number, env: Record<string, string | undefined>, signal?: AbortSignal): Promise<{ exit: number | null; timedOut: boolean; durationMs: number; outputTail: string }> {
+    const TAIL = 64 * 1024;
+    const started = Date.now();
+    return new Promise((resolve) => {
+      let r: { file: string; args: string[]; windowsVerbatimArguments?: boolean };
+      try {
+        r = resolveSpawn(argv);
+      } catch (e) {
+        resolve({ exit: 127, timedOut: false, durationMs: 0, outputTail: String(e) });
+        return;
+      }
+      let out = '';
+      const add = (d: Buffer | string) => {
+        out += d.toString();
+        if (out.length > TAIL * 2) out = out.slice(-TAIL);
+      };
+      const child = spawn(r.file, r.args, {
+        cwd,
+        env: env as NodeJS.ProcessEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        windowsVerbatimArguments: r.windowsVerbatimArguments,
+        detached: process.platform !== 'win32',
+      });
+      const key = norm(wt);
+      if (child.pid) {
+        if (!this.procs.has(key)) this.procs.set(key, new Set());
+        this.procs.get(key)!.add(child.pid);
+      }
+      child.stdout?.on('data', add);
+      child.stderr?.on('data', add);
+      let timedOut = false;
+      let settled = false;
+      let grace: NodeJS.Timeout | null = null;
+      const done = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (grace) clearTimeout(grace);
+        signal?.removeEventListener('abort', onAbort);
+        if (child.pid) this.procs.get(key)?.delete(child.pid);
+        resolve({ exit: timedOut ? null : code, timedOut, durationMs: Date.now() - started, outputTail: redactTail(out.slice(-TAIL)) });
+      };
+      const kill = () =>
+        void killTree(child.pid).finally(() => {
+          grace ??= setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            done(null);
+          }, 2000);
+        });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        kill();
+      }, timeoutS * 1000);
+      const onAbort = () => kill();
+      signal?.addEventListener('abort', onAbort);
+      child.on('error', (e) => {
+        add(String(e));
+        done(127);
+      });
+      child.on('close', (code) => done(code ?? 1));
+    });
+  }
+
+  /** R14-3: kill every process started for one worktree path (verification, setup). */
+  async killWorktreeProcs(wt: string): Promise<void> {
+    const k = norm(wt);
+    for (const pid of this.procs.get(k) ?? []) await killTree(pid);
+    this.procs.delete(k);
+  }
+
+  /** R14-3: shutdown — kill every registered process of this run (never a PID from before a restart). */
+  async shutdown(): Promise<void> {
+    for (const [, pids] of [...this.procs]) for (const pid of pids) await killTree(pid);
+    this.procs.clear();
+  }
+
+  /**
+   * Remove a verification worktree (processes killed first; R4-11 retries). Throws when the path
+   * is still there afterwards (a Windows lock): the caller raises needs-you naming it (§16).
+   */
+  async removeVerifyWorktree(svc: ProjectService, wt: string): Promise<void> {
+    await this.killWorktreeProcs(wt);
+    const info = await this.repoInfo(svc.root);
+    if (info) {
+      await git.serial(info.top, async () => {
+        let delay = 300;
+        for (let i = 0; i < 5 && fs.existsSync(wt); i++) {
+          const r = await g(info.top, ['worktree', 'remove', '--force', wt]);
+          if (r.code === 0 || !fs.existsSync(wt)) break;
+          await sleep(delay);
+          delay = Math.min(delay * 2, 4000);
+        }
+        if (fs.existsSync(wt)) {
+          try {
+            fs.rmSync(wt, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+          } catch {
+            /* reported below */
+          }
+        }
+        await g(info.top, ['worktree', 'prune']);
+      });
+    } else fs.rmSync(wt, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    if (fs.existsSync(wt)) throw new ServiceError(`Could not remove the verification worktree ${wt} (a process may still hold a file there).`, 'worktree_locked', 409);
+  }
+
   async removeWorktree(svc: ProjectService, entityId: string, opts: { deleteBranch?: boolean } = {}): Promise<void> {
     const row = this.store.getWorktree(svc.id, entityId);
     const wt = row?.path ?? this.worktreePath(svc.id, entityId);
@@ -800,4 +947,8 @@ export function hasConflictMarkers(file: string): boolean {
     return false; // deleted: resolved by deletion
   }
   return /^(<{7}|>{7})(?: |$)|^={7}$/m.test(text.replace(/\r\n/g, '\n'));
+}
+/** M14: redact secrets in a verify output tail (line by line, like setup output). */
+function redactTail(s: string): string {
+  return s.split(/\r?\n/).map(redactLine).join('\n');
 }

@@ -31,12 +31,23 @@ How to work:
 2. set_acceptance_criteria: testable criteria for the whole request.
 3. set_plan: the approach, in a few short steps.
 4. create_task for each task: small (one focused agent session each), with a description, its own acceptance criteria, spec_refs ("path" or "path#section-slug"), and depends_on for tasks it needs first (use the ids create_task returned). Twelve tasks at most.
+4b. Give every task a model tier with a one-line reason: **haiku** for small, mechanical work with an obvious approach (renames, config, copy, a test for existing behaviour, a pattern-following change in one or two files); **sonnet** for normal feature work and bug fixes; **opus** for design-heavy or risky work (new architecture, security, data migrations, concurrency, cross-cutting refactors, anything whose failure is expensive to undo). If unsure between two tiers, pick the higher one. The reviewer checks these choices. Pass them as create_task's model and model_reason; fix one later with set_task_model.
 5. Write ONE spec proposal covering every spec change the plan implies with propose_spec_change: full new file contents, each with the base read_spec returned ("absent" for a new file). Each call replaces what you staged before, so include every file in the last call. Calling it with files: [] clears what you staged. Record significant decisions as new ADRs in decisions/ADR-nnn-<slug>.md, using the next free ADR number that spec_index reports (and the next ones after it for more ADRs). Never propose spec/index.md or spec/changelog.md: Specboard maintains them.
 6. finish_planning with the Spec impact: a short summary of the spec changes, or "None — <reason>" when the plan changes no spec file (then skip step 5). The two must agree: staged spec changes need a real Spec impact, and "None" needs nothing staged. Then end your turn.
 If something essential is unclear, ask_user (one batch) and end your turn instead of guessing.
 An independent plan reviewer (another agent, which never sees this conversation) checks your criteria, plan, tasks and spec proposal before the user does. If it requests changes you are resumed with its findings: revise with the same tools (your drafts and staged proposal are kept; fix them in place) and call finish_planning again.`;
 
+/** M14 (§12): the verifier checks a finished request on the base branch. */
+export const VERIFIER_ROLE = `Role: verifier. You independently check a finished request on the base branch. You cannot modify anything.
+How to work:
+1. Read the request, its numbered acceptance criteria, the plan, the tasks and the test command results in the prompt. Read the spec with spec_index and read_spec where it helps.
+2. For each numbered acceptance criterion, find evidence in the code and in the test results (file:line, test names, command output). Judge "met" only with evidence; "unverifiable" when the criterion cannot be checked from the code and the results.
+3. A failing binding test command means the verdict is fail. A failing auto-detected command ("detected") may be the environment: weigh it as evidence.
+4. On fail, propose small follow-up tasks (each with a model tier and a one-line reason) that would close the gaps.
+5. Call submit_verification exactly once, then end your turn. You never create tasks, change the plan or mark anything done: the user decides.`;
+
 const ROLE: Record<Exclude<AgentRole, 'clarifier'>, string> = {
+  verifier: VERIFIER_ROLE,
   planner: PLANNER_ROLE,
   implementer: `Role: implementer. Implement the task in this worktree. When planning, describe the plan and stop. When implementing, make focused changes, run the tests, and summarize what you did. If the spec is wrong or incomplete, file a drift proposal with propose_spec_change (and ask_user only if it blocks you).`,
   reviewer: `Role: reviewer. You are an independent AI reviewer of another agent's work on a task. You cannot modify files.
@@ -52,8 +63,9 @@ You never confirm, merge or reject anything: the user always makes the final dec
 export const PLAN_REVIEWER_ROLE = `Role: reviewer of a request plan. You are an independent reviewer: another agent (the planner) wrote this plan, and you never see its conversation — only the request, the plan artefacts and the spec. You cannot modify files, the plan, the tasks or the spec; you can only submit a verdict.
 How to work:
 1. Read the request and the plan summary in the prompt; read the rest with read_staged_plan (overview, tasks, proposal, file) and the accepted spec with spec_index and read_spec.
-2. Check: every acceptance criterion is covered by tasks; each task is small (one focused agent session) with clear acceptance; the order and depends_on make sense (no cycles, nothing missing); the spec proposal is consistent with the plan and with the existing spec (conflicts, missing ADRs, files that should change but don't; a "None — reason" Spec impact must really hold); risks the clarifier's assumptions hide; scope creep beyond the request.
-3. Call submit_plan_review exactly once: verdict "approve" when the plan can go to the user as it is, else "changes_requested", with a short summary and concrete findings (severity, area, target — a draft TASK id or a spec path — and what to change). Do not ask for cosmetic changes. Then end your turn.
+2. Check: each task's model tier fits its risk and size: an under-powered tier on risky work is a **high** finding, Opus on trivial work is a **low** finding (cost); use area "models" and target the TASK id. Also check: every acceptance criterion is covered by tasks; each task is small (one focused agent session) with clear acceptance; the order and depends_on make sense (no cycles, nothing missing); the spec proposal is consistent with the plan and with the existing spec (conflicts, missing ADRs, files that should change but don't; a "None — reason" Spec impact must really hold); risks the clarifier's assumptions hide; scope creep beyond the request.
+3. Estimate the likelihood (0–100) that executing this plan as written (these tasks, in this order, on the assigned model tiers) delivers every acceptance criterion without re-planning: submit it as confidence, with a confidence_rationale.
+4. Call submit_plan_review exactly once: verdict "approve" when the plan can go to the user as it is, else "changes_requested", with a short summary and concrete findings (severity, area, target — a draft TASK id or a spec path — and what to change). Do not ask for cosmetic changes. Then end your turn.
 You never approve, accept or reject anything for the user: the user always makes the final decision.`;
 
 /** M7: Lead mode addendum (B1): split the work into subtasks, wait, review, merge, integrate. */
@@ -66,15 +78,21 @@ export const LEAD_ADDENDUM = `Lead mode: you lead this task and split the work i
 
 export function rolePrompt(
   role: AgentRole,
-  ctx: { taskId?: string; title?: string; threshold?: number; lead?: boolean; parentTask?: string | null; entityKind?: 'task' | 'request'; requestId?: string } = {},
+  ctx: { taskId?: string; title?: string; threshold?: number; lead?: boolean; parentTask?: string | null; entityKind?: 'task' | 'request'; requestId?: string; minConfidence?: number; style?: 'concise' | 'normal' } = {},
 ): string {
   const head = ctx.taskId
     ? `You are working on ${ctx.taskId}${ctx.title ? `: ${ctx.title}` : ''}.`
     : role === 'reviewer' && ctx.requestId
       ? `You are reviewing the plan of ${ctx.requestId}${ctx.title ? `: ${ctx.title}` : ''}.`
-      : '';
+      : role === 'verifier' && ctx.requestId
+        ? `You are verifying ${ctx.requestId}${ctx.title ? `: ${ctx.title}` : ''}.`
+        : '';
   const body = role === 'clarifier' ? clarifierRole(ctx.threshold ?? 90) : role === 'reviewer' && ctx.entityKind === 'request' ? PLAN_REVIEWER_ROLE : ROLE[role];
   const extra: string[] = [];
+  if (role === 'reviewer' && ctx.entityKind === 'request') extra.push(confidenceBarText(ctx.minConfidence ?? 0));
+  if (role === 'verifier') extra.push('You have no ask_user: a failed verification reaches the user through Specboard.');
+  if (role !== 'implementer') extra.push(SEARCH_HYGIENE);
+  if ((ctx.style ?? 'concise') === 'concise') extra.push(CONCISE_STYLE);
   if (role === 'implementer' && ctx.lead) extra.push(LEAD_ADDENDUM);
   if (role === 'implementer' && ctx.parentTask) {
     extra.push(
@@ -83,6 +101,28 @@ export function rolePrompt(
   }
   return [COMMON, body, ...extra, head].filter(Boolean).join('\n\n');
 }
+
+/** M14 (§12): the confidence-bar instruction for plan reviews (request and task plans). */
+export function confidenceBarText(bar: number): string {
+  return bar > 0
+    ? `Estimate the likelihood (0–100) that executing this plan as written delivers every acceptance criterion without re-planning. Below ${bar} you must request changes, and your findings must say what would raise it.`
+    : 'Estimate the likelihood (0–100) that executing this plan as written delivers every acceptance criterion without re-planning, and submit it as confidence (this project sets no bar).';
+}
+
+/**
+ * M14 Addendum F: the concise style block (every role, when Settings → agent_style is "concise").
+ * Prose only: plans, criteria, findings, proposals and tool arguments stay complete.
+ */
+export const CONCISE_STYLE = `Writing style (concise): keep your messages to the user short and plain.
+- Lead with the outcome. No preamble, no restating the task, no narration of what you are about to do.
+- Use bullets over paragraphs.
+- A completion summary is at most 5 bullets: what changed, the tests, anything the user must know.
+- Ask each clarifying question in one sentence, with short options.
+- Never pad with pleasantries.
+This applies only to prose messages. Plans, acceptance criteria, review findings, spec proposals and tool arguments stay complete.`;
+
+/** M14 Addendum D (D-5): search hygiene for the read-only roles. */
+export const SEARCH_HYGIENE = 'Search hygiene: do not search or read dependency, build or VCS folders (node_modules, dist, build, .next, .git, vendor, coverage, .venv, target) unless the request is about them; prefer targeted globs such as src/**/*.ts over whole-repo patterns.';
 
 const FENCE = '```';
 
@@ -102,6 +142,8 @@ export function reviewerPrompt(o: {
   range?: string;
   implementerSummary?: string | null;
   previous?: { round: number; verdict: string; summary: string } | null;
+  /** M14 (D14-13): the plan confidence bar (plan stage only) */
+  minConfidence?: number;
 }): string {
   const parts = [`# AI review of ${o.taskId}: ${o.title}`, `Round ${o.round} of ${o.rounds} — ${o.stage === 'plan' ? 'the plan' : 'the changes'}.`];
   if (o.description) parts.push(`## Task description\n${o.description}`);
@@ -120,6 +162,8 @@ export function reviewerPrompt(o: {
       `## Previous round\nRound ${o.previous.round}: ${o.previous.verdict === 'approve' ? 'approved' : 'changes requested'} — ${o.previous.summary}\nCheck whether those findings were addressed.`,
     );
   }
+  if (o.stage === 'plan') parts.push(`## Confidence
+${confidenceBarText(o.minConfidence ?? 0)} Pass it to submit_review as confidence with a confidence_rationale.`);
   parts.push('Review it now and call submit_review once, then end your turn.');
   return parts.join('\n\n');
 }
@@ -132,7 +176,7 @@ export function planReviewerPrompt(o: {
   req: RequestDoc;
   review: number;
   rounds: number;
-  drafts: { id: string; title: string; order: number; depends_on: string[]; spec_refs: string[]; description: string; acceptance: string }[];
+  drafts: { id: string; title: string; order: number; depends_on: string[]; spec_refs: string[]; description: string; acceptance: string; model?: string | null; model_reason?: string | null }[];
   staged: { title: string; summary: string; files: { path: string; change: string }[] } | null;
   specIndex: string;
   checks: string[];
@@ -153,7 +197,7 @@ export function planReviewerPrompt(o: {
     `## Draft tasks (${o.drafts.length})\n${o.drafts
       .map(
         (t) =>
-          `### ${t.id} (order ${t.order}): ${t.title}\ndepends_on: ${t.depends_on.join(', ') || 'none'} · spec_refs: ${t.spec_refs.join(', ') || 'none'}${t.description ? `\n${t.description}` : ''}${t.acceptance ? `\nAcceptance:\n${t.acceptance}` : ''}`,
+          `### ${t.id} (order ${t.order}): ${t.title}\ndepends_on: ${t.depends_on.join(', ') || 'none'} · spec_refs: ${t.spec_refs.join(', ') || 'none'} · model: ${t.model ? `${t.model}${t.model_reason ? ` (${t.model_reason})` : ''}` : 'inherit'}${t.description ?`\n${t.description}` : ''}${t.acceptance ? `\nAcceptance:\n${t.acceptance}` : ''}`,
       )
       .join('\n\n')}`,
   );
@@ -206,7 +250,7 @@ export function clarifierPrompt(req: RequestDoc, opts: { threshold: number; reje
 }
 
 /** First message of a planner session (§4). */
-export function plannerPrompt(req: RequestDoc, opts: { specIndex: string; taskDefaults?: TaskDefaults | null }): string {
+export function plannerPrompt(req: RequestDoc, opts: { specIndex: string; taskDefaults?: TaskDefaults | null; models?: { per_task: boolean; max_tier: string } }): string {
   const f = req.frontmatter;
   const td = opts.taskDefaults;
   const parts = [
@@ -220,6 +264,11 @@ export function plannerPrompt(req: RequestDoc, opts: { specIndex: string; taskDe
       `## Task defaults\nTasks you create get: plan first ${td.plan_first ? 'on' : 'off'}; AI review ${td.review_rounds ? `${td.review_rounds} round(s) at ${td.review_at.join(' + ')}` : 'off'}.`,
     );
   }
+  // M14 (§2.2): the tier cap, and whether tiers are used at all
+  const mo = opts.models;
+  if (mo && !mo.per_task) parts.push('## Model tiers\nPer-task model tiers are off in this project: leave create_task model and model_reason out.');
+  else if (mo && mo.max_tier !== 'opus') parts.push(`## Model tiers
+Opus is not available in this project; use ${mo.max_tier} at most.`);
   parts.push('Plan this request now: acceptance criteria, plan, tasks, one spec proposal (or none), then finish_planning.');
   return parts.filter(Boolean).join('\n\n');
 }
