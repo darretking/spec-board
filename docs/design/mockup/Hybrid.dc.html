@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Specboard Hybrid Light Swimlanes with Review Panel</title>
+<script src="./vendor/react.js"></script>
+<script src="./vendor/react-dom.js"></script>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0;background:#F3F4F5}
+a{color:#CA3F16}a:hover{color:#95122C}
+button{font-family:inherit;cursor:pointer}
+</style>
+</helmet>
+<div style="min-height: 1040px; font-family: Inter, system-ui, sans-serif; color: #100C08; background: #F3F4F5; display: flex; flex-wrap: wrap">
+  <aside style="flex: 1 1 190px; max-width: 200px; background: #FFFFFF; border-right: 1px solid #DBE0E1; padding: 20px 12px; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px">
+    <div style="display: flex; align-items: center; gap: 8px; padding: 0 8px 18px">
+      <span style="width: 26px; height: 26px; border-radius: 6px; background: #100C08; display: flex; align-items: center; justify-content: center"><span style="width: 10px; height: 10px; border-radius: 2px; background: #FF9408"></span></span>
+      <span style="font-family: 'JetBrains Mono', monospace; font-weight: 600; font-size: 15px; color: #100C08">specboard</span>
+    </div>
+    <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #5C5651; padding: 0 8px 4px">Project</div>
+    <div style="padding: 6px 8px 12px; font-weight: 600; font-size: 14px">Dream App</div>
+    <a href="#" style="padding: 10px 8px; border-radius: 6px; background: #FBE6DE; color: #95122C; text-decoration: none; font-size: 14px; font-weight: 600">Board</a>
+    <a href="#" style="padding: 10px 8px; border-radius: 6px; color: #3A3430; text-decoration: none; font-size: 14px">Spec</a>
+    <a href="#" style="padding: 10px 8px; border-radius: 6px; color: #3A3430; text-decoration: none; font-size: 14px; display: flex; justify-content: space-between">Proposals <span style="background: #FF9408; color: #100C08; border-radius: 10px; padding: 0 7px; font-size: 12px; font-weight: 700">1</span></a>
+    <a href="#" style="padding: 10px 8px; border-radius: 6px; color: #3A3430; text-decoration: none; font-size: 14px">Requests</a>
+    <a href="#" style="padding: 10px 8px; border-radius: 6px; color: #3A3430; text-decoration: none; font-size: 14px">Changelog</a>
+    <div style="flex-grow: 1"></div>
+    <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #5C5651; padding: 8px; line-height: 1.6">● watching repo<br>main · 3 commits today</div>
+  </aside>
+
+  <main style="flex: 999 1 560px; min-width: 0; padding: 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px">
+      <h1 style="margin: 0; font-size: 22px; font-weight: 700">Board</h1>
+      <span style="font-size: 13px; color: #5C5651">5 open requests · 11 tasks · updated 2 min ago</span>
+      <div style="flex-grow: 1"></div>
+      <button style="background: #FFFFFF; color: #100C08; border: 1px solid #C5CBCD; border-radius: 6px; padding: 9px 14px; font-size: 14px; min-height: 40px">Group: Request ▾</button>
+      <button style="background: {{accent}}; color: #FFFFFF; border: none; border-radius: 6px; padding: 9px 14px; font-weight: 600; font-size: 14px; min-height: 40px">+ New request</button>
+    </div>
+
+    <div style="overflow-x: auto; border: 1px solid #DBE0E1; border-radius: 10px; background: #FFFFFF">
+      <div style="min-width: 960px">
+        <div style="display: grid; grid-template-columns: 190px repeat(6, minmax(0, 1fr)); background: #F3F4F5; border-bottom: 1px solid #DBE0E1">
+          <div style="padding: 10px 14px; font-size: 12px; color: #5C5651; text-transform: uppercase; letter-spacing: 0.06em">Request</div>
+          <sc-for list="{{cols}}" as="h" hint-placeholder-count="6">
+            <div style="padding: 10px; font-size: 12px; color: #5C5651; text-transform: uppercase; letter-spacing: 0.06em; border-left: 1px solid #DBE0E1">{{h}}</div>
+          </sc-for>
+        </div>
+        <sc-for list="{{lanes}}" as="lane" hint-placeholder-count="5">
+          <div style="display: grid; grid-template-columns: 190px repeat(6, minmax(0, 1fr)); border-bottom: 1px solid #DBE0E1; min-height: 128px; background: {{lane.bg}}; box-shadow: {{lane.ring}}">
+            <div style="padding: 14px; display: flex; flex-direction: column; gap: 7px">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #5C5651">{{lane.id}}</span>
+              <span style="font-size: 15px; font-weight: 600">{{lane.title}}</span>
+              <div style="height: 4px; background: #DBE0E1; border-radius: 2px"><div style="height: 4px; width: {{lane.pct}}; background: {{accent}}; border-radius: 2px"></div></div>
+              <span style="font-size: 12px; color: {{lane.progressColor}}">{{lane.progress}}</span>
+            </div>
+            <sc-for list="{{lane.cells}}" as="cell" hint-placeholder-count="6">
+              <div style="border-left: 1px solid #DBE0E1; padding: 8px; display: flex; flex-direction: column; gap: 8px">
+                <sc-for list="{{cell}}" as="t" hint-placeholder-count="1">
+                  <div style="background: #FFFFFF; border: 1px solid {{t.border}}; border-radius: 6px; padding: 9px; display: flex; flex-direction: column; gap: 5px; box-shadow: 0 1px 2px rgba(16,12,8,0.06)">
+                    <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #5C5651">{{t.id}}</span>
+                    <span style="font-size: 13px; font-weight: 500; line-height: 1.35">{{t.title}}</span>
+                    <span style="font-size: 11px; color: {{t.noteColor}}">{{t.note}}</span>
+                  </div>
+                </sc-for>
+              </div>
+            </sc-for>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+  </main>
+
+  <section aria-label="Proposal review" style="flex: 1 1 420px; max-width: 470px; background: #FFFFFF; border-left: 1px solid #DBE0E1; padding: 22px 22px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; background: #FF9408; color: #100C08; border-radius: 4px; padding: 3px 8px; font-weight: 600">PROP-007 · pending</span>
+      <div style="flex-grow: 1"></div>
+      <button aria-label="Close review panel" style="background: transparent; border: none; width: 36px; height: 36px; border-radius: 6px; color: #5C5651; font-size: 18px">✕</button>
+    </div>
+    <span style="font-size: 13px; color: #5C5651">For REQ-013 User profile page · 3 spec files</span>
+    <h2 style="margin: 0; font-size: 19px; font-weight: 600; line-height: 1.35">Add the profile page: editable display name, avatar and time zone</h2>
+    <p style="margin: 0; font-size: 14px; line-height: 1.55; color: #3A3430">Why: you confirmed users edit only their own profile, avatars are optional, and time zone drives reminder times. Accepting approves the plan and moves 5 tasks to Planned.</p>
+
+    <div style="display: flex; gap: 6px; flex-wrap: wrap">
+      <button style="border: 1px solid #100C08; background: #100C08; color: #F3F4F5; border-radius: 5px; padding: 6px 10px; font-size: 12px">data-model.md · +4 −1</button>
+      <button style="border: 1px solid #C5CBCD; background: #FFFFFF; color: #100C08; border-radius: 5px; padding: 6px 10px; font-size: 12px">features/profile.md · new</button>
+      <button style="border: 1px solid #C5CBCD; background: #FFFFFF; color: #100C08; border-radius: 5px; padding: 6px 10px; font-size: 12px">api.md · +9</button>
+    </div>
+
+    <div style="border: 1px solid #DBE0E1; border-radius: 8px; overflow: hidden; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.65">
+      <div style="padding: 7px 12px; background: #F3F4F5; border-bottom: 1px solid #DBE0E1; color: #5C5651">spec/data-model.md</div>
+      <sc-for list="{{diff}}" as="d" hint-placeholder-count="9">
+        <div style="display: flex; background: {{d.bg}}"><span style="width: 24px; flex-shrink: 0; text-align: center; color: {{d.sign}}">{{d.mark}}</span><span style="padding-right: 10px; white-space: pre-wrap">{{d.text}}</span></div>
+      </sc-for>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 10px">
+      <button style="flex: 1 1 160px; background: {{accent}}; color: #FFFFFF; border: none; border-radius: 6px; padding: 10px 16px; font-size: 14px; font-weight: 600; min-height: 44px">Accept and commit</button>
+      <button style="flex: 1 1 160px; background: #FFFFFF; color: #95122C; border: 1px solid #D9A3AE; border-radius: 6px; padding: 10px 16px; font-size: 14px; font-weight: 600; min-height: 44px">Reject with reason…</button>
+    </div>
+    <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #5C5651">commit: spec: PROP-007 add profile page (REQ-013)</span>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#CA3F16","options":["#CA3F16","#95122C","#100C08"]},"$preview":{"width":1680,"height":1040}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const t = (id, title, note, kind) => ({ id, title, note,
+      border: kind === 'live' ? '#CA3F16' : kind === 'wait' ? '#FF9408' : '#DBE0E1',
+      noteColor: kind === 'live' ? '#CA3F16' : kind === 'wait' ? '#95122C' : '#5C5651' });
+    const lane = (o) => Object.assign({ bg: '#FFFFFF', ring: 'none', progressColor: '#5C5651' }, o);
+    const add = (text) => ({ mark: '+', text, bg: '#E7F4EC', sign: '#1F6F3C' });
+    const del = (text) => ({ mark: '−', text, bg: '#F7E3E7', sign: '#95122C' });
+    const ctx = (text) => ({ mark: '', text, bg: '#FFFFFF', sign: '#5C5651' });
+    return {
+      accent: this.props.accent ?? '#CA3F16',
+      cols: ['Intake', 'Clarifying', 'Planned', 'In Progress', 'Review', 'Done'],
+      lanes: [
+        lane({ id: 'REQ-012', title: 'User login', pct: '40%', progress: '2 of 5 tasks done',
+          cells: [[], [], [t('TASK-034', 'Password reset email flow', 'features/auth.md'), t('TASK-035', 'Rate-limit login attempts', 'features/auth.md')], [t('TASK-033', 'Session tokens and refresh', 'Claude working · 12 min', 'live')], [], [t('TASK-031', 'Login form UI', 'Nov 30'), t('TASK-032', 'Auth API endpoint', 'Dec 1')]] }),
+        lane({ id: 'REQ-011', title: 'Onboarding flow', pct: '67%', progress: '2 of 3 done · 1 in review',
+          cells: [[], [], [], [], [t('TASK-030', 'Welcome screens', 'Needs your OK', 'wait')], [t('TASK-029', 'Progress state', 'Nov 29'), t('TASK-028', 'Skip / resume logic', 'Nov 28')]] }),
+        lane({ id: 'REQ-013', title: 'User profile page', pct: '0%', progress: 'Reviewing PROP-007 →', progressColor: '#95122C', bg: '#FFF3E3', ring: 'inset 4px 0 0 #FF9408',
+          cells: [[], [t('REQ-013', 'Plan + 5 tasks drafted', 'Awaiting approval', 'wait')], [], [], [], []] }),
+        lane({ id: 'REQ-014', title: 'Push notifications', pct: '0%', progress: 'Clarifying · 72% sure',
+          cells: [[], [t('REQ-014', '3 questions waiting for you', 'Round 2', 'wait')], [], [], [], []] }),
+        lane({ id: 'REQ-015', title: 'Dark mode', pct: '0%', progress: 'New',
+          cells: [[t('REQ-015', 'Dark mode across the app', 'Added today')], [], [], [], [], []] })
+      ],
+      diff: [
+        ctx('## User'), ctx('| field        | type      |'), ctx('| id           | uuid      |'),
+        del('| name         | text      |'),
+        add('| display_name | text 1–50 |'), add('| avatar_url   | text, opt |'),
+        add('| time_zone    | IANA, UTC |'), add('| updated_at   | timestamp |'),
+        ctx('| email        | unique    |')
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

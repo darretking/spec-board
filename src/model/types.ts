@@ -1,0 +1,229 @@
+// Shared types for the Specboard repo file model and state machine.
+// This file is the contract between modules. Change it deliberately.
+
+// ---------- IDs ----------
+
+export type IdKind = 'REQ' | 'TASK' | 'PROP' | 'ADR';
+/** e.g. "REQ-001", "TASK-012", "PROP-007", "ADR-003". Numbers are zero-padded to at least 3 digits. */
+export type EntityId = string;
+
+// ---------- Request ----------
+
+export const REQUEST_STATUSES = [
+  'intake', // captured, not yet clarified
+  'clarifying', // clarifier session asking questions
+  'proposed', // planner wrote plan + tasks + proposal; waiting for user Accept/Reject ("Needs you: approve")
+  'active', // proposal accepted; tasks exist and are being worked
+  'done', // all tasks done
+  'cancelled',
+] as const;
+export type RequestStatus = (typeof REQUEST_STATUSES)[number];
+
+export interface RequestFrontmatter {
+  id: EntityId;
+  title: string;
+  status: RequestStatus;
+  /** 0..100, the clarifier's latest confidence; null before clarification */
+  confidence: number | null;
+  /** task IDs belonging to this request, in order */
+  tasks: EntityId[];
+  /** current proposal ID (latest), or null */
+  proposal: EntityId | null;
+  /** true when clarification was skipped for a trivial request */
+  clarification_skipped?: boolean;
+  skip_reason?: string | null;
+  created: string; // ISO 8601 with offset
+  updated: string;
+}
+
+/** Canonical body section headings, in canonical order. */
+export const REQUEST_SECTIONS = [
+  'Original request',
+  'Clarification log',
+  'Assumptions',
+  'Acceptance criteria',
+  'Plan',
+  'Spec impact',
+] as const;
+
+// ---------- Task ----------
+
+export const TASK_STATUSES = [
+  'planned', // To Do: waiting to be started
+  'queued', // started, waiting for a free agent slot
+  'planning', // read-only plan turn running (plan-first)
+  'awaiting_plan_confirm', // plan ready; user must Confirm or Revise ("Needs you")
+  'in_progress', // implementing (agent turn running or idle between turns before review)
+  'ai_review', // reviewer session running / revision loop
+  'review', // finished work waiting for user
+  'done', // branch merged into its target (base branch, or lead's branch for subtasks)
+  'abandoned',
+] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export type Actor = 'user' | 'agent' | 'system';
+
+export interface TaskFrontmatter {
+  id: EntityId;
+  /** parent request ID */
+  parent: EntityId;
+  title: string;
+  status: TaskStatus;
+  /** ordering within the request (1-based) */
+  order: number;
+  /** git branch, e.g. "specboard/TASK-012-session-tokens"; null until created */
+  branch: string | null;
+  /** spec paths this task touches/implements, relative to spec/, e.g. ["features/auth.md"] */
+  spec_refs: string[];
+  /** lead task ID when this is a subtask, else null */
+  parent_task: EntityId | null;
+  /** task IDs that must be done before this one can start */
+  depends_on: EntityId[];
+  plan_first: boolean;
+  lead: boolean;
+  /** AI review rounds: 0 = off */
+  review_rounds: number;
+  review_at: ('plan' | 'changes')[];
+  /** who filed this task. Agent-filed tasks always plan first. */
+  created_by: Actor;
+  created: string;
+  updated: string;
+}
+
+export const TASK_SECTIONS = [
+  'Description',
+  'Acceptance criteria',
+  'Plan',
+  'Completion summary',
+] as const;
+
+// ---------- Proposal ----------
+
+export const PROPOSAL_STATUSES = ['pending', 'accepted', 'rejected', 'superseded'] as const;
+export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
+
+export interface ProposalFrontmatter {
+  id: EntityId;
+  /** request ID this proposal belongs to */
+  request: EntityId;
+  status: ProposalStatus;
+  rejection_reason: string | null;
+  created: string;
+  updated: string;
+}
+
+/** One proposed spec file. `content: null` means delete the file. */
+export interface ProposedFile {
+  /** path relative to spec/, forward slashes, e.g. "features/profile.md" */
+  path: string;
+  content: string | null;
+}
+
+// ---------- Parsed documents ----------
+
+/** A markdown body split into level-2 sections. Unknown sections are preserved in order. */
+export interface Section {
+  heading: string; // text after "## "
+  content: string; // raw markdown between this heading and the next "## " (trimmed of leading/trailing blank lines)
+}
+
+export interface MarkdownDoc<F> {
+  frontmatter: F;
+  /** text before the first "## " heading (e.g. an H1 title line), trimmed */
+  preamble: string;
+  sections: Section[];
+}
+
+export interface RequestDoc extends MarkdownDoc<RequestFrontmatter> {}
+export interface TaskDoc extends MarkdownDoc<TaskFrontmatter> {}
+
+export interface ProposalDoc {
+  frontmatter: ProposalFrontmatter;
+  summary: string;
+  rationale: string;
+  files: ProposedFile[];
+}
+
+// ---------- Project config (board/config.yml) ----------
+
+export type MergeStrategy = 'squash' | 'merge' | 'rebase';
+
+export interface ProjectConfig {
+  name: string;
+  base_branch: string; // default "main"
+  defaults: {
+    plan_first: boolean; // default true
+    review_rounds: number; // default 0
+    review_at: ('plan' | 'changes')[]; // default ["changes"]
+    auto_pickup: boolean; // default false
+  };
+  merge_strategy: MergeStrategy; // default "squash"
+  board_autocommit: boolean; // default true
+}
+
+// ---------- Validation ----------
+
+export interface ValidationIssue {
+  severity: 'error' | 'warning';
+  /** repo-relative path with forward slashes */
+  path: string;
+  message: string;
+}
+
+// ---------- State machine ----------
+
+export type RequestEvent =
+  | { type: 'start_clarifying' }
+  | { type: 'skip_clarification'; reason: string }
+  | { type: 'clarified' } // clarifier reached >= 90% (guard checks confidence)
+  | { type: 'propose'; proposal: EntityId } // planner produced proposal + tasks
+  | { type: 'accept_proposal' }
+  | { type: 'reject_proposal'; reason: string }
+  | { type: 'tasks_changed' } // recompute from task statuses (all done -> done)
+  | { type: 'cancel' };
+
+export type TaskEvent =
+  | { type: 'start' } // planned -> queued
+  | { type: 'slot_acquired' } // queued -> planning | in_progress
+  | { type: 'plan_ready' } // planning -> awaiting_plan_confirm
+  | { type: 'confirm_plan' } // awaiting_plan_confirm -> in_progress (user only)
+  | { type: 'revise_plan'; feedback: string } // awaiting_plan_confirm -> planning (user only)
+  | { type: 'start_ai_review' } // planning/in_progress -> ai_review
+  | { type: 'ai_review_done'; stage: 'plan' | 'changes' } // ai_review -> awaiting_plan_confirm | review
+  | { type: 'turn_finished' } // in_progress -> review
+  | { type: 'reply' } // review -> in_progress (user sends more work)
+  | { type: 'undo_turn' } // review -> review (user only; no status change)
+  | { type: 'merged'; into: string } // review -> done (user Merge, or system detecting merged PR)
+  | { type: 'stop' } // running states -> planned (user only)
+  | { type: 'abandon' }; // any non-done -> abandoned (user only)
+
+/** Context the guards need. Callers build this from the loaded board. */
+export interface TaskContext {
+  actor: Actor;
+  task: TaskFrontmatter;
+  /** status of every task id in task.depends_on */
+  dependencyStatuses: Record<EntityId, TaskStatus>;
+  /** for subtasks: the lead task's branch; for top-level tasks: the project base branch */
+  mergeTarget: string;
+}
+
+export interface RequestContext {
+  actor: Actor;
+  request: RequestFrontmatter;
+  taskStatuses: TaskStatus[];
+  /** confidence threshold for "clarified", default 90 */
+  threshold?: number;
+}
+
+export type TransitionResult<S> =
+  | { ok: true; from: S; to: S }
+  | { ok: false; from: S; reason: string; code: TransitionErrorCode };
+
+export type TransitionErrorCode =
+  | 'invalid_transition' // event not allowed from this state
+  | 'forbidden_actor' // actor may not perform this event
+  | 'guard_failed'; // event allowed but a guard rejected it (e.g. dependencies, confidence, merge target)
+
+/** Six board columns, in order. */
+export const COLUMNS = ['intake', 'clarifying', 'planned', 'in_progress', 'review', 'done'] as const;
+export type Column = (typeof COLUMNS)[number];
