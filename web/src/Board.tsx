@@ -18,7 +18,8 @@ export const COLUMN_LABEL: Record<Column, string> = {
 const REQUEST_RANK: Record<string, number> = { active: 0, proposed: 1, clarifying: 2, intake: 3, done: 4, cancelled: 5 };
 
 export type Selection = { kind: 'task' | 'request'; id: string } | null;
-export type Filter = { kind: 'all' } | { kind: 'needs' } | { kind: 'reviewing' } | { kind: 'request'; id: string };
+/** 'open' (the default) hides done and cancelled requests; 'done' / 'cancelled' show only those. */
+export type Filter = { kind: 'open' } | { kind: 'all' } | { kind: 'done' } | { kind: 'cancelled' } | { kind: 'needs' } | { kind: 'reviewing' } | { kind: 'request'; id: string };
 
 const shortDate = (iso: string) => {
   const d = new Date(iso);
@@ -252,6 +253,8 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
   const needsIds = new Set(snap.needsYou.map((n) => n.entityId));
   let requests = [...snap.requests].sort((a, b) => (REQUEST_RANK[a.status] ?? 9) - (REQUEST_RANK[b.status] ?? 9) || b.id.localeCompare(a.id));
   if (filter.kind === 'request') requests = requests.filter((r) => r.id === filter.id);
+  if (filter.kind === 'open') requests = requests.filter((r) => r.status !== 'done' && r.status !== 'cancelled');
+  if (filter.kind === 'done' || filter.kind === 'cancelled') requests = requests.filter((r) => r.status === filter.kind);
   if (filter.kind === 'needs')
     requests = requests.filter((r) => needsIds.has(r.id) || snap.tasks.some((t) => t.parent === r.id && needsIds.has(t.id)));
   if (filter.kind === 'reviewing') requests = requests.filter((r) => !!r.planState);
@@ -271,7 +274,17 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
         </div>
         {requests.length === 0 && (
           <div class="placeholder" style={{ margin: 16 }}>
-            {filter.kind === 'needs' ? 'Nothing needs you right now.' : filter.kind === 'reviewing' ? 'No plan is being reviewed right now.' : 'No requests yet. Use “New request” to add one.'}
+            {filter.kind === 'needs'
+              ? 'Nothing needs you right now.'
+              : filter.kind === 'reviewing'
+                ? 'No plan is being reviewed right now.'
+                : filter.kind === 'done'
+                  ? 'No done requests.'
+                  : filter.kind === 'cancelled'
+                    ? 'No cancelled requests.'
+                    : filter.kind === 'open' && snap.requests.length
+                      ? 'No open requests. Pick “All”, “Done” or “Cancelled” in the filter to see the rest.'
+                      : 'No requests yet. Use “New request” to add one.'}
           </div>
         )}
         {requests.map((r) => {

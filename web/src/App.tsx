@@ -89,7 +89,7 @@ export function App() {
   const [proposalId, setProposalId] = useState<string | null>(null);
   /** file (and section) the Spec view should show */
   const [specTarget, setSpecTarget] = useState<{ path: string; section: string | null } | null>(null);
-  const [filter, setFilter] = useState<Filter>({ kind: 'all' });
+  const [filter, setFilter] = useState<Filter>({ kind: 'open' });
   const [dialog, setDialog] = useState<'new' | 'project' | null>(null);
   const toasts = useToasts();
   /** event stream: 'down' after 2 s without it, 'back' briefly after it returns */
@@ -158,7 +158,7 @@ export function App() {
     setSelected(null);
     setProposalId(null);
     setSpecTarget(null);
-    setFilter({ kind: 'all' });
+    setFilter({ kind: 'open' });
     setLiveMsgs([]);
     setOutside(null);
     setOutsideSel(null);
@@ -641,12 +641,15 @@ export function App() {
                 value={filter.kind === 'request' ? `req:${filter.id}` : filter.kind}
                 onChange={(e) => {
                   const v = (e.target as HTMLSelectElement).value;
-                  setFilter(v === 'all' ? { kind: 'all' } : v === 'needs' ? { kind: 'needs' } : v === 'reviewing' ? { kind: 'reviewing' } : { kind: 'request', id: v.slice(4) });
+                  setFilter(v.startsWith('req:') ? { kind: 'request', id: v.slice(4) } : ({ kind: v } as Filter));
                 }}
               >
-                <option value="all">All</option>
+                <option value="open">Open</option>
                 <option value="needs">Needs you</option>
                 <option value="reviewing">Plan reviews</option>
+                <option value="done">Done</option>
+                <option value="cancelled">Cancelled</option>
+                <option value="all">All</option>
                 {snap?.requests.map((r) => (
                   <option key={r.id} value={`req:${r.id}`}>
                     {r.id} {r.title}

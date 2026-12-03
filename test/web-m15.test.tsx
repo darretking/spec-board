@@ -12,6 +12,7 @@ import { RequestNextStep, SECTION_DEFAULTS, TaskNextStep } from '../web/src/Next
 import { proposalPlanLine } from '../web/src/Proposal';
 import { RequestsView, idNumber, matchesFilter, matchesSearch, relativeTime, requestHint } from '../web/src/RequestsView';
 import type { BoardSnapshot, RequestView, TaskView } from '../web/src/api';
+import { Board, type Filter } from '../web/src/Board';
 
 afterEach(async () => {
   cleanup();
@@ -301,5 +302,38 @@ describe('Requests view', () => {
     expect(screen.getByText('No requests yet.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /New request/ }));
     expect(created).toBe(1);
+  });
+});
+
+describe('board filter: done and cancelled requests fall away by default', () => {
+  const lanes = () => [...document.querySelectorAll('.board .grid')].map((g) => g.textContent ?? '');
+  const snap = () =>
+    snapOf([
+      req({ id: 'REQ-001', title: 'Open one', status: 'active', planHeader: null }),
+      req({ id: 'REQ-002', title: 'Shipped one', status: 'done', planHeader: null }),
+      req({ id: 'REQ-003', title: 'Dropped one', status: 'cancelled', planHeader: null }),
+    ]);
+  const show = (filter: Filter) => render(<Board snap={snap()} filter={filter} selected={null} onSelect={() => undefined} onDropTask={() => undefined} onOpenProposal={() => undefined} highlightRequest={null} />);
+
+  it('Open hides done and cancelled; Done, Cancelled and All bring them back', () => {
+    show({ kind: 'open' });
+    expect(lanes().some((t) => t.includes('Open one'))).toBe(true);
+    expect(lanes().some((t) => t.includes('Shipped one') || t.includes('Dropped one'))).toBe(false);
+    cleanup();
+    show({ kind: 'done' });
+    expect(lanes().some((t) => t.includes('Shipped one'))).toBe(true);
+    expect(lanes().some((t) => t.includes('Open one') || t.includes('Dropped one'))).toBe(false);
+    cleanup();
+    show({ kind: 'cancelled' });
+    expect(lanes().some((t) => t.includes('Dropped one'))).toBe(true);
+    expect(lanes().some((t) => t.includes('Open one') || t.includes('Shipped one'))).toBe(false);
+    cleanup();
+    show({ kind: 'all' });
+    for (const t of ['Open one', 'Shipped one', 'Dropped one']) expect(lanes().some((l) => l.includes(t))).toBe(true);
+  });
+
+  it('when only closed requests exist, Open says where they went', () => {
+    render(<Board snap={snapOf([req({ id: 'REQ-002', status: 'done', planHeader: null })])} filter={{ kind: 'open' }} selected={null} onSelect={() => undefined} onDropTask={() => undefined} onOpenProposal={() => undefined} highlightRequest={null} />);
+    expect(screen.getByText(/No open requests/)).toBeTruthy();
   });
 });

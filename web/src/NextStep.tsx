@@ -2,7 +2,7 @@
 // holds the action itself (E-1); J / Shift+J focus it (E-2). E-6: every section below it is a
 // remembered <details> (per section kind, per browser).
 import type { ComponentChildren } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { ChevronRight } from 'lucide-preact';
 import { api, type BoardSnapshot, type MessageView, type RequestView, type TaskView, type VerificationRow } from './api';
 import { Icon } from './Icon';
@@ -80,14 +80,33 @@ export function focusNextStep(): void {
   setTimeout(() => (document.querySelector('.next-step button, .next-step input, .next-step textarea, .next-step select') as HTMLElement | null)?.focus(), 60);
 }
 
+/**
+ * The card sticks to the top of the dock. Once the reader scrolls past where it sits, it shrinks
+ * to its title and buttons ("stuck") so the action stays one click away; clicking the title then
+ * scrolls the dock back to the top. A zero-height sentinel just above the card tells us when.
+ */
 function Card({ title, children }: { title: string; children: ComponentChildren }) {
+  const sentinel = useRef<HTMLDivElement>(null);
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const root = el.closest('.dock');
+    const io = new IntersectionObserver(([e]) => setStuck(!!e && !e.isIntersecting && e.boundingClientRect.top < (e.rootBounds?.top ?? 0)), { root, threshold: 0 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  const toTop = () => sentinel.current?.closest('.dock')?.scrollTo({ top: 0, behavior: 'smooth' });
   return (
-    <section class="next-step needs" aria-label="Your next step">
-      <h3>
-        Your next step: <span>{title}</span>
-      </h3>
-      {children}
-    </section>
+    <>
+      <div ref={sentinel} class="next-step-sentinel" aria-hidden="true" />
+      <section class={`next-step needs${stuck ? ' stuck' : ''}`} aria-label="Your next step">
+        <h3 onClick={stuck ? toTop : undefined} title={stuck ? 'Back to the top' : undefined}>
+          Your next step: <span>{title}</span>
+        </h3>
+        {children}
+      </section>
+    </>
   );
 }
 
