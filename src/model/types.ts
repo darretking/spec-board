@@ -84,6 +84,12 @@ export interface TaskFrontmatter {
   /** AI review rounds: 0 = off */
   review_rounds: number;
   review_at: ('plan' | 'changes')[];
+  /**
+   * Which stage the current AI review was started from ('plan' from planning, 'changes' from
+   * in_progress). Set by the caller when `start_ai_review` succeeds (see `reviewStageFor` in
+   * the state machine); `ai_review_done` must carry the same stage. Absent/null outside ai_review.
+   */
+  review_stage?: ReviewStage | null;
   /** who filed this task. Agent-filed tasks always plan first. */
   created_by: Actor;
   created: string;
@@ -142,6 +148,13 @@ export interface ProposalDoc {
   summary: string;
   rationale: string;
   files: ProposedFile[];
+  /** text before the first "## " heading; preserved on round-trip (optional, default empty) */
+  preamble?: string;
+  /**
+   * Every body section in file order, including Summary/Rationale/Files (whose content is
+   * replaced from the fields above on write). Unknown sections are preserved in order.
+   */
+  sections?: Section[];
 }
 
 // ---------- Project config (board/config.yml) ----------
@@ -227,3 +240,8 @@ export type TransitionErrorCode =
 /** Six board columns, in order. */
 export const COLUMNS = ['intake', 'clarifying', 'planned', 'in_progress', 'review', 'done'] as const;
 export type Column = (typeof COLUMNS)[number];
+
+// ---------- Added after milestone 1 review ----------
+
+/** Stage an AI review runs at. */
+export type ReviewStage = 'plan' | 'changes';

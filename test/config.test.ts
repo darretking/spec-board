@@ -1,0 +1,41 @@
+import { describe, it, expect } from 'vitest';
+import { DEFAULT_CONFIG, parseConfig, serializeConfig } from '../src/model/config.js';
+import { ModelError } from '../src/model/errors.js';
+
+describe('config', () => {
+  it('serializes the documented layout', () => {
+    expect(serializeConfig(DEFAULT_CONFIG('Dream App'))).toBe(
+      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\n',
+    );
+  });
+
+  it('round-trips', () => {
+    const cfg = DEFAULT_CONFIG('X');
+    cfg.base_branch = 'develop';
+    cfg.defaults.review_at = ['plan', 'changes'];
+    cfg.defaults.review_rounds = 2;
+    cfg.merge_strategy = 'rebase';
+    const text = serializeConfig(cfg);
+    expect(parseConfig(text)).toEqual(cfg);
+    expect(serializeConfig(parseConfig(text))).toBe(text);
+  });
+
+  it('fills defaults and parses CRLF', () => {
+    expect(parseConfig('name: A\r\nbase_branch: trunk\r\n')).toEqual({ ...DEFAULT_CONFIG('A'), base_branch: 'trunk' });
+    expect(parseConfig('', undefined, 'folder')).toEqual(DEFAULT_CONFIG('folder'));
+    expect(parseConfig('defaults:\n  auto_pickup: true\n', undefined, 'f').defaults).toEqual({
+      ...DEFAULT_CONFIG('f').defaults,
+      auto_pickup: true,
+    });
+  });
+
+  it('rejects unknown merge_strategy and bad types', () => {
+    expect(() => parseConfig('name: A\nmerge_strategy: octopus\n', 'board/config.yml')).toThrow(ModelError);
+    expect(() => parseConfig('name: A\nmerge_strategy: octopus\n', 'board/config.yml')).toThrow(/board\/config\.yml.*merge_strategy/);
+    expect(() => parseConfig('defaults:\n  review_rounds: -1\n')).toThrow(/review_rounds/);
+    expect(() => parseConfig('defaults:\n  review_at: [later]\n')).toThrow(/review_at/);
+    expect(() => parseConfig('board_autocommit: maybe\n')).toThrow(/board_autocommit/);
+    expect(() => parseConfig('- a\n')).toThrow(ModelError);
+    expect(() => parseConfig('a: [\n')).toThrow(ModelError);
+  });
+});

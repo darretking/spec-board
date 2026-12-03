@@ -92,7 +92,10 @@ updated: ...
   `max(4, longest backtick run in content + 1)`). `(delete)` suffix and no fence = deletion.
 - Paths are relative to `spec/`, forward slashes, must not contain `..`, must not start with `/`
   or a drive letter, must not target `_proposals/`.
-- Round-trip must preserve content byte-for-byte (including trailing newline presence).
+- Round-trip must preserve content byte-for-byte (including trailing newline presence). Content whose
+  line breaks are all CRLF is stored as LF with a `crlf` info-string flag and restored on parse; any
+  other CR is normalized to LF (by `newProposal` too, so the in-memory doc matches the file). A
+  proposal's preamble and unknown sections are preserved like other documents'.
 
 ### `board/config.yml`
 
@@ -173,14 +176,14 @@ Request column: intake→intake; clarifying, proposed→clarifying; active→ de
 | From | Event | To | Who | Guard |
 |---|---|---|---|---|
 | planned | start | queued | user, system (auto pickup) | all depends_on are `done`; agent-created tasks: only `user` or `system` may start |
-| queued | slot_acquired | planning if plan_first else in_progress | system | |
+| queued | slot_acquired | planning if plan_first (or created_by is agent) else in_progress | system | |
 | planning | plan_ready | awaiting_plan_confirm | agent, system | |
 | awaiting_plan_confirm | confirm_plan | in_progress | **user only** | |
 | awaiting_plan_confirm | revise_plan | planning | **user only** | feedback non-empty |
 | planning | start_ai_review | ai_review | system | review_rounds > 0 and review_at includes "plan" |
 | in_progress | start_ai_review | ai_review | system | review_rounds > 0 and review_at includes "changes" |
-| ai_review | ai_review_done{stage:'plan'} | awaiting_plan_confirm | system | |
-| ai_review | ai_review_done{stage:'changes'} | review | system | |
+| ai_review | ai_review_done{stage:'plan'} | awaiting_plan_confirm | system | task.review_stage === 'plan' |
+| ai_review | ai_review_done{stage:'changes'} | review | system | task.review_stage === 'changes' |
 | in_progress | turn_finished | review | agent, system | |
 | review | reply | in_progress | user | |
 | review | undo_turn | review | **user only** | |
@@ -208,3 +211,10 @@ an event that must also pass `transitionTask`:
 Everything else returns false: Merge, Reply, Abandon and Confirm are buttons, never drags; nothing
 can be dragged into Done. Export `dragEvent(ctx, toColumn): TaskEvent | null` too, and test the
 full from-status × to-column matrix.
+
+Review follow-ups (enforced and tested): `task.review_stage` (optional frontmatter, `plan` | `changes`)
+records where the current AI review started (`reviewStageFor(status)`; the caller sets it when
+`start_ai_review` succeeds). Validate also reports: a task in `ai_review` without `review_stage`;
+unclosed code fences in board documents; misnamed board files that still start with an ID;
+duplicate IDs among files that fail to parse; `spec_refs` that use backslashes, are absolute or
+contain `..` (errors) or match no spec file (warning).
