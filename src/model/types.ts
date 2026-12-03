@@ -32,6 +32,12 @@ export interface RequestFrontmatter {
   /** true when clarification was skipped for a trivial request */
   clarification_skipped?: boolean;
   skip_reason?: string | null;
+  /** true when the request was activated directly without a planning proposal (D-2) */
+  proposal_skipped?: boolean;
+  /** who filed the request; absent = user (D-3, D-12) */
+  created_by?: Actor;
+  /** options from the New request dialog, applied to tasks created for this request (D-13) */
+  task_defaults?: TaskDefaults;
   created: string; // ISO 8601 with offset
   updated: string;
 }
@@ -49,12 +55,14 @@ export const REQUEST_SECTIONS = [
 // ---------- Task ----------
 
 export const TASK_STATUSES = [
+  'draft', // created by the planner; waits for the planning proposal to be accepted (D-1)
   'planned', // To Do: waiting to be started
   'queued', // started, waiting for a free agent slot
   'planning', // read-only plan turn running (plan-first)
   'awaiting_plan_confirm', // plan ready; user must Confirm or Revise ("Needs you")
   'in_progress', // implementing (agent turn running or idle between turns before review)
-  'ai_review', // reviewer session running / revision loop
+  'ai_review_plan', // reviewer session reviewing the plan / plan revision loop (D-4)
+  'ai_review_changes', // reviewer session reviewing the changes / revision loop (D-4)
   'review', // finished work waiting for user
   'done', // branch merged into its target (base branch, or lead's branch for subtasks)
   'abandoned',
@@ -83,15 +91,13 @@ export interface TaskFrontmatter {
   lead: boolean;
   /** AI review rounds: 0 = off */
   review_rounds: number;
-  review_at: ('plan' | 'changes')[];
-  /**
-   * Which stage the current AI review was started from ('plan' from planning, 'changes' from
-   * in_progress). Set by the caller when `start_ai_review` succeeds (see `reviewStageFor` in
-   * the state machine); `ai_review_done` must carry the same stage. Absent/null outside ai_review.
-   */
-  review_stage?: ReviewStage | null;
-  /** who filed this task. Agent-filed tasks always plan first. */
+  review_at: ReviewStage[];
+  /** when the user confirmed the plan; survives stop/restart (D-6). null until confirmed. */
+  plan_confirmed_at: string | null;
+  /** who filed this task */
   created_by: Actor;
+  /** how the task was created (D-3). Only 'todo' forces plan_first. */
+  created_via: CreatedVia;
   created: string;
   updated: string;
 }
@@ -112,6 +118,8 @@ export interface ProposalFrontmatter {
   id: EntityId;
   /** request ID this proposal belongs to */
   request: EntityId;
+  /** null = the request's planning proposal; a task ID = spec-drift proposal from that task (D-11) */
+  origin_task: EntityId | null;
   status: ProposalStatus;
   rejection_reason: string | null;
   created: string;
@@ -186,29 +194,32 @@ export interface ValidationIssue {
 // ---------- State machine ----------
 
 export type RequestEvent =
-  | { type: 'start_clarifying' }
-  | { type: 'skip_clarification'; reason: string }
-  | { type: 'clarified' } // clarifier reached >= 90% (guard checks confidence)
-  | { type: 'propose'; proposal: EntityId } // planner produced proposal + tasks
-  | { type: 'accept_proposal' }
-  | { type: 'reject_proposal'; reason: string }
-  | { type: 'tasks_changed' } // recompute from task statuses (all done -> done)
-  | { type: 'cancel' };
+  | { type: 'start_clarifying' } // intake -> clarifying
+  | { type: 'skip_clarification'; reason: string } // intake|clarifying, no status change (D-10)
+  | { type: 'clarified' } // clarifier reached >= threshold (system; guard checks confidence)
+  | { type: 'propose'; proposal: EntityId } // planner produced proposal + draft tasks
+  | { type: 'activate_direct'; reason: string } // intake -> active without a proposal (user, D-2)
+  | { type: 'accept_proposal' } // proposed -> active (user, via accepting the planning proposal)
+  | { type: 'reject_proposal'; reason: string } // proposed -> clarifying (user)
+  | { type: 'tasks_changed' } // recompute from task statuses (system)
+  | { type: 'cancel' }; // -> cancelled (user)
 
 export type TaskEvent =
+  | { type: 'approve' } // draft -> planned (system, when the planning proposal is accepted)
   | { type: 'start' } // planned -> queued
   | { type: 'slot_acquired' } // queued -> planning | in_progress
   | { type: 'plan_ready' } // planning -> awaiting_plan_confirm
   | { type: 'confirm_plan' } // awaiting_plan_confirm -> in_progress (user only)
   | { type: 'revise_plan'; feedback: string } // awaiting_plan_confirm -> planning (user only)
-  | { type: 'start_ai_review' } // planning/in_progress -> ai_review
-  | { type: 'ai_review_done'; stage: 'plan' | 'changes' } // ai_review -> awaiting_plan_confirm | review
+  | { type: 'start_ai_review' } // planning -> ai_review_plan | in_progress -> ai_review_changes
+  | { type: 'ai_review_done' } // ai_review_plan -> awaiting_plan_confirm | ai_review_changes -> review
   | { type: 'turn_finished' } // in_progress -> review
   | { type: 'reply' } // review -> in_progress (user sends more work)
   | { type: 'undo_turn' } // review -> review (user only; no status change)
-  | { type: 'merged'; into: string } // review -> done (user Merge, or system detecting merged PR)
+  | { type: 'merged'; into: string } // review -> done (user Merge; or a lead merging its subtask)
+  | { type: 'pr_merged'; into: string; prNumber: number; headSha: string } // any open -> done (system, D-7)
   | { type: 'stop' } // running states -> planned (user only)
-  | { type: 'abandon' }; // any non-done -> abandoned (user only)
+  | { type: 'abandon' }; // any open -> abandoned (user only)
 
 /** Context the guards need. Callers build this from the loaded board. */
 export interface TaskContext {
@@ -216,8 +227,29 @@ export interface TaskContext {
   task: TaskFrontmatter;
   /** status of every task id in task.depends_on */
   dependencyStatuses: Record<EntityId, TaskStatus>;
+  /** status of the parent request (D-8) */
+  requestStatus: RequestStatus;
+  /** statuses of this task's subtasks (empty unless it is a lead) (D-7) */
+  subtaskStatuses: TaskStatus[];
   /** for subtasks: the lead task's branch; for top-level tasks: the project base branch */
   mergeTarget: string;
+  /** for actor 'agent': the task whose session is calling (derived from its MCP token), else null */
+  callerTaskId: EntityId | null;
+  /**
+   * R2-8: whether an AI review round is still due per stage (orchestrator computes it from rounds
+   * used vs review_rounds). When absent, the machine falls back to the configuration (needsReview).
+   */
+  reviewDue?: { plan: boolean; changes: boolean };
+}
+
+export type ProposalEvent =
+  | { type: 'accept' } // pending -> accepted (user)
+  | { type: 'reject'; reason: string } // pending -> rejected (user)
+  | { type: 'supersede' }; // pending -> superseded (system)
+
+export interface ProposalContext {
+  actor: Actor;
+  proposal: ProposalFrontmatter;
 }
 
 export interface RequestContext {
@@ -226,6 +258,8 @@ export interface RequestContext {
   taskStatuses: TaskStatus[];
   /** confidence threshold for "clarified", default 90 */
   threshold?: number;
+  /** R2-15c: for actor 'agent', the entity whose session is calling (must be this request) */
+  callerEntityId?: EntityId | null;
 }
 
 export type TransitionResult<S> =
@@ -241,7 +275,20 @@ export type TransitionErrorCode =
 export const COLUMNS = ['intake', 'clarifying', 'planned', 'in_progress', 'review', 'done'] as const;
 export type Column = (typeof COLUMNS)[number];
 
-// ---------- Added after milestone 1 review ----------
+// ---------- Added after design review 1 ----------
 
 /** Stage an AI review runs at. */
 export type ReviewStage = 'plan' | 'changes';
+
+/** How a task came to exist (D-3). */
+export const CREATED_VIA = ['user', 'planner', 'todo', 'subtask', 'schedule'] as const;
+export type CreatedVia = (typeof CREATED_VIA)[number];
+
+/** New-request dialog options stored on the request (D-13). */
+export interface TaskDefaults {
+  plan_first: boolean;
+  lead: boolean;
+  review_rounds: number; // 0..5
+  review_at: ReviewStage[];
+  start_now: boolean;
+}

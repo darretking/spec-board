@@ -1,7 +1,7 @@
-import { withPath } from './errors.js';
+import { ModelError, withPath } from './errors.js';
 import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc } from './markdown.js';
 import { REQUEST_SECTIONS, REQUEST_STATUSES } from './types.js';
-import type { EntityId, RequestDoc, RequestFrontmatter } from './types.js';
+import type { Actor, EntityId, RequestDoc, RequestFrontmatter, ReviewStage, TaskDefaults } from './types.js';
 
 /** Frontmatter keys in interface order (write order). */
 export const REQUEST_KEYS = [
@@ -13,9 +13,25 @@ export const REQUEST_KEYS = [
   'proposal',
   'clarification_skipped',
   'skip_reason',
+  'proposal_skipped',
+  'created_by',
+  'task_defaults',
   'created',
   'updated',
 ] as const satisfies readonly (keyof RequestFrontmatter)[];
+
+/** TaskDefaults keys in interface order (write order). */
+export const TASK_DEFAULTS_KEYS = [
+  'plan_first',
+  'lead',
+  'review_rounds',
+  'review_at',
+  'start_now',
+] as const satisfies readonly (keyof TaskDefaults)[];
+
+const ACTORS: readonly Actor[] = ['user', 'agent', 'system'];
+const REVIEW_STAGES: readonly ReviewStage[] = ['plan', 'changes'];
+export const MAX_REVIEW_ROUNDS = 5;
 
 /** Order frontmatter keys as in types.ts; drop undefined optionals; keep unknown keys last. */
 export function orderKeys(obj: object, keys: readonly string[]): Record<string, unknown> {
@@ -24,6 +40,46 @@ export function orderKeys(obj: object, keys: readonly string[]): Record<string, 
   for (const k of keys) if (src[k] !== undefined) out[k] = src[k];
   for (const [k, v] of Object.entries(src)) if (!keys.includes(k) && v !== undefined) out[k] = v;
   return out;
+}
+
+/**
+ * Why `v` is not a valid TaskDefaults value, or null if it is (D-13): a mapping with exactly the
+ * TaskDefaults keys; booleans; review_rounds an integer 0..5; review_at a duplicate-free subset of
+ * plan/changes that is non-empty when review_rounds > 0.
+ */
+export function taskDefaultsProblem(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return 'must be a mapping';
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    if (!(TASK_DEFAULTS_KEYS as readonly string[]).includes(k)) return `has unknown key "${k}"`;
+  }
+  for (const k of ['plan_first', 'lead', 'start_now'] as const) {
+    if (typeof o[k] !== 'boolean') return `"${k}" must be true or false`;
+  }
+  const rounds = o.review_rounds;
+  if (typeof rounds !== 'number' || !Number.isInteger(rounds) || rounds < 0 || rounds > MAX_REVIEW_ROUNDS) {
+    return `"review_rounds" must be an integer from 0 to ${MAX_REVIEW_ROUNDS}`;
+  }
+  const at = o.review_at;
+  if (!Array.isArray(at) || !at.every((x) => typeof x === 'string' && (REVIEW_STAGES as readonly string[]).includes(x))) {
+    return '"review_at" must be a list of plan/changes';
+  }
+  if (new Set(at).size !== at.length) return '"review_at" must not repeat a stage';
+  if (rounds > 0 && at.length === 0) return '"review_at" must name at least one stage when review_rounds > 0';
+  return null;
+}
+
+function readTaskDefaults(v: unknown, path?: string): TaskDefaults {
+  const problem = taskDefaultsProblem(v);
+  if (problem) throw new ModelError(`field "task_defaults" ${problem}`, path);
+  const o = v as TaskDefaults;
+  return {
+    plan_first: o.plan_first,
+    lead: o.lead,
+    review_rounds: o.review_rounds,
+    review_at: [...o.review_at],
+    start_now: o.start_now,
+  };
 }
 
 /** Validate/normalize request frontmatter data (throws ModelError with `path`). */
@@ -43,6 +99,10 @@ export function readRequestFrontmatter(data: unknown, path?: string): RequestFro
   if (skipped !== undefined) fm.clarification_skipped = skipped;
   const reason = f.optStringOrNull('skip_reason');
   if (reason !== undefined) fm.skip_reason = reason;
+  const proposalSkipped = f.optBoolean('proposal_skipped');
+  if (proposalSkipped !== undefined) fm.proposal_skipped = proposalSkipped;
+  if (f.has('created_by')) fm.created_by = f.oneOf('created_by', ACTORS);
+  if (f.has('task_defaults')) fm.task_defaults = readTaskDefaults(f.obj.task_defaults, path);
   return orderKeys({ ...fm, ...f.extras(REQUEST_KEYS) }, REQUEST_KEYS) as unknown as RequestFrontmatter;
 }
 
@@ -57,7 +117,9 @@ export function parseRequest(text: string, path?: string): RequestDoc {
 }
 
 export function serializeRequest(doc: RequestDoc): string {
-  return serializeMarkdownDoc(orderKeys(doc.frontmatter, REQUEST_KEYS), doc.preamble, doc.sections);
+  const src = doc.frontmatter;
+  const fm = src.task_defaults ? { ...src, task_defaults: orderKeys(src.task_defaults, TASK_DEFAULTS_KEYS) } : src;
+  return serializeMarkdownDoc(orderKeys(fm, REQUEST_KEYS), doc.preamble, doc.sections);
 }
 
 export interface NewRequestInput {

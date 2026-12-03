@@ -1,12 +1,14 @@
 import { ModelError, withPath } from './errors.js';
 import { FieldReader, getSection, normalizeNewlines, parseMarkdownDoc, serializeMarkdownDoc, setSection } from './markdown.js';
 import { orderKeys } from './request.js';
+import { specPathProblem } from './specpath.js';
 import { PROPOSAL_STATUSES } from './types.js';
 import type { EntityId, ProposalDoc, ProposalFrontmatter, ProposedFile, Section } from './types.js';
 
 export const PROPOSAL_KEYS = [
   'id',
   'request',
+  'origin_task',
   'status',
   'rejection_reason',
   'created',
@@ -19,20 +21,14 @@ const NO_EOL = 'no-final-newline';
 const CRLF = 'crlf';
 
 /**
- * Why a proposal file path is unsafe, or null if it is fine. Paths are relative to spec/,
- * forward slashes, no "..", not absolute, no drive letter, not inside _proposals/.
+ * Why a proposal file path is unsafe, or null if it is fine: the spec path rules
+ * (`specPathProblem`, D-15) plus one proposal-format rule: no backticks, which would break the
+ * "### `path`" file heading.
  */
 export function proposalPathProblem(p: string): string | null {
-  if (typeof p !== 'string' || !p.trim()) return 'path is empty';
-  if (p !== p.trim()) return 'path has leading/trailing whitespace';
-  if (p.includes('\\')) return 'path must use forward slashes';
-  if (p.startsWith('/')) return 'path must be relative to spec/ (starts with /)';
-  if (/^[A-Za-z]:/.test(p)) return 'path must be relative to spec/ (has a drive letter)';
-  if (/[`\n\r\0]/.test(p)) return 'path contains an invalid character';
-  const segs = p.split('/');
-  if (segs.some((s) => s === '..')) return 'path must not contain ".."';
-  if (segs.some((s) => s === '' || s === '.')) return 'path has an empty or "." segment';
-  if (segs[0]!.toLowerCase() === '_proposals') return 'path must not target _proposals/';
+  const problem = specPathProblem(p);
+  if (problem !== null) return problem;
+  if (p.includes('`')) return 'path must not contain a backtick';
   return null;
 }
 
@@ -136,6 +132,7 @@ export function readProposalFrontmatter(data: unknown, path?: string): ProposalF
   const fm: ProposalFrontmatter = {
     id: f.id('id', 'PROP'),
     request: f.id('request', 'REQ'),
+    origin_task: f.idOrNull('origin_task', 'TASK'),
     status: f.oneOf('status', PROPOSAL_STATUSES),
     rejection_reason: f.stringOrNull('rejection_reason'),
     created: f.string('created'),
@@ -182,6 +179,8 @@ export function serializeProposal(doc: ProposalDoc): string {
 export interface NewProposalInput {
   id: EntityId;
   request: EntityId;
+  /** null (default) = the request's planning proposal; a task id = spec-drift proposal (D-11) */
+  originTask?: EntityId | null;
   summary: string;
   rationale: string;
   files: ProposedFile[];
@@ -189,7 +188,15 @@ export interface NewProposalInput {
 }
 
 /** A fresh `pending` proposal. Throws ModelError on unsafe or duplicate file paths. */
-export function newProposal({ id, request, summary, rationale, files, now = () => new Date() }: NewProposalInput): ProposalDoc {
+export function newProposal({
+  id,
+  request,
+  originTask = null,
+  summary,
+  rationale,
+  files,
+  now = () => new Date(),
+}: NewProposalInput): ProposalDoc {
   const seen = new Set<string>();
   for (const f of files) {
     const problem = proposalPathProblem(f.path);
@@ -199,7 +206,7 @@ export function newProposal({ id, request, summary, rationale, files, now = () =
   }
   const ts = now().toISOString();
   return {
-    frontmatter: { id, request, status: 'pending', rejection_reason: null, created: ts, updated: ts },
+    frontmatter: { id, request, origin_task: originTask, status: 'pending', rejection_reason: null, created: ts, updated: ts },
     summary: summary.trim(),
     rationale: rationale.trim(),
     files: files.map((f) => ({ path: f.path, content: f.content === null ? null : normalizeProposedContent(f.content) })),

@@ -6,6 +6,7 @@ import { FenceTracker, findUnclosedFence, getSection, normalizeNewlines, parseMa
 import { parseFilesSection, proposalPathProblem, readProposalFrontmatter } from '../model/proposal.js';
 import { BoardRepo, readTextFile } from '../model/repo.js';
 import { readRequestFrontmatter } from '../model/request.js';
+import { specPathProblem } from '../model/specpath.js';
 import { readTaskFrontmatter } from '../model/task.js';
 import type {
   EntityId,
@@ -298,6 +299,10 @@ function run(root: string, issues: Issues): void {
         if (p && p.fm.request !== r.fm.id) {
           issues.error(r.path, `proposal ${r.fm.proposal} belongs to ${p.fm.request}, not ${r.fm.id}`);
         }
+        // D-11: request.proposal is the planning proposal, never a spec-drift one.
+        if (p && p.fm.origin_task !== null) {
+          issues.error(r.path, `proposal ${r.fm.proposal} is a drift proposal from ${p.fm.origin_task}, not the request's planning proposal (origin_task must be null)`);
+        }
       }
     }
   }
@@ -358,25 +363,59 @@ function run(root: string, issues: Issues): void {
     }
   }
   for (const t of tasks) {
-    if (t.fm.status === 'done' && (t.fm.branch === null || !t.fm.branch.trim())) {
+    const f = t.fm;
+    if (f.status === 'done' && (f.branch === null || !f.branch.trim())) {
       issues.warning(t.path, 'task is done but has no branch');
     }
-    if (t.fm.created_by === 'agent' && !t.fm.plan_first) {
-      issues.error(t.path, 'agent-created task must have plan_first: true');
+    // D-3: only 'todo' forces plan_first.
+    if (f.created_via === 'todo' && !f.plan_first) {
+      issues.error(t.path, "task created via 'todo' must have plan_first: true");
     }
-    if (t.fm.status === 'ai_review' && t.fm.review_stage !== 'plan' && t.fm.review_stage !== 'changes') {
-      issues.error(t.path, 'task is in ai_review but review_stage is not set (expected plan or changes)');
+    // D-3: a subtask needs a lead of the same request (a set-but-wrong parent_task is reported by rule 4).
+    if (f.created_via === 'subtask' && f.parent_task === null) {
+      issues.error(t.path, "task created via 'subtask' must have a parent_task (a lead task of the same request)");
+    }
+    // D-1: draft tasks exist exactly while the request has not been activated.
+    const r = reqById.get(f.parent);
+    if (r) {
+      const preActive = r.fm.status === 'intake' || r.fm.status === 'clarifying' || r.fm.status === 'proposed';
+      if (f.status !== 'draft' && preActive) {
+        issues.error(t.path, `task is ${f.status} but its request ${r.fm.id} is ${r.fm.status} (only draft tasks are allowed before the request is active)`);
+      }
+      if (f.status === 'draft' && !preActive) {
+        issues.error(t.path, `task is draft but its request ${r.fm.id} is ${r.fm.status} (draft tasks must be approved or deleted)`);
+      }
+    }
+    // D-14: dependencies are satisfied only by done; an abandoned one blocks forever.
+    for (const dep of f.depends_on) {
+      const d = taskById.get(dep);
+      if (d && d.fm.status === 'abandoned') {
+        issues.warning(t.path, `depends_on entry ${dep} is abandoned, so this task can never start`);
+      }
     }
   }
 
-  // ---- spec_refs: forward-slash paths relative to spec/ that point at existing spec files ----
+  // ---- Proposals: origin_task (D-11) ----
+  for (const p of proposals) {
+    const origin = p.fm.origin_task;
+    if (origin === null) continue;
+    if (!existing.TASK.has(origin)) {
+      issues.error(p.path, `origin_task ${origin} does not exist`);
+      continue;
+    }
+    const t = taskById.get(origin);
+    if (t && t.fm.parent !== p.fm.request) {
+      issues.error(p.path, `origin_task ${origin} belongs to ${t.fm.parent}, not ${p.fm.request}`);
+    }
+  }
+
+  // ---- spec_refs: spec paths (D-15) that point at existing spec files ----
   const specFiles = new Set(listSpecFiles(repo.paths.spec));
   for (const t of tasks) {
     for (const ref of t.fm.spec_refs) {
-      if (ref.includes('\\')) {
-        issues.error(t.path, `spec_refs entry "${ref}" must use forward slashes`);
-      } else if (ref.startsWith('/') || /^[A-Za-z]:/.test(ref) || ref.split('/').includes('..')) {
-        issues.error(t.path, `spec_refs entry "${ref}" must be a path relative to spec/ without ".."`);
+      const problem = specPathProblem(ref);
+      if (problem !== null) {
+        issues.error(t.path, `spec_refs entry "${ref}" is not a valid spec path: ${problem}`);
       } else if (!specFiles.has(ref)) {
         issues.warning(t.path, `spec_refs entry "${ref}" does not match a file in spec/`);
       }

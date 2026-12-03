@@ -5,7 +5,7 @@ Mockup to replicate faithfully: `docs/design/mockup/Hybrid.dc.html` (inline styl
 colors, sizes, radii, spacing). M1 modules (`src/model`, `src/state`, `src/init`, `src/validate`)
 are done and tested; build on them, do not rewrite them.
 
-Also binding: `docs/design/review-1-decisions.md` (the M1 state model was revised per D-1…D-15
+Also binding: `docs/design/review-2-decisions.md` (R2-n, overrides older text) and `docs/design/review-1-decisions.md` (the M1 state model was revised per D-1…D-15
 before M2 starts).
 
 New dependencies: `fastify`, `@fastify/static`, `preact`, `vite`, `@preact/preset-vite`,
@@ -32,7 +32,7 @@ Tables (M2 creates all of them; later milestones fill some in):
 | sessions | id TEXT PK (uuid), project_id, entity_id NULL (TASK-/REQ- id; NULL for adopted outside sessions), request_id NULL, origin ('board','adopted'), role, claude_session_id NULL, status ('starting','running','idle','interrupted','ended','error'), cwd, mode ('plan','edit'), mcp_token NULL, created_at, updated_at |
 | turns | id INTEGER PK, session_id, claude_session_id NULL, idx INT, status ('running','done','error','interrupted','undone'), started_at, ended_at NULL, summary NULL, commit_before NULL, commit_after NULL, last_message_id NULL, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd REAL NULL; INDEX(ended_at) |
 | messages | id INTEGER PK, project_id, entity_id, session_id NULL, turn_id NULL, role ('user','assistant','tool','system'), kind ('text','tool','tool_result','plan','status','error','setup_log','question','answer'), content TEXT (JSON), delivery NULL ('queued','delivered'), created_at |
-| queue | entity_id, project_id, role, enqueued_at, recovery INT default 0, PK(project_id, entity_id) |
+| queue | entity_id, project_id, role, kind ('start','resume','answer','restart','request'), enqueued_at, recovery INT default 0, PK(project_id, entity_id) |
 | needs_you | id INTEGER PK, project_id, entity_id, reason ('approve','plan','question','proposal','review','error'), detail, raised_at, cleared_at NULL |
 | questions | id INTEGER PK, project_id, entity_id, session_id NULL, turn_id NULL, question, options TEXT (JSON array) NULL, status ('open','answered','cancelled'), answer NULL, created_at, answered_at NULL |
 | status_lines | entity_id, project_id, text, updated_at, PK(project_id, entity_id) |
@@ -113,10 +113,12 @@ They are global DB settings only, never read from repo files.
     immediately fires `ai_review_done`).
   - `confirm_plan` (user) → `setMode('edit')` and send "Plan confirmed. Implement it." on the
     same session. `revise_plan` → send the feedback in plan mode. `reply` → send text.
-  - `sendMessage(projectId, entityId, text)` → if a session is running: `handle.send` and store with
-    the returned `delivery`; if the task is in `review`: `taskEvent(user, reply)` then send; if the
-    task is in planning/in_progress/ai_review_* with no live session (error/interrupted): restart
-    or resume the session and send (no transition, D-9).
+  - `sendMessage(projectId, entityId, text)` (R2-11) → session running: `handle.send`, store with
+    the returned `delivery`; `review`: `taskEvent(user, reply)` then send; `planned`/`queued`:
+    store `queued`, deliver with the first prompt; `awaiting_plan_confirm`: resume in plan mode as
+    a question about the plan (no exit event; a new `plan` updates the Plan section);
+    planning/in_progress/ai_review_* with no live session: enqueue kind `restart` and send on
+    start (no transition, D-9).
   - `stop(entityId)` → interrupt + close, turn `interrupted`; `queuePosition(entityId)`;
     `running()`.
   - Startup recovery exactly as architecture.md (D-31).
@@ -136,9 +138,11 @@ JSON everywhere. Errors: `{error: string, code?: string}` with 400/404/409.
 | PATCH /api/projects/:pid | `{autoPickup?}` | ProjectSummary |
 | GET /api/projects/:pid/board | | `BoardSnapshot` |
 | POST /api/projects/:pid/requests | `{text, title?, taskDefaults?: {planFirst, lead, reviewRounds, reviewAt, startNow}}` | RequestView |
-| POST /api/projects/:pid/requests/:rid/events | `{event}` — user-routable only: `start_clarifying`, `skip_clarification`, `activate_direct`, `cancel` (accept/reject arrive with proposals in M3) | `{ok:true, request}` or 409 `{error, code}`; other types → 400 `event_not_routable` |
-| POST /api/projects/:pid/tasks | `{request, title, description, planFirst?, lead?, reviewRounds?, reviewAt?, dependsOn?, startNow?}` | TaskView (`createdVia:'user'`) |
-| POST /api/projects/:pid/tasks/:tid/events | `{event}` — user-routable only: `start`, `stop`, `abandon`, `confirm_plan`, `revise_plan`, `reply` | `{ok:true, task}` or 409; other types → 400 `event_not_routable` |
+| POST /api/projects/:pid/requests/:rid/events | `{event}` — user-routable only: `activate_direct`, `cancel` in M2 (`start_clarifying`/`skip_clarification` added with the clarifier in M5; accept/reject arrive with proposals in M3) | `{ok:true, request}` or 409 `{error, code}`; other types → 400 `event_not_routable` |
+| POST /api/projects/:pid/tasks | `{request, title, description, planFirst?, lead?, reviewRounds?, reviewAt?, dependsOn?, startNow?}` | TaskView (`createdVia:'user'`); 409 `request_not_active` unless the request is `active` (R2-4) |
+| PATCH /api/projects/:pid/tasks/:tid | `{title?, description?, planFirst?, lead?, reviewRounds?, reviewAt?, dependsOn?}` | TaskView; only while `draft`/`planned` (R2-12) |
+| DELETE /api/projects/:pid/tasks/:tid | | 204; only `draft` tasks (R2-4) |
+| POST /api/projects/:pid/tasks/:tid/events | `{event}` — user-routable only: `start`, `stop`, `abandon`, `confirm_plan`, `revise_plan` (`reply` happens only via the messages route, R2-11) | `{ok:true, task}` or 409; other types → 400 `event_not_routable` |
 | POST /api/projects/:pid/tasks/:tid/messages | `{text}` | `{delivery:'queued'|'delivered'}` |
 | GET /api/projects/:pid/entities/:eid/messages | | `MessageView[]` |
 | POST /api/projects/:pid/needs-you/:eid/clear | | `{count}` |
@@ -155,8 +159,9 @@ JSON everywhere. Errors: `{error: string, code?: string}` with 400/404/409.
 
 `NeedsYouItem = {entityId, reason, detail, raisedAt}` (open flags, oldest first — the `J` order).
 
-Task-event route note: `start` → orchestrator.enqueue; `stop` → orchestrator.stop;
-`confirm_plan`/`revise_plan`/`reply` → orchestrator hooks above. Routes always pass actor 'user'.
+Task-event route note: `start` → orchestrator.enqueue (kind `start`); `stop` and `abandon` →
+orchestrator.stop + dequeue (R2-3); `confirm_plan`/`revise_plan` → orchestrator hooks above. The
+actor is derived from the credential (always 'user' on `/api/*`).
 
 `BoardSnapshot` also carries `repoState: {state, branch}` for the off-base banner.
 
@@ -164,7 +169,12 @@ Static: serve `dist/web` at `/` with SPA fallback to `index.html`. Auth and hard
 architecture.md "Auth and HTTP hardening" (canonical origin, cookie `sb_<port>`, CSP, Origin check
 on state-changing requests, JSON only, bearer for CLI).
 
-CLI: `specboard start [--port <n>] [--no-open] [--fake]` — single instance and port rules per
+CLI (R2-14): `specboard request "<text>"` (via the API when a server is live, else in-process
+under the lock), `specboard list [--json]` (JSON `{requests: RequestView[], tasks: TaskView[]}`),
+`specboard doctor` (git, gh + auth status, claude on PATH + version, Node ≥ 22.13, port free or
+owned by Specboard, SPECBOARD_HOME writable, Git Bash found on Windows; exit 1 on any failure).
+
+`specboard start [--port <n>] [--no-open] [--fake]` — single instance and port rules per
 architecture.md (D-26: `server.json`, health check with instanceId, no silent port fallback);
 registers the cwd as a project if it is a Specboard repo and not yet registered; prints the URL
 with token; opens the browser through `spawnTool` (`cmd.exe /d /s /c start "" <url>` on win32,
@@ -183,7 +193,7 @@ read-only until you switch back to <base>").
 
 Visual target: `docs/design/mockup-screenshot.png` (the mockup rendered at 1680×1040 with demo
 data). The M2 demo seed (`specboard demo-seed <dir>`, hidden command) recreates that exact data —
-REQ-011…015, TASK-028…035, PROP-007 with its three spec files — as real repo files in a
+REQ-011…015, TASK-028…035, REQ-013's drafts TASK-036…040, PROP-007 with its three spec files — as real repo files in a
 "Dream App" git repo, so the first board matches the screenshot.
 
 Layout (match the mockup):
@@ -195,6 +205,8 @@ Layout (match the mockup):
 - Header: "Board", summary line ("5 open requests · 11 tasks · updated 2 min ago"), Needs-you
   count pill (Merin's Fire), Auto toggle, filter (All / Needs you / per request), Group selector
   (Request only in M2), **+ New request** (Sauce Piquante).
+- Draft tasks are not cards: the request card shows "Plan + N tasks drafted" (R2-13). Header
+  summary = open requests · non-draft tasks of open requests · updated <relative time>.
 - Swimlanes exactly like the mockup: grid `190px repeat(6, minmax(0,1fr))`, one row per request
   (ID, title, progress bar, status line), request card placement by `requestColumn`, task cards
   by `column`, subtasks nested under their lead card, lane highlight (`#FFF3E3` + inset

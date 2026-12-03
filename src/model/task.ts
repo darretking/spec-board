@@ -1,8 +1,8 @@
 import { withPath } from './errors.js';
 import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc } from './markdown.js';
 import { orderKeys } from './request.js';
-import { TASK_SECTIONS, TASK_STATUSES } from './types.js';
-import type { Actor, EntityId, ProjectConfig, TaskDoc, TaskFrontmatter } from './types.js';
+import { CREATED_VIA, TASK_SECTIONS, TASK_STATUSES } from './types.js';
+import type { Actor, CreatedVia, EntityId, ProjectConfig, ReviewStage, TaskDoc, TaskFrontmatter } from './types.js';
 
 export const TASK_KEYS = [
   'id',
@@ -18,14 +18,15 @@ export const TASK_KEYS = [
   'lead',
   'review_rounds',
   'review_at',
-  'review_stage',
+  'plan_confirmed_at',
   'created_by',
+  'created_via',
   'created',
   'updated',
 ] as const satisfies readonly (keyof TaskFrontmatter)[];
 
-const ACTORS: readonly Actor[] = ['user', 'agent', 'system'];
-const REVIEW_AT = ['plan', 'changes'] as const;
+export const ACTORS: readonly Actor[] = ['user', 'agent', 'system'];
+export const REVIEW_STAGES: readonly ReviewStage[] = ['plan', 'changes'];
 
 /** Validate/normalize task frontmatter data (throws ModelError with `path`). */
 export function readTaskFrontmatter(data: unknown, path?: string): TaskFrontmatter {
@@ -43,9 +44,10 @@ export function readTaskFrontmatter(data: unknown, path?: string): TaskFrontmatt
     plan_first: f.boolean('plan_first'),
     lead: f.boolean('lead'),
     review_rounds: f.number('review_rounds', { integer: true, min: 0 }),
-    review_at: f.enumArray('review_at', REVIEW_AT),
-    review_stage: !f.has('review_stage') ? undefined : f.obj.review_stage === null ? null : f.oneOf('review_stage', REVIEW_AT),
+    review_at: f.enumArray('review_at', REVIEW_STAGES),
+    plan_confirmed_at: f.stringOrNull('plan_confirmed_at'),
     created_by: f.oneOf('created_by', ACTORS),
+    created_via: f.oneOf('created_via', CREATED_VIA),
     created: f.string('created'),
     updated: f.string('updated'),
   };
@@ -80,26 +82,31 @@ export interface NewTaskInput {
   acceptance?: string;
   order?: number;
   created_by?: Actor;
-  /** ignored (forced true) when created_by is 'agent' */
+  /** how the task is being created (D-3); default 'user' */
+  created_via?: CreatedVia;
+  /** ignored (forced true) when created_via is 'todo' */
   plan_first?: boolean;
   lead?: boolean;
   parent_task?: EntityId | null;
   depends_on?: EntityId[];
   spec_refs?: string[];
   review_rounds?: number;
-  review_at?: ('plan' | 'changes')[];
+  review_at?: ReviewStage[];
   /** project defaults (board/config.yml `defaults`) used for unspecified fields */
   defaults?: Partial<ProjectConfig['defaults']>;
   now?: () => Date;
 }
 
-/** A fresh `planned` task. Agent-created tasks always get plan_first: true. */
+/**
+ * A fresh `planned` task (callers creating planner tasks set status `draft` themselves).
+ * Tasks created via 'todo' always get plan_first: true (D-3); plan_confirmed_at starts null.
+ */
 export function newTask(input: NewTaskInput): TaskDoc {
   const now = input.now ?? (() => new Date());
   const ts = now().toISOString();
   const d = input.defaults ?? {};
-  const createdBy = input.created_by ?? 'user';
-  const planFirst = createdBy === 'agent' ? true : (input.plan_first ?? d.plan_first ?? true);
+  const createdVia = input.created_via ?? 'user';
+  const planFirst = createdVia === 'todo' ? true : (input.plan_first ?? d.plan_first ?? true);
   const sections = [];
   if (input.description !== undefined) sections.push({ heading: TASK_SECTIONS[0], content: input.description.trim() });
   if (input.acceptance !== undefined) sections.push({ heading: TASK_SECTIONS[1], content: input.acceptance.trim() });
@@ -118,7 +125,9 @@ export function newTask(input: NewTaskInput): TaskDoc {
       lead: input.lead ?? false,
       review_rounds: input.review_rounds ?? d.review_rounds ?? 0,
       review_at: [...(input.review_at ?? d.review_at ?? ['changes'])],
-      created_by: createdBy,
+      plan_confirmed_at: null,
+      created_by: input.created_by ?? 'user',
+      created_via: createdVia,
       created: ts,
       updated: ts,
     },

@@ -6,7 +6,7 @@ type, add it to `types.ts` in a clearly marked block at the end.
 
 ## Ground rules
 
-- Node ≥ 22, ESM (`"type": "module"`), TypeScript strict, `moduleResolution: NodeNext`.
+- Node ≥ 22.13, ESM (`"type": "module"`), TypeScript strict, `moduleResolution: NodeNext`.
   Relative imports **must** use the `.js` extension (`import { x } from './ids.js'`).
 - Dependencies available: `yaml` (YAML parse/stringify), `commander` (CLI), `vitest` (tests),
   `tsx`. Do not add other dependencies.
@@ -90,8 +90,8 @@ updated: ...
 - Each file block: a `### \`<path>\`` heading followed by a fenced block whose fence is long
   enough not to collide with fences inside the content (use 4+ backticks; pick
   `max(4, longest backtick run in content + 1)`). `(delete)` suffix and no fence = deletion.
-- Paths are relative to `spec/`, forward slashes, must not contain `..`, must not start with `/`
-  or a drive letter, must not target `_proposals/`.
+- Paths must pass `normalizeSpecPath` (see "Spec paths" below): relative to `spec/`, forward
+  slashes, `.md`, no traversal, not under `_proposals/`.
 - Round-trip must preserve content byte-for-byte (including trailing newline presence). Content whose
   line breaks are all CRLF is stored as LF with a `crlf` info-string flag and restored on parse; any
   other CR is normalized to LF (by `newProposal` too, so the in-memory doc matches the file). A
@@ -149,72 +149,118 @@ Returns issues (CLI prints `path: severity: message` and exits 1 if any errors).
    for missing entries, error for entries pointing to files that don't exist.
 6. Proposal file paths are safe (see rules above).
 7. Status consistency: request `done` but a task not done/abandoned → error; task `done` without
-   a `branch` → warning; agent-created task with `plan_first: false` → error.
+   a `branch` → warning. (The old agent-created/plan_first rule is void — see "Validate additions".)
 
-## State machine rules (`src/state/machine.ts`)
+## State machine rules (`src/state/machine.ts`) — revised per design review 1
+
+Decision ids (D-n) refer to `docs/design/review-1-decisions.md`. Runtime events (`slot_acquired`,
+`plan_ready`, `turn_finished`, `start_ai_review`, `ai_review_done`, `clarified`, `approve`,
+`pr_merged`, `tasks_changed`) are **system-only**: the orchestrator fires them from runner events.
 
 ### Request
 | From | Event | To | Who | Guard |
 |---|---|---|---|---|
 | intake | start_clarifying | clarifying | user, system | |
-| intake | skip_clarification | intake | user, agent, system | reason non-empty (see note) |
-| clarifying | clarified | clarifying | agent, system | confidence ≥ threshold (default 90); no status change, signals planner may run |
-| intake, clarifying | propose | proposed | agent, system | from `intake` only if `clarification_skipped` is true; from `clarifying` only if confidence ≥ threshold or clarification_skipped |
-| proposed | accept_proposal | active | **user only** | |
-| proposed | reject_proposal | clarifying | **user only** | reason non-empty |
-| active | tasks_changed | done | system | all tasks done or abandoned, at least one done |
-| active, done | tasks_changed | active | system | otherwise (stays/returns active) |
-| any but done | cancel | cancelled | user only | |
+| intake, clarifying | skip_clarification | (unchanged) | user, agent, system | reason non-empty |
+| clarifying | clarified | clarifying | system | confidence ≥ threshold (default 90) |
+| intake | propose | proposed | agent, system | `clarification_skipped` is true |
+| clarifying | propose | proposed | agent, system | confidence ≥ threshold or `clarification_skipped` |
+| intake, clarifying | activate_direct | active | user | reason non-empty (caller records `proposal_skipped`, `skip_reason`) |
+| proposed | accept_proposal | active | user | |
+| proposed | reject_proposal | clarifying | user | reason non-empty |
+| active, done, cancelled | tasks_changed | derived | system | active/done: `done` iff every task done/abandoned and ≥ 1 done, else `active`; cancelled stays cancelled |
+| intake, clarifying, proposed, active, cancelled | cancel | cancelled | user | |
 
-Note: `skip_clarification` is allowed from `intake` by agent/system/user, keeps status `intake`,
-and requires a non-empty reason (the caller records `clarification_skipped` and `skip_reason`).
+Caller side effects (ProjectService, not the machine): `skip_clarification` records
+`clarification_skipped: true` + `skip_reason`; `reject_proposal` resets `confidence: null`,
+`clarification_skipped: false`, logs "Rejected: <reason>" in the Clarification log, deletes draft
+tasks; `accept_proposal` fires task `approve` on every draft task; `cancel` stops/dequeues and
+abandons open tasks (user actor) and deletes draft tasks.
 
-Request column: intake→intake; clarifying, proposed→clarifying; active→ derived from tasks
-(the request lane itself isn't a card); done→done; cancelled→done.
+Request column: intake → intake; clarifying, proposed → clarifying; active → none (its tasks show
+in their own columns); done, cancelled → done.
 
 ### Task
 | From | Event | To | Who | Guard |
 |---|---|---|---|---|
-| planned | start | queued | user, system (auto pickup) | all depends_on are `done`; agent-created tasks: only `user` or `system` may start |
-| queued | slot_acquired | planning if plan_first (or created_by is agent) else in_progress | system | |
-| planning | plan_ready | awaiting_plan_confirm | agent, system | |
-| awaiting_plan_confirm | confirm_plan | in_progress | **user only** | |
-| awaiting_plan_confirm | revise_plan | planning | **user only** | feedback non-empty |
-| planning | start_ai_review | ai_review | system | review_rounds > 0 and review_at includes "plan" |
-| in_progress | start_ai_review | ai_review | system | review_rounds > 0 and review_at includes "changes" |
-| ai_review | ai_review_done{stage:'plan'} | awaiting_plan_confirm | system | task.review_stage === 'plan' |
-| ai_review | ai_review_done{stage:'changes'} | review | system | task.review_stage === 'changes' |
-| in_progress | turn_finished | review | agent, system | |
+| draft | approve | planned | system | |
+| planned | start | queued | user, system | request `active`; every depends_on is `done` |
+| queued | slot_acquired | planning if `needsPlanTurn` else in_progress | system | request `active` |
+| planning | plan_ready | awaiting_plan_confirm | system | `!reviewDue('plan')` |
+| planning | start_ai_review | ai_review_plan | system | `reviewDue('plan')` |
+| ai_review_plan | ai_review_done | awaiting_plan_confirm | system | |
+| awaiting_plan_confirm | confirm_plan | in_progress | user | (caller sets `plan_confirmed_at`) |
+| awaiting_plan_confirm | revise_plan | planning | user | feedback non-empty |
+| in_progress | turn_finished | review | system | `!reviewDue('changes')` |
+| in_progress | start_ai_review | ai_review_changes | system | `reviewDue('changes')` |
+| ai_review_changes | ai_review_done | review | system | |
 | review | reply | in_progress | user | |
-| review | undo_turn | review | **user only** | |
-| review | merged | done | **user**, or system (merged PR detected) | `into` === ctx.mergeTarget (subtasks merge only into lead's branch, top-level only into base) |
-| queued, planning, awaiting_plan_confirm, in_progress, ai_review | stop | planned | user only | |
-| any except done, abandoned | abandon | abandoned | user only | |
+| review | undo_turn | review | user | |
+| review | merged | done | user, agent | `into === mergeTarget`; all subtasks done/abandoned; agent only if `task.parent_task !== null && callerTaskId === task.parent_task` |
+| any open (planned … review) | pr_merged | done | system | `into === mergeTarget`; all subtasks done/abandoned |
+| queued, planning, awaiting_plan_confirm, in_progress, ai_review_plan, ai_review_changes | stop | planned | user | |
+| any open (planned … review) | abandon | abandoned | user | |
 
-Enforced invariants (each needs a dedicated test):
-- Nothing reaches `done` except via `merged` with a matching merge target.
-- A plan-first task can never reach `in_progress` without `confirm_plan` (i.e. `slot_acquired`
-  from queued goes to `planning`; the only edge planning→in_progress path is via
-  awaiting_plan_confirm + confirm_plan).
-- Agents can never: confirm_plan, revise_plan, accept_proposal, reject_proposal, merged, undo_turn,
-  stop, abandon, cancel.
-- Agent-created tasks always have plan_first (validate rule, and `newTask` forces it).
+- `needsReview(task, stage) = review_rounds > 0 && review_at.includes(stage)`;
+  `reviewDue(ctx, stage) = needsReview && (ctx.reviewDue?.[stage] ?? true)` (R2-8).
+- Agent `skip_clarification`/`propose` require `ctx.callerEntityId === request.id` (R2-15c).
+- User `merged` is allowed for top-level tasks (into base) and subtasks (into the lead branch).
+- `needsPlanTurn(task) = (plan_first || created_via === 'todo') && !plan_confirmed_at` (D-6).
+- Draft tasks are never startable, draggable or abandonable; they are deleted, not abandoned.
+- Messaging a task in planning / in_progress / ai_review_* is an orchestrator action, not a
+  transition (D-9). Errored turns don't fire exit events.
+
+### Proposal (D-11)
+| From | Event | To | Who | Guard |
+|---|---|---|---|---|
+| pending | accept | accepted | user | |
+| pending | reject | rejected | user | reason non-empty (caller stores `rejection_reason`) |
+| pending | supersede | superseded | system | |
+
+`origin_task: null` = the request's planning proposal (`request.proposal`); accepting it also fires
+request `accept_proposal`, rejecting it fires `reject_proposal`; request `cancel` supersedes
+pending proposals (R2-7). A drift proposal
+(`origin_task` = a task) never changes request status.
+
+### Enforced invariants (each has a dedicated test)
+- Nothing reaches `done` except via `merged` (from review) or `pr_merged` (system), both with a
+  matching merge target and no open subtasks.
+- A task with `needsPlanTurn` can never reach `in_progress` without `confirm_plan`; exhaustive
+  reachability over all events and actors proves it (including through AI review).
+- Agents can never fire: approve, start, slot_acquired, plan_ready, turn_finished,
+  start_ai_review, ai_review_done, confirm_plan, revise_plan, reply, undo_turn, pr_merged, stop,
+  abandon; request clarified, activate_direct, accept_proposal, reject_proposal, tasks_changed,
+  cancel, start_clarifying; any proposal event. Agents may fire `merged` only as the lead merging
+  its own subtask, never into the base branch.
+- No task leaves `draft` except via system `approve`; `start`/`slot_acquired` require an active
+  request.
 - Error results carry a human-readable `reason` and a `code`.
 
-Columns: planned → planned; queued, planning, awaiting_plan_confirm, in_progress, ai_review →
-in_progress (queued cards show their queue position there); review → review; done, abandoned → done.
+### Columns and drags
+Columns: draft → clarifying; planned → planned; queued, planning, awaiting_plan_confirm,
+in_progress, ai_review_plan, ai_review_changes → in_progress (queued cards show their queue
+position); review → review; done, abandoned → done.
 
-`canDragTask(ctx, toColumn)` with `ctx.actor === 'user'`. Exactly two drags exist, each mapped to
-an event that must also pass `transitionTask`:
-- Planned → In Progress = `start` (guards apply, e.g. unmet dependencies block the drag).
-- In Progress → Planned = `stop` (from queued, planning, awaiting_plan_confirm, in_progress, ai_review).
-Everything else returns false: Merge, Reply, Abandon and Confirm are buttons, never drags; nothing
-can be dragged into Done. Export `dragEvent(ctx, toColumn): TaskEvent | null` too, and test the
-full from-status × to-column matrix.
+`dragEvent(ctx, toColumn)` / `canDragTask` (user only). Exactly two drags, each must also pass
+`transitionTask`: Planned → In Progress = `start`; In Progress → Planned = `stop`. Everything else
+(including anything in the Clarifying column, and any drag into Done) returns null/false.
 
-Review follow-ups (enforced and tested): `task.review_stage` (optional frontmatter, `plan` | `changes`)
-records where the current AI review started (`reviewStageFor(status)`; the caller sets it when
-`start_ai_review` succeeds). Validate also reports: a task in `ai_review` without `review_stage`;
-unclosed code fences in board documents; misnamed board files that still start with an ID;
-duplicate IDs among files that fail to parse; `spec_refs` that use backslashes, are absolute or
-contain `..` (errors) or match no spec file (warning).
+### Other M1 rules changed by review 1
+- **Task fields:** `plan_confirmed_at: string | null` and `created_via` are required; `review_stage`
+  is removed (replaced by the split statuses). `newTask` defaults `created_via: 'user'`,
+  `plan_confirmed_at: null`, and forces `plan_first: true` when `created_via === 'todo'`.
+- **Request fields:** optional `proposal_skipped`, `created_by`, `task_defaults`
+  (`review_rounds` integer 0–5; `review_at` a non-empty subset of plan/changes when rounds > 0).
+- **Proposal fields:** `origin_task: EntityId | null` (required, after `request`).
+- **Spec paths (D-15):** `src/model/specpath.ts` exports `normalizeSpecPath(p): string` (throws
+  `ModelError`) and `specPathProblem(p): string | null`; used by proposal parsing and validate
+  (later by accept and `read_spec`). Rejects: empty; backslash; `:`; NUL/control characters;
+  leading `/`; empty, `.` or `..` segments; first segment `_proposals` (case-insensitive); Windows
+  reserved names (CON, PRN, AUX, NUL, COM1–9, LPT1–9, with or without extension); segments ending in
+  `.` or space; non-`.md` files.
+- **Validate additions:** rule 7 becomes: `created_via: 'todo'` with `plan_first: false` → error;
+  `created_via: 'subtask'` requires `parent_task` to exist, be `lead: true` and share the request
+  (else error); a task outside `draft` whose request is intake/clarifying/proposed → error; a
+  `draft` task under an active/done/cancelled request → error; a dependency that is `abandoned`
+  → warning; `task_defaults` shape errors; `origin_task` must exist and belong to the same
+  request; `request.proposal` must point to a proposal with `origin_task: null`.

@@ -71,6 +71,9 @@ function taskMd(o: {
   plan_first?: boolean;
   lead?: boolean;
   created_by?: string;
+  created_via?: string;
+  plan_confirmed_at?: string | null;
+  spec_refs?: string[];
 }): string {
   return `---
 id: ${o.id}
@@ -79,14 +82,16 @@ title: Task ${o.id}
 status: ${o.status ?? 'planned'}
 order: 1
 branch: ${o.branch === undefined || o.branch === null ? 'null' : o.branch}
-spec_refs: [features/auth.md]
+spec_refs: [${(o.spec_refs ?? ['features/auth.md']).join(', ')}]
 parent_task: ${o.parent_task ?? 'null'}
 depends_on: [${(o.depends_on ?? []).join(', ')}]
 plan_first: ${o.plan_first ?? true}
 lead: ${o.lead ?? false}
 review_rounds: 0
 review_at: [changes]
+plan_confirmed_at: ${o.plan_confirmed_at ? JSON.stringify(o.plan_confirmed_at) : 'null'}
 created_by: ${o.created_by ?? 'user'}
+created_via: ${o.created_via ?? 'user'}
 created: ${TS}
 updated: ${TS}
 ---
@@ -97,10 +102,11 @@ Do ${o.id}.
 `;
 }
 
-function proposalMd(o: { id?: string; request?: string; filePath?: string } = {}): string {
+function proposalMd(o: { id?: string; request?: string; origin_task?: string | null; filePath?: string } = {}): string {
   return `---
 id: ${o.id ?? 'PROP-001'}
 request: ${o.request ?? 'REQ-001'}
+origin_task: ${o.origin_task ?? 'null'}
 status: accepted
 rejection_reason: null
 created: ${TS}
@@ -143,7 +149,7 @@ function cleanProject(): string {
   write(
     root,
     'board/tasks/TASK-002-sub.md',
-    taskMd({ id: 'TASK-002', parent_task: 'TASK-001', depends_on: ['TASK-001'], created_by: 'agent' }),
+    taskMd({ id: 'TASK-002', parent_task: 'TASK-001', depends_on: ['TASK-001'], created_by: 'agent', created_via: 'subtask' }),
   );
   write(root, 'spec/_proposals/.gitkeep', '');
   write(root, 'spec/_proposals/PROP-001-add-auth.md', proposalMd());
@@ -419,7 +425,7 @@ describe('validateProject', () => {
 
   // ---- Rule 6 ----
   it('rule 6: unsafe proposal file paths are errors', () => {
-    for (const bad of ['../board/config.yml', '/etc/passwd', 'C:/x.md', '_proposals/PROP-009.md']) {
+    for (const bad of ['../board/config.yml', '/etc/passwd', 'C:/x.md', '_proposals/PROP-009.md', 'features/CON.md', 'notes.txt', 'features /x.md', 'features./x.md']) {
       const root = cleanProject();
       write(root, 'spec/_proposals/PROP-001-add-auth.md', proposalMd({ filePath: bad }));
       const i = only(validateProject(root));
@@ -447,16 +453,148 @@ describe('validateProject', () => {
     expect(i).toMatchObject({ path: 'board/tasks/TASK-001-lead.md', severity: 'warning' });
   });
 
-  it('rule 7: agent-created task with plan_first false is an error', () => {
+  const TASK2 = 'board/tasks/TASK-002-sub.md';
+  const TASK1 = 'board/tasks/TASK-001-lead.md';
+  const REQ1 = 'board/requests/REQ-001-add-user-login.md';
+  const sub = (o: Partial<Parameters<typeof taskMd>[0]> = {}) =>
+    taskMd({ id: 'TASK-002', parent_task: 'TASK-001', depends_on: ['TASK-001'], created_via: 'subtask', ...o });
+
+  it("rule 7: created_via 'todo' with plan_first false is an error; other origins may skip planning", () => {
     const root = cleanProject();
-    write(
-      root,
-      'board/tasks/TASK-002-sub.md',
-      taskMd({ id: 'TASK-002', parent_task: 'TASK-001', depends_on: ['TASK-001'], created_by: 'agent', plan_first: false }),
-    );
-    const i = only(validateProject(root));
-    expect(i).toMatchObject({ path: 'board/tasks/TASK-002-sub.md', severity: 'error' });
-    expect(i.message).toMatch(/plan_first/);
+    write(root, TASK2, sub({ created_via: 'todo', plan_first: false }));
+    expect(validateProject(root)).toEqual([
+      { path: TASK2, severity: 'error', message: "task created via 'todo' must have plan_first: true" },
+    ]);
+    for (const via of ['user', 'planner', 'subtask', 'schedule']) {
+      write(root, TASK2, sub({ created_via: via, plan_first: false, created_by: 'agent' }));
+      expect(validateProject(root), via).toEqual([]);
+    }
+    write(root, TASK2, sub({ created_via: 'todo', plan_first: true, created_by: 'agent' }));
+    expect(validateProject(root)).toEqual([]);
+  });
+
+  it("rule 7: created_via 'subtask' needs a parent_task that is a lead of the same request", () => {
+    const root = cleanProject();
+    write(root, TASK2, sub({ parent_task: null }));
+    expect(validateProject(root)).toEqual([
+      {
+        path: TASK2,
+        severity: 'error',
+        message: "task created via 'subtask' must have a parent_task (a lead task of the same request)",
+      },
+    ]);
+    write(root, TASK2, sub({ parent_task: 'TASK-009' }));
+    expect(validateProject(root)).toEqual([{ path: TASK2, severity: 'error', message: 'parent_task TASK-009 does not exist' }]);
+    write(root, TASK1, taskMd({ id: 'TASK-001', lead: false, status: 'done', branch: 'specboard/TASK-001-lead' }));
+    write(root, TASK2, sub());
+    expect(validateProject(root)).toEqual([{ path: TASK2, severity: 'error', message: 'parent_task TASK-001 is not a lead task' }]);
+  });
+
+  it("rule 7: created_via 'subtask' lead in another request is an error", () => {
+    const root = cleanProject();
+    write(root, REQ1, requestMd({ tasks: ['TASK-002'] }));
+    write(root, 'board/requests/REQ-002-other.md', requestMd({ id: 'REQ-002', tasks: ['TASK-001'], proposal: null }));
+    write(root, TASK1, taskMd({ id: 'TASK-001', parent: 'REQ-002', lead: true, status: 'done', branch: 'b' }));
+    expect(validateProject(root)).toEqual([
+      { path: TASK2, severity: 'error', message: 'parent_task TASK-001 belongs to REQ-002, not REQ-001' },
+    ]);
+  });
+
+  it('rule 7: a non-draft task under an intake/clarifying/proposed request is an error', () => {
+    for (const status of ['intake', 'clarifying', 'proposed']) {
+      const root = cleanProject();
+      write(root, REQ1, requestMd({ status }));
+      write(root, TASK1, taskMd({ id: 'TASK-001', lead: true, status: 'draft' }));
+      expect(validateProject(root), status).toEqual([
+        {
+          path: TASK2,
+          severity: 'error',
+          message: `task is planned but its request REQ-001 is ${status} (only draft tasks are allowed before the request is active)`,
+        },
+      ]);
+      write(root, TASK2, sub({ status: 'draft' }));
+      expect(validateProject(root), status).toEqual([]);
+    }
+  });
+
+  it('rule 7: a draft task under an active/done/cancelled request is an error', () => {
+    for (const status of ['active', 'done', 'cancelled']) {
+      const root = cleanProject();
+      write(root, REQ1, requestMd({ status }));
+      write(root, TASK2, sub({ status: 'draft' }));
+      const issues = validateProject(root);
+      expect(issues, status).toContainEqual({
+        path: TASK2,
+        severity: 'error',
+        message: `task is draft but its request REQ-001 is ${status} (draft tasks must be approved or deleted)`,
+      });
+      // A done request with a draft task is also "done but TASK-002 is draft" (rule 7, request side).
+      expect(issues, status).toHaveLength(status === 'done' ? 2 : 1);
+    }
+  });
+
+  it('rule 7: a dependency that is abandoned is a warning', () => {
+    const root = cleanProject();
+    write(root, TASK1, taskMd({ id: 'TASK-001', lead: true, status: 'abandoned' }));
+    expect(validateProject(root)).toEqual([
+      { path: TASK2, severity: 'warning', message: 'depends_on entry TASK-001 is abandoned, so this task can never start' },
+    ]);
+  });
+
+  it('task_defaults with a bad shape is an error; a good one is clean', () => {
+    const good = 'task_defaults:\n  plan_first: true\n  lead: false\n  review_rounds: 2\n  review_at: [plan, changes]\n  start_now: false\n';
+    const root = cleanProject();
+    write(root, REQ1, requestMd({ extra: good }));
+    expect(validateProject(root)).toEqual([]);
+    const cases: [string, string][] = [
+      [good.replace('review_rounds: 2', 'review_rounds: 6'), '"review_rounds" must be an integer from 0 to 5'],
+      [good.replace('review_rounds: 2', 'review_rounds: 1.5'), '"review_rounds" must be an integer from 0 to 5'],
+      [good.replace('review_rounds: 2', 'review_rounds: -1'), '"review_rounds" must be an integer from 0 to 5'],
+      [good.replace('[plan, changes]', '[]'), '"review_at" must name at least one stage when review_rounds > 0'],
+      [good.replace('[plan, changes]', '[later]'), '"review_at" must be a list of plan/changes'],
+      [good.replace('[plan, changes]', '[plan, plan]'), '"review_at" must not repeat a stage'],
+      [good.replace('lead: false', 'lead: "no"'), '"lead" must be true or false'],
+      [good.replace('  start_now: false\n', ''), '"start_now" must be true or false'],
+      [good + '  colour: red\n', 'has unknown key "colour"'],
+      ['task_defaults: [1]\n', 'must be a mapping'],
+    ];
+    for (const [extra, msg] of cases) {
+      write(root, REQ1, requestMd({ extra }));
+      expect(validateProject(root), msg).toEqual([
+        { path: REQ1, severity: 'error', message: `invalid request: field "task_defaults" ${msg}` },
+      ]);
+    }
+    // review_rounds 0 with an empty review_at is fine.
+    write(root, REQ1, requestMd({ extra: good.replace('review_rounds: 2', 'review_rounds: 0').replace('[plan, changes]', '[]') }));
+    expect(validateProject(root)).toEqual([]);
+  });
+
+  it('origin_task must exist and belong to the same request', () => {
+    const root = cleanProject();
+    const PROP2 = 'spec/_proposals/PROP-002-drift.md';
+    write(root, PROP2, proposalMd({ id: 'PROP-002', origin_task: 'TASK-002' }));
+    expect(validateProject(root)).toEqual([]);
+    write(root, PROP2, proposalMd({ id: 'PROP-002', origin_task: 'TASK-009' }));
+    expect(validateProject(root)).toEqual([{ path: PROP2, severity: 'error', message: 'origin_task TASK-009 does not exist' }]);
+    write(root, 'board/requests/REQ-002-other.md', requestMd({ id: 'REQ-002', status: 'intake', tasks: ['TASK-003'], proposal: null }));
+    write(root, 'board/tasks/TASK-003-other.md', taskMd({ id: 'TASK-003', parent: 'REQ-002', status: 'draft' }));
+    write(root, PROP2, proposalMd({ id: 'PROP-002', origin_task: 'TASK-003' }));
+    expect(validateProject(root)).toEqual([
+      { path: PROP2, severity: 'error', message: 'origin_task TASK-003 belongs to REQ-002, not REQ-001' },
+    ]);
+  });
+
+  it('request.proposal must point to a planning proposal (origin_task null)', () => {
+    const root = cleanProject();
+    write(root, 'spec/_proposals/PROP-001-add-auth.md', proposalMd({ origin_task: 'TASK-002' }));
+    expect(validateProject(root)).toEqual([
+      {
+        path: REQ1,
+        severity: 'error',
+        message:
+          "proposal PROP-001 is a drift proposal from TASK-002, not the request's planning proposal (origin_task must be null)",
+      },
+    ]);
   });
 
   // ---- Review follow-ups ----
@@ -545,31 +683,26 @@ describe('validateProject', () => {
     expect(i.message).toMatch(/unclosed code fence/);
   });
 
-  it('rule 7: a task in ai_review must record its review_stage', () => {
+  it('spec_refs must be valid spec paths and point at spec files', () => {
     const root = cleanProject();
-    const t = taskMd({ id: 'TASK-002', parent_task: 'TASK-001', depends_on: ['TASK-001'], status: 'ai_review' });
-    write(root, 'board/tasks/TASK-002-sub.md', t);
-    const i = only(validateProject(root));
-    expect(i).toMatchObject({ path: 'board/tasks/TASK-002-sub.md', severity: 'error' });
-    expect(i.message).toMatch(/review_stage/);
-    write(root, 'board/tasks/TASK-002-sub.md', t.replace('review_at: [changes]\n', 'review_at: [changes]\nreview_stage: changes\n'));
-    expect(validateProject(root)).toEqual([]);
-  });
-
-  it('spec_refs must be forward-slash, relative and point at spec files', () => {
-    const root = cleanProject();
-    const base = taskMd({ id: 'TASK-002', parent_task: 'TASK-001', depends_on: ['TASK-001'], created_by: 'agent' });
-    const cases: [string, 'error' | 'warning', RegExp][] = [
-      [String.raw`features\auth.md`, 'error', /forward slashes/],
-      ['../board/config.yml', 'error', /relative/],
-      ['/features/auth.md', 'error', /relative/],
-      ['features/missing.md', 'warning', /does not match a file/],
+    const base = sub({ created_by: 'agent' });
+    const cases: [string, 'error' | 'warning', string][] = [
+      [String.raw`features\auth.md`, 'error', 'path must use forward slashes, not backslashes'],
+      ['../board/config.yml', 'error', 'path must not contain a ".." segment'],
+      ['/features/auth.md', 'error', 'path must be relative to spec/ (starts with /)'],
+      ['C:/x.md', 'error', 'path must not contain ":" (drive letters and streams are not allowed)'],
+      ['_proposals/PROP-001-add-auth.md', 'error', 'path must not target _proposals/'],
+      ['features/aux.md', 'error', 'path segment "aux.md" is a reserved Windows device name'],
+      ['features/auth.txt', 'error', 'path must name a .md file'],
+      ['features/missing.md', 'warning', ''],
     ];
-    for (const [ref, severity, msg] of cases) {
-      write(root, 'board/tasks/TASK-002-sub.md', base.replace('spec_refs: [features/auth.md]', `spec_refs: ["${ref.replace(/\\/g, '\\\\')}"]`));
-      const i = only(validateProject(root));
-      expect(i, ref).toMatchObject({ path: 'board/tasks/TASK-002-sub.md', severity });
-      expect(i.message, ref).toMatch(msg);
+    for (const [ref, severity, problem] of cases) {
+      write(root, TASK2, base.replace('spec_refs: [features/auth.md]', `spec_refs: ["${ref.replace(/\\/g, '\\\\')}"]`));
+      const message =
+        severity === 'warning'
+          ? `spec_refs entry "${ref}" does not match a file in spec/`
+          : `spec_refs entry "${ref}" is not a valid spec path: ${problem}`;
+      expect(validateProject(root), ref).toEqual([{ path: TASK2, severity, message }]);
     }
   });
 

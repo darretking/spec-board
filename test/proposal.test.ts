@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { ModelError } from '../src/model/errors.js';
 import { isSafeProposalPath, newProposal, parseProposal, proposalPathProblem, serializeProposal } from '../src/model/proposal.js';
+import { specPathProblem } from '../src/model/specpath.js';
 import type { ProposedFile } from '../src/model/types.js';
 
 const now = () => new Date('2026-03-04T05:06:07.000Z');
@@ -48,7 +49,7 @@ describe('proposal', () => {
       }),
     );
     expect(text).toBe(
-      '---\nid: PROP-003\nrequest: REQ-001\nstatus: pending\nrejection_reason: null\ncreated: "2026-03-04T05:06:07.000Z"\nupdated: "2026-03-04T05:06:07.000Z"\n---\n\n' +
+      '---\nid: PROP-003\nrequest: REQ-001\norigin_task: null\nstatus: pending\nrejection_reason: null\ncreated: "2026-03-04T05:06:07.000Z"\nupdated: "2026-03-04T05:06:07.000Z"\n---\n\n' +
         '## Summary\n\nS\n\n## Rationale\n\nR\n\n## Files\n\n### `features/profile.md`\n````markdown\nhi\n````\n\n### `old/thing.md` (delete)\n',
     );
   });
@@ -60,7 +61,7 @@ describe('proposal', () => {
   });
 
   it('rejects unsafe paths', () => {
-    for (const bad of ['../x.md', 'a/../b.md', '/etc/x.md', 'C:\\x.md', 'C:/x.md', 'a\\b.md', '_proposals/PROP-001.md', '', 'a//b.md']) {
+    for (const bad of ['../x.md', 'a/../b.md', '/etc/x.md', 'C:\\x.md', 'C:/x.md', 'a\\b.md', '_proposals/PROP-001.md', '', 'a//b.md', 'a.txt', 'CON.md', 'a`b.md']) {
       expect(proposalPathProblem(bad), bad).not.toBeNull();
       expect(isSafeProposalPath(bad)).toBe(false);
       expect(() =>
@@ -73,6 +74,24 @@ describe('proposal', () => {
     );
     expect(() => parseProposal(ok.replace('### `x.md`', '### `../x.md`'), 'spec/_proposals/PROP-006.md')).toThrow(/\.\./);
     expect(() => parseProposal(ok.replace('### `x.md`', '### `_proposals/x.md`'))).toThrow(/_proposals/);
+  });
+
+  it('proposalPathProblem is specPathProblem plus the backtick rule', () => {
+    expect(proposalPathProblem('a`b.md')).toBe('path must not contain a backtick');
+    expect(proposalPathProblem('a.txt')).toBe(specPathProblem('a.txt'));
+    expect(proposalPathProblem('features/ok.md')).toBeNull();
+  });
+
+  it('origin_task: required, defaults to null in newProposal, round-trips a task id', () => {
+    const planning = newProposal({ id: 'PROP-020', request: 'REQ-001', summary: 's', rationale: 'r', files: [], now });
+    expect(planning.frontmatter.origin_task).toBeNull();
+    const drift = newProposal({ id: 'PROP-021', request: 'REQ-001', originTask: 'TASK-004', summary: 's', rationale: 'r', files: [], now });
+    expect(drift.frontmatter.origin_task).toBe('TASK-004');
+    const text = serializeProposal(drift);
+    expect(text).toContain('request: REQ-001\norigin_task: TASK-004\nstatus: pending');
+    expect(parseProposal(text)).toEqual(drift);
+    expect(() => parseProposal(text.replace('origin_task: TASK-004\n', ''))).toThrow(/missing required field "origin_task"/);
+    expect(() => parseProposal(text.replace('origin_task: TASK-004', 'origin_task: REQ-001'))).toThrow(/origin_task/);
   });
 
   it('rejects duplicate paths and malformed file blocks', () => {

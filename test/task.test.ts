@@ -15,19 +15,44 @@ describe('task', () => {
       lead: false,
       review_rounds: 0,
       review_at: ['changes'],
+      plan_confirmed_at: null,
       created_by: 'user',
+      created_via: 'user',
       created: '2026-03-04T05:06:07.000Z',
     });
     expect(t.sections).toEqual([{ heading: 'Description', content: 'desc' }]);
   });
 
-  it("forces plan_first for created_by 'agent'", () => {
-    const t = newTask({ id: 'TASK-002', parent: 'REQ-001', title: 'x', created_by: 'agent', plan_first: false, now });
-    expect(t.frontmatter.plan_first).toBe(true);
-    const u = newTask({ id: 'TASK-003', parent: 'REQ-001', title: 'x', created_by: 'user', plan_first: false, now });
-    expect(u.frontmatter.plan_first).toBe(false);
-    const d = newTask({ id: 'TASK-004', parent: 'REQ-001', title: 'x', defaults: { plan_first: false }, now });
+  it("forces plan_first only for created_via 'todo' (D-3)", () => {
+    const todo = newTask({ id: 'TASK-002', parent: 'REQ-001', title: 'x', created_via: 'todo', plan_first: false, defaults: { plan_first: false }, now });
+    expect(todo.frontmatter.plan_first).toBe(true);
+    expect(todo.frontmatter.created_via).toBe('todo');
+    // The old created_by rule is gone: an agent-created subtask may skip planning.
+    const sub = newTask({ id: 'TASK-003', parent: 'REQ-001', title: 'x', created_by: 'agent', created_via: 'subtask', plan_first: false, now });
+    expect(sub.frontmatter).toMatchObject({ plan_first: false, created_by: 'agent', created_via: 'subtask' });
+    const agent = newTask({ id: 'TASK-004', parent: 'REQ-001', title: 'x', created_by: 'agent', plan_first: false, now });
+    expect(agent.frontmatter).toMatchObject({ plan_first: false, created_via: 'user' });
+    const d = newTask({ id: 'TASK-005', parent: 'REQ-001', title: 'x', defaults: { plan_first: false }, now });
     expect(d.frontmatter.plan_first).toBe(false);
+  });
+
+  it('plan_confirmed_at and created_via are required; plan_confirmed_at round-trips a timestamp', () => {
+    const t = newTask({ id: 'TASK-012', parent: 'REQ-001', title: 'x', created_via: 'planner', now });
+    t.frontmatter.status = 'in_progress';
+    t.frontmatter.plan_confirmed_at = '2026-03-05T00:00:00.000Z';
+    const text = serializeTask(t);
+    expect(text).toContain(
+      'review_at: [changes]\nplan_confirmed_at: "2026-03-05T00:00:00.000Z"\ncreated_by: user\ncreated_via: planner\n',
+    );
+    expect(parseTask(text)).toEqual(t);
+    expect(() => parseTask(text.replace(/plan_confirmed_at: .*\n/, ''))).toThrow(/missing required field "plan_confirmed_at"/);
+    expect(() => parseTask(text.replace('created_via: planner\n', ''))).toThrow(/missing required field "created_via"/);
+    expect(() => parseTask(text.replace('created_via: planner', 'created_via: robot'))).toThrow(/created_via/);
+    expect(() => parseTask(text.replace(/plan_confirmed_at: .*\n/, 'plan_confirmed_at: 5\n'))).toThrow(/plan_confirmed_at/);
+    for (const status of ['draft', 'ai_review_plan', 'ai_review_changes']) {
+      expect(parseTask(text.replace('status: in_progress', `status: ${status}`)).frontmatter.status).toBe(status);
+    }
+    expect(() => parseTask(text.replace('status: in_progress', 'status: ai_review'))).toThrow(/status/);
   });
 
   it('round-trips', () => {
@@ -67,6 +92,7 @@ describe('task', () => {
       '---',
       'updated: "2026-01-01T00:00:00.000Z"',
       'created_by: user',
+      'created_via: user',
       'review_at: [changes]',
       'lead: false',
       'depends_on: []',
@@ -75,12 +101,12 @@ describe('task', () => {
       'title: T',
       'id: TASK-009',
       'created: "2026-01-01T00:00:00.000Z"',
-      'review_stage: changes',
+      'plan_confirmed_at: null',
       'review_rounds: 1',
       'plan_first: true',
       'parent_task: null',
       'branch: null',
-      'status: ai_review',
+      'status: ai_review_changes',
       'parent: REQ-001',
       '---',
       '',
@@ -105,22 +131,21 @@ describe('task', () => {
       'lead',
       'review_rounds',
       'review_at',
-      'review_stage',
+      'plan_confirmed_at',
       'created_by',
+      'created_via',
       'created',
       'updated',
     ]);
   });
 
-  it('review_stage is optional, round-trips, and rejects unknown values', () => {
+  it('review_stage is gone: an old file keeps it only as an unknown key', () => {
     const t = newTask({ id: 'TASK-010', parent: 'REQ-001', title: 'x', now });
-    expect(serializeTask(t)).not.toContain('review_stage');
-    t.frontmatter.review_stage = 'plan';
     const text = serializeTask(t);
-    expect(text).toContain('review_at: [changes]\nreview_stage: plan\ncreated_by: user');
-    expect(parseTask(text).frontmatter.review_stage).toBe('plan');
-    expect(parseTask(text.replace('review_stage: plan', 'review_stage: null')).frontmatter.review_stage).toBeNull();
-    expect(() => parseTask(text.replace('review_stage: plan', 'review_stage: later'))).toThrow(/review_stage/);
+    expect(text).not.toContain('review_stage');
+    const old = parseTask(text.replace('created_via: user\n', 'created_via: user\nreview_stage: plan\n'));
+    expect((old.frontmatter as unknown as Record<string, unknown>).review_stage).toBe('plan');
+    expect(serializeTask(old)).toMatch(/updated: .*\nreview_stage: plan\n---/);
   });
 
   it('stores spec_refs with forward slashes', () => {

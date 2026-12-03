@@ -1,7 +1,7 @@
 # Specboard architecture
 
 Binding design for all milestones. Brief: `docs/brief.md`. Decisions from design reviews:
-`docs/design/review-*-decisions.md` (D-n ids). Per-milestone contracts: `docs/design/mN-contracts.md`.
+`docs/design/review-1-decisions.md` (D-n) and `review-2-decisions.md` (R2-n, which override older text). Per-milestone contracts: `docs/design/mN-contracts.md`.
 
 ## Process model
 
@@ -109,8 +109,9 @@ the SPA makes no external requests.
 
 ## Checkout guard and board commits (D-27)
 
-- "On base" = `HEAD` is `refs/heads/<base_branch>` and no merge/rebase/cherry-pick is in progress.
-  Checked before every board write/commit and on a watch of `.git/HEAD`.
+- "On base" = `HEAD` is `refs/heads/<base_branch>` and no merge/rebase/cherry-pick/revert is in
+  progress. Checked synchronously before every board write by reading files only (R2-6); a
+  `.git/HEAD` watch drives the UI banner. Non-git projects pass.
 - Off base: board mutations fail with code `repo_not_on_base` (409); the UI shows a banner; reads
   still work. On return to base, `git status --porcelain -- board/ spec/` reconciles leftovers.
 - `BoardCommitter` manages `board/` and `spec/_proposals/`: debounced (2 s; tests 0 + `flush()`),
@@ -199,12 +200,17 @@ figures and resets its baseline on every new process/resume. `costUsd` is null w
 
 ## Orchestrator rules (all milestones)
 
-- **Queue (D-33).** Entity-generic (`TASK-` and `REQ-` sessions); global cap `max_agents` across
-  projects; FIFO by `enqueued_at`; recovered sessions first.
-- **Turn end (D-9, D-30).** On `turn_end`: if user messages are still queued, deliver them and stay
-  in the current status. Else if `isError` → mark turn/session error, raise needs-you `error`, no
-  transition. Else fire the exit event (`plan_ready`, `turn_finished`, or `start_ai_review` per the
-  D-4 guards) as `system`, then commit the turn (implementer).
+- **Queue (D-33, R2-2).** Entity-generic (`TASK-` and `REQ-` sessions); global cap `max_agents`
+  across projects; FIFO by `enqueued_at`; recovered sessions first. Entry `kind`: `start` (only
+  kind that fires `slot_acquired`), `resume`, `answer`, `restart`, `request`.
+- **Turn end (D-9, D-30, R2-1, R2-10).** On `turn_end`: if user messages are still queued, deliver
+  them and stay. Else if `isError` → mark turn/session error, needs-you `error`, no transition.
+  Else if an `ask_user` question is open → needs-you `question`, no transition. Else if in
+  `planning` and no `plan` event arrived → needs-you `error`, no transition. Else commit the turn
+  (implementer; GitService queue; failure → needs-you `error`, no transition), then fire the exit
+  event as `system` (`plan_ready` / `turn_finished` / `start_ai_review` per `reviewDue`). Events
+  from a session that is no longer current, or exit events whose task status changed since the
+  turn started, are dropped (R2-3).
 - **ask_user (D-29).** Non-blocking: record the question, return "posted — end your turn", session
   idle, slot freed, needs-you `question`. The answer is sent as the next user message (resuming the
   session if it was closed).

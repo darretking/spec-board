@@ -1,8 +1,8 @@
-// Specboard state machine (milestone 1).
+// Specboard state machine (milestone 1, revised by design review 1: D-1 … D-11).
 //
-// Table-driven: every allowed transition is one row in REQUEST_TRANSITIONS or TASK_TRANSITIONS.
-// A row says which statuses it applies from, which actors may fire it, an optional guard, and
-// the target status (fixed, or computed from the context/event).
+// Table-driven: every allowed transition is one row in REQUEST_TRANSITIONS, TASK_TRANSITIONS or
+// PROPOSAL_TRANSITIONS. A row says which statuses it applies from, which actors may fire it, an
+// optional guard, and the target status (fixed, or computed from the context/event).
 //
 // Evaluation order for an event:
 //   1. No row for (from, event type)            -> 'invalid_transition'
@@ -13,6 +13,9 @@
 import type {
   Actor,
   Column,
+  ProposalContext,
+  ProposalEvent,
+  ProposalStatus,
   RequestContext,
   RequestEvent,
   RequestStatus,
@@ -45,11 +48,28 @@ const ALL_ACTORS: readonly Actor[] = ['user', 'agent', 'system'];
 
 const isBlank = (s: string | undefined | null): boolean => !s || s.trim() === '';
 
+/** Run guards in order; the first failure wins. */
+function all<C, E>(...guards: ((ctx: C, e: E) => string | null)[]) {
+  return (ctx: C, e: E): string | null => {
+    for (const g of guards) {
+      const r = g(ctx, e);
+      if (r !== null) return r;
+    }
+    return null;
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Request
 // ---------------------------------------------------------------------------
 
 const reqRow = row<RequestStatus, RequestContext, RequestEvent>();
+
+/** R2-15c: an agent may act only on the request its own session belongs to. */
+const agentOwnsRequest = (ctx: RequestContext): string | null =>
+  ctx.actor !== 'agent' || ctx.callerEntityId === ctx.request.id
+    ? null
+    : 'An agent may only act on the request its own session belongs to.';
 
 function threshold(ctx: RequestContext): number {
   return ctx.threshold ?? DEFAULT_CONFIDENCE_THRESHOLD;
@@ -62,17 +82,21 @@ function confidenceReached(ctx: RequestContext): boolean {
 
 export const REQUEST_TRANSITIONS: readonly Row<RequestStatus, RequestContext, RequestEvent>[] = [
   reqRow({ event: 'start_clarifying', from: ['intake'], who: ['user', 'system'], to: 'clarifying' }),
+  // D-10: legal from intake and clarifying; the status does not change. The caller records
+  // clarification_skipped/skip_reason (and from clarifying ends the clarifier session).
   reqRow({
     event: 'skip_clarification',
-    from: ['intake'],
+    from: ['intake', 'clarifying'],
     who: ALL_ACTORS,
-    guard: (_ctx, e) => (isBlank(e.reason) ? 'Skipping clarification needs a non-empty reason.' : null),
-    to: 'intake',
+    guard: all(agentOwnsRequest, (_ctx, e: { reason: string }) =>
+      isBlank(e.reason) ? 'Skipping clarification needs a non-empty reason.' : null,
+    ),
+    to: (ctx) => ctx.request.status,
   }),
   reqRow({
     event: 'clarified',
     from: ['clarifying'],
-    who: ['agent', 'system'],
+    who: ['system'],
     guard: (ctx) =>
       confidenceReached(ctx)
         ? null
@@ -83,21 +107,32 @@ export const REQUEST_TRANSITIONS: readonly Row<RequestStatus, RequestContext, Re
     event: 'propose',
     from: ['intake'],
     who: ['agent', 'system'],
-    guard: (ctx) =>
+    guard: all(agentOwnsRequest, (ctx: RequestContext) =>
       ctx.request.clarification_skipped === true
         ? null
         : 'A request can only be proposed straight from intake when clarification was skipped.',
+    ),
     to: 'proposed',
   }),
   reqRow({
     event: 'propose',
     from: ['clarifying'],
     who: ['agent', 'system'],
-    guard: (ctx) =>
+    guard: all(agentOwnsRequest, (ctx: RequestContext) =>
       confidenceReached(ctx) || ctx.request.clarification_skipped === true
         ? null
         : `Confidence ${ctx.request.confidence ?? 'unset'} is below the threshold of ${threshold(ctx)} and clarification was not skipped.`,
+    ),
     to: 'proposed',
+  }),
+  // D-2 / R2-5: the user takes a request straight to active without a planning proposal
+  // (from clarifying too; the caller ends the clarifier session and approves existing drafts).
+  reqRow({
+    event: 'activate_direct',
+    from: ['intake', 'clarifying'],
+    who: ['user'],
+    guard: (_ctx, e) => (isBlank(e.reason) ? 'Activating a request directly needs a non-empty reason.' : null),
+    to: 'active',
   }),
   reqRow({ event: 'accept_proposal', from: ['proposed'], who: ['user'], to: 'active' }),
   reqRow({
@@ -109,8 +144,9 @@ export const REQUEST_TRANSITIONS: readonly Row<RequestStatus, RequestContext, Re
   }),
   reqRow({
     event: 'tasks_changed',
-    from: ['active', 'done'],
+    from: ['active', 'done', 'cancelled'],
     who: ['system'],
+    // A cancelled request stays cancelled (no-op edge so cascades don't fail, D-8).
     to: (ctx) => deriveRequestStatusFromTasks(ctx.request.status, ctx.taskStatuses),
   }),
   reqRow({
@@ -127,58 +163,92 @@ export const REQUEST_TRANSITIONS: readonly Row<RequestStatus, RequestContext, Re
 
 const taskRow = row<TaskStatus, TaskContext, TaskEvent>();
 
-/** Statuses from which the user may `stop` a task (all "In Progress" column statuses). */
+/** Statuses from which the user may `stop` a task. */
 export const STOPPABLE_TASK_STATUSES: readonly TaskStatus[] = [
   'queued',
   'planning',
   'awaiting_plan_confirm',
   'in_progress',
-  'ai_review',
+  'ai_review_plan',
+  'ai_review_changes',
 ];
 
-/** Agent-created tasks always plan first, whatever their plan_first field says. */
-function mustPlanFirst(ctx: TaskContext): boolean {
-  return ctx.task.plan_first || ctx.task.created_by === 'agent';
+/** Open statuses (not draft, not terminal). */
+export const OPEN_TASK_STATUSES: readonly TaskStatus[] = [
+  'planned',
+  'queued',
+  'planning',
+  'awaiting_plan_confirm',
+  'in_progress',
+  'ai_review_plan',
+  'ai_review_changes',
+  'review',
+];
+
+/** D-4: whether AI review is configured for a stage. */
+export function needsReview(task: TaskContext['task'], stage: ReviewStage): boolean {
+  return task.review_rounds > 0 && task.review_at.includes(stage);
 }
 
-/**
- * The review stage a `start_ai_review` from `status` starts: 'plan' from planning, 'changes'
- * from in_progress, else null. Callers store it in `task.review_stage` when the transition
- * succeeds (and clear it when the task leaves ai_review).
- */
-export function reviewStageFor(status: TaskStatus): ReviewStage | null {
-  if (status === 'planning') return 'plan';
-  if (status === 'in_progress') return 'changes';
+/** R2-8: whether a review round is still due (orchestrator's count if given, else configuration). */
+export function reviewDue(ctx: TaskContext, stage: ReviewStage): boolean {
+  if (!needsReview(ctx.task, stage)) return false;
+  return ctx.reviewDue ? ctx.reviewDue[stage] : true;
+}
+
+/** D-3/D-6: whether the next slot should start a read-only plan turn. */
+export function needsPlanTurn(task: TaskContext['task']): boolean {
+  const planFirst = task.plan_first || task.created_via === 'todo';
+  return planFirst && !task.plan_confirmed_at;
+}
+
+const requestActive = (ctx: TaskContext): string | null =>
+  ctx.requestStatus === 'active' ? null : `The parent request is ${ctx.requestStatus}, not active.`;
+
+const dependenciesDone = (ctx: TaskContext): string | null => {
+  const unmet = ctx.task.depends_on.filter((id) => ctx.dependencyStatuses[id] !== 'done');
+  return unmet.length === 0 ? null : `Waiting on dependencies that are not done: ${unmet.join(', ')}.`;
+};
+
+const intoTarget = (ctx: TaskContext, e: { into: string }): string | null =>
+  e.into === ctx.mergeTarget ? null : `This task must merge into "${ctx.mergeTarget}", not "${e.into}".`;
+
+const subtasksClosed = (ctx: TaskContext): string | null => {
+  const open = ctx.subtaskStatuses.filter((s) => s !== 'done' && s !== 'abandoned');
+  return open.length === 0 ? null : `${open.length} subtask(s) are still open; finish or abandon them first.`;
+};
+
+/** D-7: an agent may merge only as a lead merging its own subtask. */
+const agentMergeScope = (ctx: TaskContext): string | null => {
+  if (ctx.actor !== 'agent') return null;
+  if (ctx.task.parent_task === null) return 'Agents cannot merge into the base branch.';
+  if (ctx.callerTaskId !== ctx.task.parent_task) return 'Only the lead task may merge its own subtask.';
   return null;
-}
-
-function reviewGuard(stage: ReviewStage) {
-  return (ctx: TaskContext): string | null => {
-    if (ctx.task.review_rounds <= 0) return 'AI review is off for this task (review_rounds is 0).';
-    if (!ctx.task.review_at.includes(stage)) return `AI review is not configured for the ${stage} stage.`;
-    return null;
-  };
-}
+};
 
 export const TASK_TRANSITIONS: readonly Row<TaskStatus, TaskContext, TaskEvent>[] = [
+  taskRow({ event: 'approve', from: ['draft'], who: ['system'], to: 'planned' }),
   taskRow({
     event: 'start',
     from: ['planned'],
     who: ['user', 'system'],
-    guard: (ctx) => {
-      const unmet = ctx.task.depends_on.filter((id) => ctx.dependencyStatuses[id] !== 'done');
-      return unmet.length === 0 ? null : `Waiting on dependencies that are not done: ${unmet.join(', ')}.`;
-    },
+    guard: all(requestActive, dependenciesDone),
     to: 'queued',
   }),
   taskRow({
     event: 'slot_acquired',
     from: ['queued'],
     who: ['system'],
-    // Agent-created tasks always plan first, even if their file says otherwise.
-    to: (ctx) => (mustPlanFirst(ctx) ? 'planning' : 'in_progress'),
+    guard: requestActive,
+    to: (ctx) => (needsPlanTurn(ctx.task) ? 'planning' : 'in_progress'),
   }),
-  taskRow({ event: 'plan_ready', from: ['planning'], who: ['agent', 'system'], to: 'awaiting_plan_confirm' }),
+  taskRow({
+    event: 'plan_ready',
+    from: ['planning'],
+    who: ['system'],
+    guard: (ctx) => (reviewDue(ctx, 'plan') ? 'This plan must go through AI review first (start_ai_review).' : null),
+    to: 'awaiting_plan_confirm',
+  }),
   taskRow({ event: 'confirm_plan', from: ['awaiting_plan_confirm'], who: ['user'], to: 'in_progress' }),
   taskRow({
     event: 'revise_plan',
@@ -187,51 +257,66 @@ export const TASK_TRANSITIONS: readonly Row<TaskStatus, TaskContext, TaskEvent>[
     guard: (_ctx, e) => (isBlank(e.feedback) ? 'Revising a plan needs non-empty feedback.' : null),
     to: 'planning',
   }),
-  taskRow({ event: 'start_ai_review', from: ['planning'], who: ['system'], guard: reviewGuard('plan'), to: 'ai_review' }),
+  taskRow({
+    event: 'start_ai_review',
+    from: ['planning'],
+    who: ['system'],
+    guard: (ctx) => (reviewDue(ctx, 'plan') ? null : 'No AI review round is due for the plan stage.'),
+    to: 'ai_review_plan',
+  }),
   taskRow({
     event: 'start_ai_review',
     from: ['in_progress'],
     who: ['system'],
-    guard: reviewGuard('changes'),
-    to: 'ai_review',
+    guard: (ctx) => (reviewDue(ctx, 'changes') ? null : 'No AI review round is due for the changes stage.'),
+    to: 'ai_review_changes',
   }),
+  taskRow({ event: 'ai_review_done', from: ['ai_review_plan'], who: ['system'], to: 'awaiting_plan_confirm' }),
+  taskRow({ event: 'ai_review_done', from: ['ai_review_changes'], who: ['system'], to: 'review' }),
   taskRow({
-    event: 'ai_review_done',
-    from: ['ai_review'],
+    event: 'turn_finished',
+    from: ['in_progress'],
     who: ['system'],
-    // The target depends on where the review started (recorded in task.review_stage), never on
-    // the payload alone: a plan review must not be able to finish as a changes review.
-    guard: (ctx, e) => {
-      const started = ctx.task.review_stage;
-      if (started !== 'plan' && started !== 'changes') {
-        return 'The task does not record which stage its AI review started from (review_stage is not set).';
-      }
-      return e.stage === started
-        ? null
-        : `This AI review was started at the ${started} stage and cannot finish as a ${e.stage} review.`;
-    },
-    to: (_ctx, e) => (e.stage === 'plan' ? 'awaiting_plan_confirm' : 'review'),
+    guard: (ctx) =>
+      reviewDue(ctx, 'changes') ? 'These changes must go through AI review first (start_ai_review).' : null,
+    to: 'review',
   }),
-  taskRow({ event: 'turn_finished', from: ['in_progress'], who: ['agent', 'system'], to: 'review' }),
   taskRow({ event: 'reply', from: ['review'], who: ['user'], to: 'in_progress' }),
   taskRow({ event: 'undo_turn', from: ['review'], who: ['user'], to: 'review' }),
   taskRow({
     event: 'merged',
     from: ['review'],
-    who: ['user', 'system'],
-    guard: (ctx, e) =>
-      e.into === ctx.mergeTarget
-        ? null
-        : `This task must merge into "${ctx.mergeTarget}", not "${e.into}".`,
+    who: ['user', 'agent'],
+    guard: all(agentMergeScope, intoTarget, subtasksClosed),
+    to: 'done',
+  }),
+  taskRow({
+    event: 'pr_merged',
+    from: OPEN_TASK_STATUSES,
+    who: ['system'],
+    guard: all(intoTarget, subtasksClosed),
     to: 'done',
   }),
   taskRow({ event: 'stop', from: STOPPABLE_TASK_STATUSES, who: ['user'], to: 'planned' }),
-  taskRow({
-    event: 'abandon',
-    from: ['planned', 'queued', 'planning', 'awaiting_plan_confirm', 'in_progress', 'ai_review', 'review'],
+  taskRow({ event: 'abandon', from: OPEN_TASK_STATUSES, who: ['user'], to: 'abandoned' }),
+];
+
+// ---------------------------------------------------------------------------
+// Proposal (D-11)
+// ---------------------------------------------------------------------------
+
+const propRow = row<ProposalStatus, ProposalContext, ProposalEvent>();
+
+export const PROPOSAL_TRANSITIONS: readonly Row<ProposalStatus, ProposalContext, ProposalEvent>[] = [
+  propRow({ event: 'accept', from: ['pending'], who: ['user'], to: 'accepted' }),
+  propRow({
+    event: 'reject',
+    from: ['pending'],
     who: ['user'],
-    to: 'abandoned',
+    guard: (_ctx, e) => (isBlank(e.reason) ? 'Rejecting a proposal needs a non-empty reason.' : null),
+    to: 'rejected',
   }),
+  propRow({ event: 'supersede', from: ['pending'], who: ['system'], to: 'superseded' }),
 ];
 
 // ---------------------------------------------------------------------------
@@ -278,6 +363,10 @@ export function transitionTask(ctx: TaskContext, event: TaskEvent): TransitionRe
   return evaluate(TASK_TRANSITIONS, ctx.task.status, ctx, event, 'task');
 }
 
+export function transitionProposal(ctx: ProposalContext, event: ProposalEvent): TransitionResult<ProposalStatus> {
+  return evaluate(PROPOSAL_TRANSITIONS, ctx.proposal.status, ctx, event, 'proposal');
+}
+
 // ---------------------------------------------------------------------------
 // Derived helpers
 // ---------------------------------------------------------------------------
@@ -285,7 +374,7 @@ export function transitionTask(ctx: TaskContext, event: TaskEvent): TransitionRe
 /**
  * Request status implied by its tasks. Only `active` and `done` requests are driven by tasks:
  * `done` when every task is done or abandoned and at least one is done, otherwise `active`.
- * Any other status is returned unchanged.
+ * Any other status (including cancelled) is returned unchanged.
  */
 export function deriveRequestStatusFromTasks(current: RequestStatus, taskStatuses: readonly TaskStatus[]): RequestStatus {
   if (current !== 'active' && current !== 'done') return current;
@@ -295,12 +384,14 @@ export function deriveRequestStatusFromTasks(current: RequestStatus, taskStatuse
 }
 
 const TASK_COLUMN: Record<TaskStatus, Column> = {
+  draft: 'clarifying',
   planned: 'planned',
   queued: 'in_progress',
   planning: 'in_progress',
   awaiting_plan_confirm: 'in_progress',
   in_progress: 'in_progress',
-  ai_review: 'in_progress',
+  ai_review_plan: 'in_progress',
+  ai_review_changes: 'in_progress',
   review: 'review',
   done: 'done',
   abandoned: 'done',
@@ -328,18 +419,19 @@ export function requestColumn(status: RequestStatus): Column | null {
 /** Representative events used to probe what is currently possible (payload guards assumed satisfiable). */
 function sampleTaskEvents(ctx: TaskContext): TaskEvent[] {
   return [
+    { type: 'approve' },
     { type: 'start' },
     { type: 'slot_acquired' },
     { type: 'plan_ready' },
     { type: 'confirm_plan' },
     { type: 'revise_plan', feedback: 'feedback' },
     { type: 'start_ai_review' },
-    { type: 'ai_review_done', stage: 'plan' },
-    { type: 'ai_review_done', stage: 'changes' },
+    { type: 'ai_review_done' },
     { type: 'turn_finished' },
     { type: 'reply' },
     { type: 'undo_turn' },
     { type: 'merged', into: ctx.mergeTarget },
+    { type: 'pr_merged', into: ctx.mergeTarget, prNumber: 1, headSha: '0' },
     { type: 'stop' },
     { type: 'abandon' },
   ];
@@ -347,8 +439,8 @@ function sampleTaskEvents(ctx: TaskContext): TaskEvent[] {
 
 /**
  * Event types `ctx.actor` can fire on this task right now. Guards that depend only on the
- * context (dependencies, review config) are applied; guards on event payloads (revise feedback,
- * merge target) are assumed to be satisfied by a well-formed event.
+ * context are applied; guards on event payloads (revise feedback, merge target) are assumed to
+ * be satisfied by a well-formed event.
  */
 export function allowedTaskEvents(ctx: TaskContext): TaskEvent['type'][] {
   const out: TaskEvent['type'][] = [];
@@ -366,7 +458,7 @@ const DRAGS: readonly { from: Column; to: Column; event: TaskEvent }[] = [
 
 /**
  * The event a user drag of this task into `toColumn` maps to, or null if no such drag exists
- * or the state machine rejects it.
+ * or the state machine rejects it. Draft tasks (Clarifying column) can never be dragged.
  */
 export function dragEvent(ctx: TaskContext, toColumn: Column): TaskEvent | null {
   if (ctx.actor !== 'user') return null;
