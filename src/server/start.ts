@@ -142,6 +142,14 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     db.close();
     throw new Error(`Port ${wanted} is in use by another program. Use --port <n> or run \`specboard doctor\`.`);
   }
+  // R3-2: roll back proposal accepts that were interrupted before their commit landed.
+  for (const p of store.listProjects()) {
+    try {
+      await registry.get(p.id).recoverPendingOps();
+    } catch (e) {
+      process.stderr.write(`specboard: recovery for ${p.id} failed: ${e instanceof Error ? e.message : String(e)}\n`);
+    }
+  }
   // D-31: recover before serving (the first request sees the rebuilt queue).
   orchestrator.recover();
   await app.listen({ host: '127.0.0.1', port: wanted });

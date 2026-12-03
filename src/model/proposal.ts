@@ -9,6 +9,8 @@ export const PROPOSAL_KEYS = [
   'id',
   'request',
   'origin_task',
+  'title',
+  'base_commit',
   'status',
   'rejection_reason',
   'created',
@@ -61,7 +63,8 @@ export function normalizeProposedContent(content: string): string {
 function serializeFile(f: ProposedFile): string {
   const problem = proposalPathProblem(f.path);
   if (problem) throw new ModelError(`unsafe proposal file path "${f.path}": ${problem}`);
-  if (f.content === null) return `### \`${f.path}\` (delete)`;
+  const base = f.base !== undefined ? `\n<!-- base: ${f.base} -->` : '';
+  if (f.content === null) return `### \`${f.path}\` (delete)${base}`;
   const normalized = normalizeProposedContent(f.content);
   const crlf = isUniformCrlf(normalized);
   const content = crlf ? normalized.replace(/\r\n/g, '\n') : normalized;
@@ -69,11 +72,17 @@ function serializeFile(f: ProposedFile): string {
   const eol = content.endsWith('\n');
   const flags = [...(crlf ? [CRLF] : []), ...(eol ? [] : [NO_EOL])];
   const info = ['markdown', ...flags].join(' ');
-  return `### \`${f.path}\`\n${fence}${info}\n${content}${eol ? '' : '\n'}${fence}`;
+  return `### \`${f.path}\`${base}\n${fence}${info}\n${content}${eol ? '' : '\n'}${fence}`;
 }
 
 const FILE_HEADING_RE = /^### `([^`]+)`( \(delete\))?\s*$/;
 const OPEN_FENCE_RE = /^(`{3,})([^`]*)$/;
+const BASE_RE = /^<!-- base: (sha256:[0-9a-f]{64}|absent) -->\s*$/;
+
+/** R3-4: "sha256:<hex>" or "absent" (anything else is not a valid base marker). */
+export function isBaseMarker(v: unknown): v is string {
+  return typeof v === 'string' && (v === 'absent' || /^sha256:[0-9a-f]{64}$/.test(v));
+}
 
 /** Parse the raw text of the "## Files" section. */
 export function parseFilesSection(raw: string, path?: string): ProposedFile[] {
@@ -95,8 +104,12 @@ export function parseFilesSection(raw: string, path?: string): ProposedFile[] {
     if (seen.has(filePath)) throw new ModelError(`duplicate proposal file path "${filePath}"`, path);
     seen.add(filePath);
     i++;
+    const b = BASE_RE.exec(lines[i] ?? '');
+    const base = b ? b[1]! : undefined;
+    if (b) i++;
+    const withBase = (f: ProposedFile): ProposedFile => (base !== undefined ? { ...f, base } : f);
     if (h[2]) {
-      files.push({ path: filePath, content: null });
+      files.push(withBase({ path: filePath, content: null }));
       continue;
     }
     const open = OPEN_FENCE_RE.exec(lines[i] ?? '');
@@ -121,7 +134,7 @@ export function parseFilesSection(raw: string, path?: string): ProposedFile[] {
     let content = body.length ? body.join('\n') + '\n' : '';
     if (noEol) content = content.replace(/\n$/, '');
     if (crlf) content = content.replace(/\n/g, '\r\n');
-    files.push({ path: filePath, content });
+    files.push(withBase({ path: filePath, content }));
   }
   return files;
 }
@@ -133,11 +146,15 @@ export function readProposalFrontmatter(data: unknown, path?: string): ProposalF
     id: f.id('id', 'PROP'),
     request: f.id('request', 'REQ'),
     origin_task: f.idOrNull('origin_task', 'TASK'),
+    // Older files have no title: the parser fills it from the summary.
+    title: f.has('title') && f.obj.title !== null ? oneLine(String(f.string('title'))) : '',
     status: f.oneOf('status', PROPOSAL_STATUSES),
     rejection_reason: f.stringOrNull('rejection_reason'),
     created: f.string('created'),
     updated: f.string('updated'),
   };
+  // R9: only a plain hex object id is kept; anything else is treated as null (validate warns).
+  if (f.has('base_commit')) fm.base_commit = asCommitId(f.obj.base_commit);
   return orderKeys({ ...fm, ...f.extras(PROPOSAL_KEYS) }, PROPOSAL_KEYS) as unknown as ProposalFrontmatter;
 }
 
@@ -145,9 +162,12 @@ export function readProposalFrontmatter(data: unknown, path?: string): ProposalF
 export function parseProposal(text: string, path?: string): ProposalDoc {
   try {
     const { data, preamble, sections } = parseMarkdownDoc(text, path);
+    const summary = getSection(sections, 'Summary') ?? '';
+    const frontmatter = readProposalFrontmatter(data, path);
+    if (!frontmatter.title) frontmatter.title = defaultProposalTitle(summary, frontmatter.request);
     const doc: ProposalDoc = {
-      frontmatter: readProposalFrontmatter(data, path),
-      summary: getSection(sections, 'Summary') ?? '',
+      frontmatter,
+      summary,
       rationale: getSection(sections, 'Rationale') ?? '',
       files: parseFilesSection(getSection(sections, 'Files') ?? '', path),
     };
@@ -181,6 +201,10 @@ export interface NewProposalInput {
   request: EntityId;
   /** null (default) = the request's planning proposal; a task id = spec-drift proposal (D-11) */
   originTask?: EntityId | null;
+  /** R3-10: short title (≤ 50 chars); defaults to the summary's first line, shortened */
+  title?: string;
+  /** M3: base-branch commit the proposal was written against (omitted when undefined) */
+  baseCommit?: string | null;
   summary: string;
   rationale: string;
   files: ProposedFile[];
@@ -192,6 +216,8 @@ export function newProposal({
   id,
   request,
   originTask = null,
+  title,
+  baseCommit,
   summary,
   rationale,
   files,
@@ -203,12 +229,63 @@ export function newProposal({
     if (problem) throw new ModelError(`unsafe proposal file path "${f.path}": ${problem}`);
     if (seen.has(f.path)) throw new ModelError(`duplicate proposal file path "${f.path}"`);
     seen.add(f.path);
+    if (f.base !== undefined && !isBaseMarker(f.base)) throw new ModelError(`invalid base for "${f.path}" (expected sha256:<hex> or absent)`);
   }
   const ts = now().toISOString();
+  const t = title !== undefined ? oneLine(title) : '';
+  const frontmatter: ProposalFrontmatter = {
+    id,
+    request,
+    origin_task: originTask,
+    title: t || defaultProposalTitle(summary, request),
+    status: 'pending',
+    rejection_reason: null,
+    created: ts,
+    updated: ts,
+  };
+  if (baseCommit !== undefined) frontmatter.base_commit = asCommitId(baseCommit);
   return {
-    frontmatter: { id, request, origin_task: originTask, status: 'pending', rejection_reason: null, created: ts, updated: ts },
+    frontmatter: orderKeys(frontmatter, PROPOSAL_KEYS) as unknown as ProposalFrontmatter,
     summary: summary.trim(),
     rationale: rationale.trim(),
-    files: files.map((f) => ({ path: f.path, content: f.content === null ? null : normalizeProposedContent(f.content) })),
+    files: files.map((f) => {
+      const out: ProposedFile = { path: f.path, content: f.content === null ? null : normalizeProposedContent(f.content) };
+      if (f.base !== undefined) out.base = f.base;
+      return out;
+    }),
   };
 }
+
+/** Collapse to one line: newlines and "#" removed, whitespace runs folded (R3-6). */
+export function oneLine(s: string): string {
+  return s.replace(/[\r\n#]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export const PROPOSAL_TITLE_MAX = 50;
+
+/** Title fallback for proposals without one: the summary's first line, at most 50 chars. */
+export function defaultProposalTitle(summary: string, request: string): string {
+  const first = oneLine(summary.split(/\r?\n/).find((l) => l.trim()) ?? '');
+  if (!first) return request;
+  if (first.length <= PROPOSAL_TITLE_MAX) return first;
+  const cut = first.slice(0, PROPOSAL_TITLE_MAX);
+  const sp = cut.lastIndexOf(' ');
+  return (sp > 20 ? cut.slice(0, sp) : cut).replace(/[\s,.;:—-]+$/, '');
+}
+
+/**
+ * R3-10: the one commit message for accepting a proposal, used for the preview and the commit:
+ * `spec: <PROP-id> <title> (<REQ-id>)`, title shortened to 60 chars.
+ */
+export function proposalCommitMessage(fm: Pick<ProposalFrontmatter, 'id' | 'title' | 'request'>): string {
+  let t = oneLine(fm.title);
+  if (t.length > 60) t = `${t.slice(0, 59).trimEnd()}…`;
+  return `spec: ${fm.id} ${t} (${fm.request})`;
+}
+
+/** A git object id as stored in base_commit (7–64 lowercase hex), or null. Never passes options to git. */
+export function asCommitId(v: unknown): string | null {
+  return typeof v === 'string' && COMMIT_ID_RE.test(v) ? v : null;
+}
+
+export const COMMIT_ID_RE = /^[0-9a-f]{7,64}$/;

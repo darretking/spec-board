@@ -12,5 +12,5 @@
     "allowImportingTsExtensions": false,
     "types": ["vite/client", "node"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "../src/state/machine.ts", "../src/model/types.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "../src/state/machine.ts", "../src/model/types.ts", "../src/model/slug.ts"]
 }

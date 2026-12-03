@@ -118,9 +118,13 @@ interface BoardProps {
   selected: Selection;
   onSelect: (s: Selection) => void;
   onDropTask: (task: TaskView, event: { type: string }) => void;
+  /** open the proposal review dock (the card of a proposed request) */
+  onOpenProposal: (id: string) => void;
+  /** request whose proposal is open in the dock: its lane is highlighted (R3-10) */
+  highlightRequest: string | null;
 }
 
-export function Board({ snap, filter, selected, onSelect, onDropTask }: BoardProps) {
+export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProposal, highlightRequest }: BoardProps) {
   const [dragId, setDragId] = useState<string | null>(null);
   const [overCell, setOverCell] = useState<string | null>(null);
   const dragTask = dragId ? snap.tasks.find((t) => t.id === dragId) : undefined;
@@ -151,8 +155,8 @@ export function Board({ snap, filter, selected, onSelect, onDropTask }: BoardPro
         )}
         {requests.map((r) => {
           const ls = laneStatus(r, snap);
-          // Lane highlight is for request-level approval (mockup: REQ-013); other flags outline the card.
-          const laneWait = r.status === 'proposed' || r.needsYou === 'approve' || r.needsYou === 'proposal';
+          // R3-10: the lane of the request whose proposal is open in the dock (mockup: REQ-013).
+          const laneWait = highlightRequest === r.id;
           const pct = r.progress.total ? Math.round((100 * r.progress.done) / r.progress.total) : 0;
           const tasks = snap.tasks.filter(
             (t) => t.parent === r.id && t.status !== 'draft' && !t.parent_task && (filter.kind !== 'needs' || needsIds.has(t.id) || snap.tasks.some((s) => s.parent_task === t.id && needsIds.has(s.id))),
@@ -193,7 +197,11 @@ export function Board({ snap, filter, selected, onSelect, onDropTask }: BoardPro
                     }}
                   >
                     {rc && r.column === col && (
-                      <button class={`card ${rc.kind}${isSel ? ' selected' : ''}`} onClick={() => onSelect({ kind: 'request', id: r.id })}>
+                      <button
+                        class={`card ${rc.kind}${isSel ? ' selected' : ''}`}
+                        onClick={() => (r.status === 'proposed' && r.proposal ? onOpenProposal(r.proposal) : onSelect({ kind: 'request', id: r.id }))}
+                        aria-label={r.status === 'proposed' && r.proposal ? `Review ${r.proposal} for ${r.id} ${r.title}` : undefined}
+                      >
                         <span class="card-id">{r.id}</span>
                         <span class="card-title">{rc.title}</span>
                         {rc.note && <span class="card-note">{rc.note}</span>}

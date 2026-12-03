@@ -12,7 +12,7 @@ export type { QueueKind };
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
 import type { ProjectService } from '../core/project-service.js';
-import { RepoStateError, ServiceError } from '../core/project-service.js';
+import { isDeferrable, RepoStateError, ServiceError } from '../core/project-service.js';
 import type { EntityId, TaskDoc, TaskStatus } from '../model/types.js';
 import { getSection } from '../model/markdown.js';
 import { entityWorkdir } from '../config/paths.js';
@@ -99,10 +99,16 @@ export class Orchestrator {
     this.o.bus.emit({ type: 'board_changed', projectId, entityIds });
   }
 
-  /** A project whose checkout is off base cannot take board writes, so its entries wait (stay queued). */
+  /**
+   * A project whose checkout is off base, or that is committing an accepted proposal (R3-1),
+   * cannot take board writes, so its entries wait (stay queued). The accept re-pumps when it
+   * settles (hooks.onBackOnBase); launching meanwhile would fail with busy, requeue and spin.
+   */
   private launchable(projectId: string): boolean {
     try {
-      const st = this.o.registry.get(projectId).repoState().state;
+      const svc = this.o.registry.get(projectId);
+      if (svc.busy) return false;
+      const st = svc.repoState().state;
       return st !== 'off_base' && st !== 'mid_op';
     } catch {
       return true; // unregistered: launch fails and drops the entry
@@ -130,7 +136,7 @@ export class Orchestrator {
         this.emitAgents();
         void this.launch(next)
           .catch((e) => {
-            if (e instanceof RepoStateError) this.o.store.requeue(next); // wait for the checkout (HEAD watch re-pumps)
+            if (isDeferrable(e)) this.o.store.requeue(next); // wait for the checkout (HEAD watch re-pumps)
             else this.failLaunch(next.projectId, next.entityId, e);
           })
           .finally(() => {
@@ -299,7 +305,7 @@ export class Orchestrator {
         try {
           svc.setTaskPlan(l.entityId, ev.plan);
         } catch (e) {
-          if (!(e instanceof RepoStateError)) throw e;
+          if (!isDeferrable(e)) throw e;
           const plan = ev.plan;
           svc.defer(`${l.entityId} plan`, () => svc.setTaskPlan(l.entityId, plan));
         }
@@ -400,7 +406,7 @@ export class Orchestrator {
     try {
       this.applyExit(svc, exit);
     } catch (e) {
-      if (!(e instanceof RepoStateError)) throw e;
+      if (!isDeferrable(e)) throw e;
       // Off base: the exit is replayed when the checkout returns to the base branch (HEAD watch).
       svc.defer(`${l.entityId} turn exit`, () => this.applyExit(svc, exit));
       svc.setStatusLine(l.entityId, `Finished — waiting for your checkout to return to ${svc.config().base_branch}`);

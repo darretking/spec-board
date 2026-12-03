@@ -19,12 +19,12 @@ describe('openDb / migrations', () => {
   it('is idempotent: opening the same file twice keeps schema_version and data', () => {
     const file = path.join(tmpDir(), 'specboard.db');
     const a = openDb(file);
-    expect(a.schemaVersion).toBe(1);
+    expect(a.schemaVersion).toBe(2);
     new Store(a).insertProject('demo', 'Demo', 'C:/x', 'c:/x');
     a.close();
     const b = openDb(file);
     open.push(b);
-    expect(b.schemaVersion).toBe(1);
+    expect(b.schemaVersion).toBe(2);
     expect(b.all('SELECT version FROM schema_version')).toHaveLength(1);
     expect(new Store(b).listProjects().map((p) => p.id)).toEqual(['demo']);
   });
@@ -35,7 +35,7 @@ describe('openDb / migrations', () => {
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
       .map((r) => r.name)
       .sort();
-    for (const t of ['projects', 'settings', 'sessions', 'turns', 'messages', 'queue', 'needs_you', 'questions', 'status_lines', 'schedules', 'schema_version'])
+    for (const t of ['projects', 'settings', 'sessions', 'turns', 'messages', 'queue', 'needs_you', 'questions', 'status_lines', 'schedules', 'pending_ops', 'schema_version'])
       expect(tables).toContain(t);
     const queueCols = s.db.all<{ name: string }>('PRAGMA table_info(queue)').map((c) => c.name);
     expect(queueCols).toEqual(expect.arrayContaining(['entity_id', 'project_id', 'role', 'kind', 'enqueued_at', 'recovery']));

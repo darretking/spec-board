@@ -17,6 +17,9 @@ export function specPathProblem(p: string): string | null {
   if (p.includes('\\')) return 'path must use forward slashes, not backslashes';
   if (p.includes(':')) return 'path must not contain ":" (drive letters and streams are not allowed)';
   if (/[\u0000-\u001f\u007f]/.test(p)) return 'path contains a control character';
+  // R3-8: characters Windows does not allow in file names.
+  if (/[*?<>|"]/.test(p)) return 'path must not contain * ? < > | or "';
+  if (p.includes('#')) return 'path must not contain "#" (use path#section only in spec_refs)';
   if (p.startsWith('/')) return 'path must be relative to spec/ (starts with /)';
   const segs = p.split('/');
   for (const s of segs) {
@@ -25,6 +28,8 @@ export function specPathProblem(p: string): string | null {
   }
   if (segs[0]!.toLowerCase() === '_proposals') return 'path must not target _proposals/';
   for (const s of segs) {
+    // Windows 8.3 short names ("PROGRA~1") can alias other files; never accept them.
+    if (/~\d/.test(s)) return `path segment "${s}" looks like a Windows short (8.3) name`;
     const base = s.split('.')[0]!.trimEnd();
     if (RESERVED_NAME_RE.test(base)) return `path segment "${s}" is a reserved Windows device name`;
     if (s.endsWith('.') || s.endsWith(' ')) return `path segment "${s}" must not end with "." or a space`;

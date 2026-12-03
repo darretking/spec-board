@@ -205,7 +205,7 @@ export class BoardRepo {
   }
   /** Proposal files are named after the summary's first line (or the request id). */
   writeProposal(doc: ProposalDoc): string {
-    const title = doc.summary.split('\n')[0]?.trim() || doc.frontmatter.request;
+    const title = doc.frontmatter.title || doc.summary.split('\n')[0]?.trim() || doc.frontmatter.request;
     return this.writeDoc('PROP', doc.frontmatter.id, title, serializeProposal(doc));
   }
 

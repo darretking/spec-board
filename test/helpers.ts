@@ -7,10 +7,11 @@ import { openDb, type Db } from '../src/db/db.js';
 import { Store } from '../src/db/store.js';
 import { EventBus } from '../src/core/bus.js';
 import { ProjectRegistry } from '../src/core/registry.js';
-import type { ProjectService } from '../src/core/project-service.js';
+import { ProjectService as ProjectServiceCtor, type ProjectService } from '../src/core/project-service.js';
 import { Orchestrator } from '../src/orchestrator/orchestrator.js';
 import { EventChannel, type AgentEvent, type AgentRunner, type AgentSessionHandle, type StartSessionOptions } from '../src/agent/types.js';
 import { initProject } from '../src/init/init.js';
+import { baseMarker } from '../src/core/spec-files.js';
 import type { SeqEvent } from '../src/server/events.js';
 
 const dirs: string[] = [];
@@ -176,4 +177,71 @@ export class GateRunner implements AgentRunner {
       },
     };
   }
+}
+
+/** A ProjectService on a fresh Specboard-initialised git repo, without an orchestrator. */
+export function makeService(opts: { commitDelayMs?: number; root?: string } = {}): {
+  root: string;
+  home: string;
+  db: Db;
+  store: Store;
+  bus: EventBus;
+  events: SeqEvent[];
+  svc: ProjectService;
+  close(): Promise<void>;
+} {
+  const root = opts.root ?? makeGitRepo({ init: true });
+  const home = tmpHome();
+  const db = openDb(path.join(home, 'specboard.db'));
+  const store = new Store(db);
+  const bus = new EventBus();
+  const events: SeqEvent[] = [];
+  bus.subscribe((e) => events.push(e));
+  const svc = new ProjectServiceCtor('p', root, store, bus, { commitDelayMs: opts.commitDelayMs ?? 0 });
+  return {
+    root,
+    home,
+    db,
+    store,
+    bus,
+    events,
+    svc,
+    async close() {
+      svc.unwatch();
+      await svc.committer.flush().catch(() => undefined);
+      db.close();
+    },
+  };
+}
+
+/**
+ * A request in `proposed` with draft tasks and a planning proposal from the planner ('system').
+ * Returns the ids; board commits are flushed.
+ */
+export async function proposedRequest(
+  svc: ProjectService,
+  files: { path: string; content: string | null; base?: string }[],
+  opts: { drafts?: number; title?: string; text?: string } = {},
+): Promise<{ rid: string; pid: string; drafts: string[] }> {
+  const rid = svc.createRequest('user', { text: opts.text ?? 'User profile page' }).frontmatter.id;
+  const sk = svc.requestEvent('user', rid, { type: 'skip_clarification', reason: 'clear enough' });
+  if (!sk.ok) throw new Error(sk.reason);
+  const drafts: string[] = [];
+  for (let i = 0; i < (opts.drafts ?? 2); i++) {
+    drafts.push(svc.createTask('agent', { request: rid, title: `Draft ${i + 1}`, createdVia: 'planner', spec_refs: ['api.md'] }).frontmatter.id);
+  }
+  // Like the planner: each file carries the base it read (read_spec), unless the test says otherwise.
+  const withBase = files.map((f) => ('base' in f ? f : { ...f, base: specBase(svc, f.path) }));
+  const p = svc.createProposal(
+    { actor: 'system' },
+    { request: rid, title: opts.title ?? 'add profile page', summary: 'Add the profile page', rationale: 'Because users asked.', files: withBase },
+  );
+  await svc.committer.flush();
+  return { rid, pid: p.frontmatter.id, drafts };
+}
+
+/** The R3-4 base marker of spec/<rel> as the checkout has it now (what read_spec would return). */
+export function specBase(svc: ProjectService, rel: string): string {
+  const abs = path.join(svc.repo.paths.spec, ...rel.split('/'));
+  return fs.existsSync(abs) ? baseMarker(fs.readFileSync(abs, 'utf8')) : 'absent';
 }

@@ -49,7 +49,7 @@ describe('proposal', () => {
       }),
     );
     expect(text).toBe(
-      '---\nid: PROP-003\nrequest: REQ-001\norigin_task: null\nstatus: pending\nrejection_reason: null\ncreated: "2026-03-04T05:06:07.000Z"\nupdated: "2026-03-04T05:06:07.000Z"\n---\n\n' +
+      '---\nid: PROP-003\nrequest: REQ-001\norigin_task: null\ntitle: S\nstatus: pending\nrejection_reason: null\ncreated: "2026-03-04T05:06:07.000Z"\nupdated: "2026-03-04T05:06:07.000Z"\n---\n\n' +
         '## Summary\n\nS\n\n## Rationale\n\nR\n\n## Files\n\n### `features/profile.md`\n````markdown\nhi\n````\n\n### `old/thing.md` (delete)\n',
     );
   });
@@ -88,7 +88,7 @@ describe('proposal', () => {
     const drift = newProposal({ id: 'PROP-021', request: 'REQ-001', originTask: 'TASK-004', summary: 's', rationale: 'r', files: [], now });
     expect(drift.frontmatter.origin_task).toBe('TASK-004');
     const text = serializeProposal(drift);
-    expect(text).toContain('request: REQ-001\norigin_task: TASK-004\nstatus: pending');
+    expect(text).toContain('request: REQ-001\norigin_task: TASK-004\ntitle: s\nstatus: pending');
     expect(parseProposal(text)).toEqual(drift);
     expect(() => parseProposal(text.replace('origin_task: TASK-004\n', ''))).toThrow(/missing required field "origin_task"/);
     expect(() => parseProposal(text.replace('origin_task: TASK-004', 'origin_task: REQ-001'))).toThrow(/origin_task/);

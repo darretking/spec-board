@@ -123,9 +123,11 @@ Every accepted spec change is recorded in \`spec/changelog.md\`.
       path: 'spec/changelog.md',
       content: `# Spec changelog
 
-<!-- Dated log of every accepted spec change, newest first:
-     ## YYYY-MM-DD — REQ-NNN <title>
-     - What changed and which files. -->
+<!-- Dated log of every accepted spec change, newest first. Specboard adds one entry per
+     accepted proposal, directly below this comment:
+     ## YYYY-MM-DD — PROP-NNN: <title>
+     Request: REQ-NNN <request title>
+     - added|changed|deleted spec/<path> -->
 
 ## ${ctx.date} — Initial spec
 

@@ -10,6 +10,7 @@ import { newProposal } from '../model/proposal.js';
 import { setSection } from '../model/markdown.js';
 import type { RequestDoc, RequestStatus, TaskDoc, TaskStatus } from '../model/types.js';
 import { REQUEST_SECTIONS } from '../model/types.js';
+import { addIndexEntry, contentHash, insertChangelogEntry } from '../core/spec-files.js';
 
 const DATA_MODEL = `# Data model
 
@@ -95,7 +96,7 @@ function at(date: string): () => Date {
 
 export interface SeedResult {
   root: string;
-  needsYou: { entityId: string; reason: 'plan' | 'question' | 'proposal' | 'review' | 'approve' | 'error'; detail: string }[];
+  needsYou: { entityId: string; reason: 'plan' | 'question' | 'proposal' | 'review' | 'approve' | 'error'; detail: string; key?: string }[];
   statusLines: { entityId: string; text: string }[];
 }
 
@@ -106,13 +107,31 @@ export function seedDemo(root: string): SeedResult {
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'Specboard Demo');
   git('config', 'user.email', 'demo@specboard.invalid');
+  // Commits get fixed CRLF-free content regardless of the user's global core.autocrlf.
+  git('config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(root, 'README.md'), '# Dream App\n\nA sample app for trying Specboard.\n');
-  initProject(root, { name: 'Dream App', baseBranch: 'main' });
+  initProject(root, { name: 'Dream App', baseBranch: 'main', now: at('2026-11-20T09:00:00Z') });
   fs.writeFileSync(path.join(root, 'spec', 'data-model.md'), DATA_MODEL);
   fs.writeFileSync(path.join(root, 'spec', 'api.md'), API);
   fs.writeFileSync(path.join(root, 'spec', 'features', 'auth.md'), AUTH);
+  // R3-6 formats, as if PROP-006 (REQ-012 User login) had been accepted through Specboard.
   const idx = path.join(root, 'spec', 'index.md');
-  fs.appendFileSync(idx, `- [features/auth.md](features/auth.md) — Email + password login, sessions, reset, rate limits.\n`);
+  fs.writeFileSync(idx, addIndexEntry(fs.readFileSync(idx, 'utf8'), 'features/auth.md', 'Email + password login, sessions, reset, rate limits.'));
+  const log = path.join(root, 'spec', 'changelog.md');
+  fs.writeFileSync(
+    log,
+    insertChangelogEntry(fs.readFileSync(log, 'utf8'), {
+      date: '2026-11-27',
+      proposalId: 'PROP-006',
+      title: 'add user login',
+      requestId: 'REQ-012',
+      requestTitle: 'User login',
+      files: [
+        { path: 'features/auth.md', change: 'added' },
+        { path: 'api.md', change: 'changed' },
+      ],
+    }),
+  );
 
   const repo = new BoardRepo(root);
   const req = (id: string, title: string, text: string, status: RequestStatus, created: string, extra: Partial<RequestDoc['frontmatter']> = {}) => {
@@ -206,29 +225,38 @@ export function seedDemo(root: string): SeedResult {
   tasks.find((t) => t.frontmatter.id === 'TASK-035')!.frontmatter.depends_on = ['TASK-032'];
   for (const t of tasks) repo.writeTask(t);
 
+  // The seed's initial commit: PROP-007 was written against it (base_commit), so it is not stale.
+  git('add', '-A');
+  git('commit', '-q', '-m', 'Dream App: initial spec and board (Specboard demo)');
+  const baseCommit = String(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, windowsHide: true })).trim();
+
   const prop = newProposal({
     id: 'PROP-007',
     request: 'REQ-013',
+    title: 'add profile page',
+    baseCommit,
     summary: 'Add the profile page: editable display name, avatar and time zone',
-    rationale:
-      'You confirmed users edit only their own profile, avatars are optional, and time zone drives reminder times. Accepting approves the plan and moves 5 tasks to Planned.',
+    // The dock adds "Accepting approves the plan and moves 5 tasks to Planned." (R3-10).
+    rationale: 'you confirmed users edit only their own profile, avatars are optional, and time zone drives reminder times.',
+    // R3-4: what the planner saw — the committed spec, so the proposal is not stale.
     files: [
-      { path: 'data-model.md', content: DATA_MODEL_NEW },
-      { path: 'features/profile.md', content: PROFILE },
-      { path: 'api.md', content: API_NEW },
+      { path: 'data-model.md', content: DATA_MODEL_NEW, base: contentHash(DATA_MODEL) },
+      { path: 'features/profile.md', content: PROFILE, base: 'absent' },
+      { path: 'api.md', content: API_NEW, base: contentHash(API) },
     ],
     now: at('2026-12-01T11:05:00Z'),
   });
   repo.writeProposal(prop);
 
   git('add', '-A');
-  git('commit', '-q', '-m', 'Dream App: initial spec and board (Specboard demo)');
+  git('commit', '-q', '-m', 'board: PROP-007 add profile page (REQ-013 drafted)');
 
   return {
     root,
     needsYou: [
       { entityId: 'TASK-030', reason: 'review', detail: 'Finished work is ready for your review.' },
-      { entityId: 'REQ-013', reason: 'approve', detail: 'Plan + 5 tasks drafted; PROP-007 awaits your approval.' },
+      // R3-9: proposal flags carry the proposal id.
+      { entityId: 'REQ-013', reason: 'approve', detail: 'PROP-007: add profile page', key: 'PROP-007' },
       { entityId: 'REQ-014', reason: 'question', detail: '3 questions waiting for you (round 2).' },
     ],
     statusLines: [

@@ -42,6 +42,7 @@ export function TaskDetail({
   liveMessages,
   reconnect = 0,
   onClose,
+  onOpenSpec,
   toast,
 }: {
   pid: string;
@@ -51,6 +52,8 @@ export function TaskDetail({
   /** SSE connection generation: refetch the conversation after every reconnect (D-37) */
   reconnect?: number;
   onClose: () => void;
+  /** open the Spec view at a file (and section) */
+  onOpenSpec?: (path: string, section: string | null) => void;
   toast: Toast;
 }) {
   const [tab, setTab] = useState<'conversation' | 'plan' | 'changes' | 'review' | 'usage'>(
@@ -259,7 +262,23 @@ export function TaskDetail({
         {task.spec_refs.length > 0 && (
           <>
             <dt>Spec</dt>
-            <dd>{task.spec_refs.map((s) => `spec/${s}`).join(', ')}</dd>
+            <dd>
+              {task.spec_refs.map((s, i) => {
+                const [p, frag] = s.split('#') as [string, string | undefined];
+                return (
+                  <span key={s}>
+                    {i > 0 ? ', ' : ''}
+                    {onOpenSpec ? (
+                      <button class="link-btn mono" onClick={() => onOpenSpec(p, frag ?? null)}>
+                        spec/{s}
+                      </button>
+                    ) : (
+                      <span class="mono">spec/{s}</span>
+                    )}
+                  </span>
+                );
+              })}
+            </dd>
           </>
         )}
         <dt>Created via</dt>
@@ -339,6 +358,7 @@ export function RequestDetail({
   snap,
   onClose,
   onSelectTask,
+  onOpenProposal,
   toast,
 }: {
   pid: string;
@@ -346,6 +366,7 @@ export function RequestDetail({
   snap: BoardSnapshot;
   onClose: () => void;
   onSelectTask: (id: string) => void;
+  onOpenProposal: (id: string) => void;
   toast: Toast;
 }) {
   const [busy, setBusy] = useState(false);
@@ -353,6 +374,10 @@ export function RequestDetail({
   const tasks = snap.tasks.filter((t) => t.parent === request.id).sort((a, b) => a.order - b.order);
   const drafts = tasks.filter((t) => t.status === 'draft');
   const proposal = snap.proposals.find((p) => p.id === request.proposal);
+  // pending proposals of this request other than the one reviewed above (e.g. spec drift)
+  const otherProposals = snap.proposals.filter(
+    (p) => p.request === request.id && p.status === 'pending' && !(request.status === 'proposed' && p.id === request.proposal),
+  );
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
     try {
@@ -388,7 +413,24 @@ export function RequestDetail({
         <div class="section">
           <h3>Proposal {proposal.id}</h3>
           <p>{proposal.summary}</p>
-          <div class="placeholder">Proposal review (diffs, Accept and commit / Reject with reason) arrives in milestone 3.</div>
+          <div class="actions">
+            <button class="btn primary" onClick={() => onOpenProposal(proposal.id)}>
+              Review {proposal.id}…
+            </button>
+          </div>
+        </div>
+      )}
+      {otherProposals.length > 0 && (
+        <div class="section">
+          <h3>Spec proposals</h3>
+          {otherProposals.map((p) => (
+            <button key={p.id} class="card wait" onClick={() => onOpenProposal(p.id)}>
+              <span class="card-id">
+                {p.id} · {p.originTask ? `from ${p.originTask}` : 'pending'}
+              </span>
+              <span class="card-title">{p.summary}</span>
+            </button>
+          ))}
         </div>
       )}
 

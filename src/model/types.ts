@@ -120,6 +120,13 @@ export interface ProposalFrontmatter {
   request: EntityId;
   /** null = the request's planning proposal; a task ID = spec-drift proposal from that task (D-11) */
   origin_task: EntityId | null;
+  /** R3-10: short title (≤ 50 chars) used in the commit subject. Defaults from the summary. */
+  title: string;
+  /**
+   * M3: the base-branch commit the proposal was written against (display/diffs only, R3-4).
+   * Absent in older files; null outside git.
+   */
+  base_commit?: string | null;
   status: ProposalStatus;
   rejection_reason: string | null;
   created: string;
@@ -131,6 +138,11 @@ export interface ProposedFile {
   /** path relative to spec/, forward slashes, e.g. "features/profile.md" */
   path: string;
   content: string | null;
+  /**
+   * R3-4: what the author saw — "sha256:<hex>" of the LF-normalized content, or "absent".
+   * Undefined = unknown (older files): treated as stale unless forced.
+   */
+  base?: string;
 }
 
 // ---------- Parsed documents ----------

@@ -250,7 +250,7 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
       }
       await withLocalRegistry(home, (reg, store) => {
         const pid = reg.add(root).id;
-        for (const n of seed.needsYou) store.raiseNeedsYou(pid, n.entityId, n.reason, n.detail);
+        for (const n of seed.needsYou) store.raiseNeedsYou(pid, n.entityId, n.reason, n.detail, n.key);
         for (const s of seed.statusLines) store.setStatusLine(pid, s.entityId, s.text);
         out(`Registered as project "${pid}".`);
       });

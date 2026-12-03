@@ -116,6 +116,17 @@ const MIGRATIONS: string[] = [
     enabled INTEGER NOT NULL DEFAULT 1
   );
   `,
+  // 2: in-flight proposal accepts (R3-2): the pre-write snapshot, for startup recovery
+  `
+  CREATE TABLE pending_ops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    proposal TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  `,
 ];
 
 export type Row = Record<string, unknown>;

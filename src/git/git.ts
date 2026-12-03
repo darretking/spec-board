@@ -1,5 +1,5 @@
 // GitService: system git via execFile (no shell), one promise queue per repository root (D-28).
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -44,7 +44,52 @@ function exec(root: string, args: string[], env?: NodeJS.ProcessEnv): Promise<Gi
   });
 }
 
+/**
+ * One git command with stdin closed, no terminal prompts and a hard timeout (the process is
+ * killed when it expires). Used for the proposal-accept commit (R10).
+ */
+function runWithTimeout(root: string, args: string[], timeoutMs: number): Promise<GitResult & { timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const child = spawn('git', args, {
+      cwd: root,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    child.stdout.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
+    child.stderr.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
+    let settled = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeoutMs);
+    const done = (code: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code: timedOut ? 124 : code, stdout, stderr: timedOut ? `${stderr}\ngit timed out after ${timeoutMs} ms` : stderr, timedOut });
+    };
+    child.on('error', (e) => {
+      stderr += String(e);
+      done(1);
+    });
+    // After a timeout, git's own exit is enough: a hook it started may keep the pipes open.
+    child.on('exit', () => {
+      if (!timedOut) return;
+      child.stdout.destroy();
+      child.stderr.destroy();
+      done(124);
+    });
+    child.on('close', (code) => done(code ?? 1));
+  });
+}
+
 export const git = {
+  run: runWithTimeout,
+
   /** Read-only command; not queued. */
   async read(root: string, args: string[]): Promise<GitResult> {
     return exec(root, args);

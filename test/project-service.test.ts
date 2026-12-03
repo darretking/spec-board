@@ -189,8 +189,9 @@ describe('requestEvent side effects', () => {
     const draft = svc.createTask('agent', { request: rid, title: 'Draft' }).frontmatter.id;
     expect(status(draft)).toBe('draft');
 
-    expect(svc.requestEvent('user', rid, { type: 'reject_proposal', reason: '   ' }).ok).toBe(false);
-    const r = svc.requestEvent('user', rid, { type: 'reject_proposal', reason: 'Too big, split it' });
+    expect(svc.requestEvent('user', rid, { type: 'reject_proposal', reason: 'not routable' })).toMatchObject({ ok: false, code: 'forbidden_actor' }); // R3-5
+    expect(svc.requestEvent('user', rid, { type: 'reject_proposal', reason: '   ' }, { internal: true }).ok).toBe(false);
+    const r = svc.requestEvent('user', rid, { type: 'reject_proposal', reason: 'Too big, split it' }, { internal: true });
     expect(r).toMatchObject({ ok: true, to: 'clarifying' });
     const after = svc.getRequest(rid);
     expect(after.frontmatter.confidence).toBeNull();
@@ -268,6 +269,11 @@ describe('synchronous mutators (D-28)', () => {
     results.push(svc.setStatusLine(t.frontmatter.id, 'working'));
     results.push(svc.raiseNeedsYou(t.frontmatter.id, 'review', 'x'));
     results.push(svc.clearNeedsYou(t.frontmatter.id));
+    const r3 = svc.createRequest('user', { text: 'Proposal' }).frontmatter.id;
+    svc.requestEvent('user', r3, { type: 'skip_clarification', reason: 'x' });
+    const prop = svc.createProposal({ actor: 'system' }, { request: r3, title: 't', summary: 's', rationale: 'r', files: [{ path: 'new.md', content: 'x\n' }] });
+    results.push(prop);
+    results.push(svc.rejectProposal('user', prop.frontmatter.id, 'no'));
     for (const v of results) expect(isThenable(v)).toBe(false);
   });
 });

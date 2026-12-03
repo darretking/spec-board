@@ -2,7 +2,35 @@
 // Every mutator is synchronous from read to write and goes through the state machine.
 import fs from 'node:fs';
 import path from 'node:path';
-import { BoardRepo } from '../model/repo.js';
+import { BoardRepo, writeTextFile } from '../model/repo.js';
+import { ModelError } from '../model/errors.js';
+import {
+  COMMIT_ID_RE,
+  isBaseMarker,
+  newProposal,
+  oneLine,
+  PROPOSAL_TITLE_MAX,
+  proposalCommitMessage,
+  proposalPathProblem,
+  serializeProposal,
+} from '../model/proposal.js';
+import { serializeRequest } from '../model/request.js';
+import { serializeTask } from '../model/task.js';
+import {
+  addIndexEntry,
+  baseMarker,
+  caseCollision,
+  contentHash,
+  indexLists,
+  insertChangelogEntry,
+  localDate,
+  readSpecFile,
+  removeIndexEntry,
+  safeSpecTarget,
+  SpecPathError,
+  specPurpose,
+  toLf,
+} from './spec-files.js';
 import { newRequest } from '../model/request.js';
 import { newTask } from '../model/task.js';
 import { setSection, getSection } from '../model/markdown.js';
@@ -12,6 +40,9 @@ import type {
   CreatedVia,
   EntityId,
   ProjectConfig,
+  ProposalDoc,
+  ProposalFrontmatter,
+  ProposedFile,
   RequestDoc,
   RequestEvent,
   RequestStatus,
@@ -69,8 +100,81 @@ export class ServiceError extends Error {
     message: string,
     readonly code: string,
     readonly status = 409,
+    /** extra fields for the HTTP error body (e.g. `paths` for proposal_stale) */
+    readonly extra?: Record<string, unknown>,
   ) {
     super(message);
+  }
+}
+
+/** R3-1: a proposal accept holds the project; other board mutators and accepts fail with 409 busy. */
+export class BusyError extends ServiceError {
+  constructor() {
+    super('Specboard is committing an accepted proposal; try again in a moment.', 'busy', 409);
+  }
+}
+
+/** Errors after which a board write should be retried later instead of failing (off base, busy). */
+export function isDeferrable(e: unknown): boolean {
+  return e instanceof RepoStateError || e instanceof BusyError;
+}
+
+/** Who is creating a proposal (R3-3). For agents the ids come from the session, never from arguments. */
+export interface ProposalCaller {
+  actor: Actor;
+  /** the entity whose session is calling (a REQ for the planner, a TASK for drift) */
+  callerEntityId?: EntityId | null;
+  /** the task whose session is calling (drift proposals) */
+  callerTaskId?: EntityId | null;
+}
+
+export interface CreateProposalInput {
+  request?: EntityId | null;
+  originTask?: EntityId | null;
+  title: string;
+  summary: string;
+  rationale: string;
+  /** `base`: what the author saw (R3-4); computed from the checkout when omitted */
+  files: { path: string; content: string | null; base?: string }[];
+  /** resolved by the caller (the planner passes its worktree HEAD); createProposal runs no git */
+  baseCommit?: string | null;
+}
+
+/** A file in the snapshot taken before an accept writes anything (R3-2). */
+interface SnapshotFile {
+  abs: string;
+  /** content before the accept (null = absent) */
+  content: string | null;
+  /** R5: contentHash of what the accept wrote (null = it deleted the file) */
+  written?: string | null;
+}
+
+interface AcceptSnapshot {
+  files: SnapshotFile[];
+  /** directories the accept created (removed again on rollback), deepest first */
+  dirs: string[];
+  /** HEAD before the accept (null outside git) */
+  headBefore: string | null;
+  /** proposal id (the commit carries a `Specboard-Proposal: <id>` trailer, R10) */
+  proposal: string;
+  message: string;
+  /** repo-relative paths passed to git add/commit */
+  paths: string[];
+  /** the accept commit, recorded as soon as it exists (R10) */
+  commit?: string;
+}
+
+/** R10: trailer on every accept commit; recovery and non-pending diffs find the commit by it. */
+export const PROPOSAL_TRAILER = 'Specboard-Proposal';
+
+/** Internal: the accept commit landed although a git step reported failure. */
+class LandedSignal extends Error {}
+
+function readOrNull(abs: string): string | null {
+  try {
+    return fs.readFileSync(abs, 'utf8');
+  } catch {
+    return null;
   }
 }
 
@@ -160,6 +264,10 @@ export class ProjectService {
   private watcher: fs.FSWatcher | null = null;
   private watchTimer: NodeJS.Timeout | null = null;
   private lastState: RepoState['state'] | null = null;
+  /** R3-1: set while an accept holds git.serial (pre-write reads → commit) */
+  private acceptInFlight = false;
+  /** an acceptProposal call is between its pre-check and its result */
+  private accepting = false;
 
   constructor(
     readonly id: string,
@@ -257,7 +365,7 @@ export class ProjectService {
       try {
         op.run();
       } catch (e) {
-        if (e instanceof RepoStateError) return;
+        if (isDeferrable(e)) return;
         process.stderr.write(`specboard: deferred "${op.what}" failed: ${e instanceof Error ? e.message : String(e)}\n`);
       }
       this.deferred.shift();
@@ -390,6 +498,12 @@ export class ProjectService {
   // ------------------------------------------------------------------ guard
 
   private assertWritable(): void {
+    if (this.acceptInFlight) throw new BusyError();
+    this.assertOnBase();
+  }
+
+  /** The checkout guard alone (D-27, R2-6). */
+  private assertOnBase(): void {
     const st = this.repoState();
     if (st.state === 'off_base' || st.state === 'mid_op') {
       this.lastState = st.state;
@@ -420,9 +534,21 @@ export class ProjectService {
     return doc;
   }
 
-  requestEvent(actor: Actor, requestId: EntityId, event: RequestEvent): TransitionResult<RequestStatus> {
+  /**
+   * Fire a request event. R3-5: `accept_proposal` / `reject_proposal` happen only through
+   * acceptProposal / rejectProposal (`internal`), never from a route or another caller.
+   */
+  requestEvent(actor: Actor, requestId: EntityId, event: RequestEvent, opts: { internal?: boolean } = {}): TransitionResult<RequestStatus> {
     this.assertWritable();
     const doc = this.getRequest(requestId);
+    if ((event.type === 'accept_proposal' || event.type === 'reject_proposal') && !opts.internal) {
+      return {
+        ok: false,
+        from: doc.frontmatter.status,
+        code: 'forbidden_actor',
+        reason: `"${event.type}" happens only by accepting or rejecting the proposal itself.`,
+      };
+    }
     const taskStatuses = doc.frontmatter.tasks
       .map((t) => this.repo.readTask(t)?.frontmatter.status)
       .filter((s): s is TaskStatus => !!s);
@@ -708,6 +834,627 @@ export class ProjectService {
     this.changed([taskId], `${taskId} branch ${branch}`);
   }
 
+  // ------------------------------------------------------------------ proposals (M3)
+
+  getProposal(id: EntityId): ProposalDoc {
+    const p = this.repo.readProposal(id);
+    if (!p) throw new ServiceError(`Proposal ${id} not found.`, 'not_found', 404);
+    return p;
+  }
+
+  /** R3-9: needs-you detail for a proposal flag ("PROP-007: <title>"). */
+  static proposalFlagDetail(p: Pick<ProposalFrontmatter, 'id' | 'title'>): string {
+    return `${p.id}: ${p.title}`;
+  }
+
+  /**
+   * Check one proposed file path (D-15, R3-8) against the checkout. Returns the current content
+   * (null when absent). Throws ServiceError for unsafe paths, collisions and symlinks.
+   */
+  private checkProposedPath(p: string): string | null {
+    const problem = proposalPathProblem(p);
+    if (problem) throw new ServiceError(`Invalid spec path "${p}": ${problem}.`, 'invalid_path', 400);
+    const lower = p.toLowerCase();
+    if (lower === 'index.md' || lower === 'changelog.md') {
+      throw new ServiceError(`spec/${p} is maintained by Specboard and can't be proposed.`, 'invalid_path', 400);
+    }
+    const collision = caseCollision(this.repo.paths.spec, p);
+    if (collision !== null) {
+      throw new ServiceError(`spec/${p} differs only in case from the existing spec/${collision}; propose the exact path.`, 'case_collision', 400);
+    }
+    try {
+      return readSpecFile(this.repo.paths.spec, p);
+    } catch (e) {
+      if (e instanceof SpecPathError) throw new ServiceError(e.message, 'unsafe_path', 400);
+      throw e;
+    }
+  }
+
+  /**
+   * Create a proposal (m3-contracts §2, R3-3). Planning proposal (no origin task): fires request
+   * `propose` and raises needs-you `approve`. Drift proposal: raises needs-you `proposal` on the
+   * request; the request status is unchanged. Synchronous; runs no git.
+   */
+  createProposal(caller: ProposalCaller, input: CreateProposalInput): ProposalDoc {
+    this.assertWritable();
+    const actor = caller.actor;
+    let requestId = input.request ?? null;
+    let originTask = input.originTask ?? null;
+    if (actor === 'agent') {
+      // R3-3: derive from the session; disagreeing arguments are rejected.
+      const callerTask = caller.callerTaskId ?? (caller.callerEntityId?.startsWith('TASK-') ? caller.callerEntityId : null);
+      if (callerTask) {
+        const t = this.getTask(callerTask);
+        if ((originTask !== null && originTask !== callerTask) || (requestId !== null && requestId !== t.frontmatter.parent)) {
+          throw new ServiceError('An agent may only propose spec changes for its own task and request.', 'forbidden', 403);
+        }
+        originTask = callerTask;
+        requestId = t.frontmatter.parent;
+      } else if (caller.callerEntityId?.startsWith('REQ-')) {
+        if ((requestId !== null && requestId !== caller.callerEntityId) || originTask !== null) {
+          throw new ServiceError('An agent may only propose for the request its session belongs to.', 'forbidden', 403);
+        }
+        requestId = caller.callerEntityId;
+      } else {
+        throw new ServiceError('An agent proposal needs the calling session.', 'forbidden', 403);
+      }
+    }
+    if (!requestId) throw new ServiceError('A proposal needs a request.', 'invalid', 400);
+    const req = this.getRequest(requestId);
+    const title = oneLine(input.title ?? '');
+    if (!title) throw new ServiceError('A proposal needs a short title.', 'invalid', 400);
+    if (title.length > PROPOSAL_TITLE_MAX) throw new ServiceError(`A proposal title is at most ${PROPOSAL_TITLE_MAX} characters.`, 'invalid', 400);
+    if (!input.summary?.trim()) throw new ServiceError('A proposal needs a summary.', 'invalid', 400);
+    if (!Array.isArray(input.files) || input.files.length === 0) throw new ServiceError('A proposal needs at least one file.', 'invalid', 400);
+
+    const seen = new Set<string>();
+    const files: ProposedFile[] = [];
+    for (const f of input.files) {
+      if (typeof f?.path !== 'string') throw new ServiceError('Every proposed file needs a path.', 'invalid', 400);
+      const key = f.path.toLowerCase();
+      if (seen.has(key)) throw new ServiceError(`spec/${f.path} is proposed twice (paths are compared case-insensitively).`, 'invalid', 400);
+      seen.add(key);
+      const current = this.checkProposedPath(f.path);
+      if (f.content === null) {
+        if (current === null) throw new ServiceError(`spec/${f.path} does not exist, so it can't be deleted.`, 'invalid', 400);
+      } else if (typeof f.content !== 'string') {
+        throw new ServiceError(`spec/${f.path} needs content (or null to delete it).`, 'invalid', 400);
+      }
+      if (f.base !== undefined && !isBaseMarker(f.base)) throw new ServiceError(`Invalid base for spec/${f.path}.`, 'invalid', 400);
+      // R3-4: the base is what the author saw. Agents must send it (read_spec returns it);
+      // for user/system callers a missing base stays unknown (stale unless forced). It is
+      // never filled in from the checkout here — that would hide concurrent spec changes.
+      if (f.base === undefined && actor === 'agent') {
+        throw new ServiceError(`spec/${f.path} needs a base (the hash read_spec returned, or "absent").`, 'invalid', 400);
+      }
+      const pf: ProposedFile = { path: f.path, content: f.content };
+      if (f.base !== undefined) pf.base = f.base;
+      files.push(pf);
+    }
+
+    const id = this.repo.nextId('PROP');
+    let next: TransitionResult<RequestStatus> | null = null;
+    if (originTask === null) {
+      const taskStatuses = req.frontmatter.tasks.map((t) => this.repo.readTask(t)?.frontmatter.status).filter((s): s is TaskStatus => !!s);
+      next = transitionRequest(
+        { actor, request: req.frontmatter, taskStatuses, callerEntityId: caller.callerEntityId ?? null },
+        { type: 'propose', proposal: id },
+      );
+      if (!next.ok) throw new ServiceError(next.reason, next.code);
+    } else {
+      const t = this.getTask(originTask);
+      if (t.frontmatter.parent !== requestId) throw new ServiceError(`${originTask} does not belong to ${requestId}.`, 'invalid', 400);
+      if (req.frontmatter.status === 'cancelled') throw new ServiceError(`Request ${requestId} is cancelled.`, 'request_closed');
+    }
+
+    let doc: ProposalDoc;
+    try {
+      doc = newProposal({ id, request: requestId, originTask, title, summary: input.summary, rationale: input.rationale ?? '', files, baseCommit: input.baseCommit });
+    } catch (e) {
+      if (e instanceof ModelError) throw new ServiceError(e.message, 'invalid', 400);
+      throw e;
+    }
+    this.repo.writeProposal(doc);
+    if (next?.ok) {
+      req.frontmatter.status = next.to;
+      req.frontmatter.proposal = id;
+      req.frontmatter.updated = doc.frontmatter.created;
+      this.repo.writeRequest(req);
+    }
+    this.changed([id, requestId], `propose ${id} ${title}`);
+    this.raiseNeedsYou(requestId, originTask === null ? 'approve' : 'proposal', ProjectService.proposalFlagDetail(doc.frontmatter), id);
+    return doc;
+  }
+
+  /**
+   * Reject a proposal (m3-contracts §2): planning proposal → request `reject_proposal` (D-10 side
+   * effects); drift proposal → the reason goes to the origin task's conversation.
+   */
+  rejectProposal(actor: Actor, id: EntityId, reason: string): ProposalDoc {
+    this.assertWritable();
+    const p = this.getProposal(id);
+    const why = (reason ?? '').trim();
+    if (!why) throw new ServiceError('Rejecting a proposal needs a reason.', 'invalid', 400);
+    const pr = transitionProposal({ actor, proposal: p.frontmatter }, { type: 'reject', reason: why });
+    if (!pr.ok) throw new ServiceError(pr.reason, pr.code);
+    const rid = p.frontmatter.request;
+    const req = this.getRequest(rid);
+    const planning = p.frontmatter.origin_task === null;
+    const fireRequest = planning && req.frontmatter.status === 'proposed' && req.frontmatter.proposal === id;
+    if (fireRequest) {
+      // R2-7: every transition is evaluated before anything is written.
+      const taskStatuses = req.frontmatter.tasks.map((t) => this.repo.readTask(t)?.frontmatter.status).filter((s): s is TaskStatus => !!s);
+      const rr = transitionRequest({ actor, request: req.frontmatter, taskStatuses }, { type: 'reject_proposal', reason: why });
+      if (!rr.ok) throw new ServiceError(`${rid}: ${rr.reason}`, rr.code);
+      const done = this.requestEvent(actor, rid, { type: 'reject_proposal', reason: why }, { internal: true });
+      if (!done.ok) throw new ServiceError(`${rid}: ${done.reason}`, done.code);
+    }
+    p.frontmatter.status = pr.to;
+    p.frontmatter.rejection_reason = why;
+    p.frontmatter.updated = new Date().toISOString();
+    this.repo.writeProposal(p);
+    if (!planning && p.frontmatter.origin_task) {
+      this.appendMessage({
+        entityId: p.frontmatter.origin_task,
+        role: 'system',
+        kind: 'text',
+        content: { text: `Spec proposal ${id} (${p.frontmatter.title}) was rejected: ${why}` },
+      });
+    }
+    this.changed([id, rid], `reject ${id}`);
+    this.clearProposalFlags(p);
+    return p;
+  }
+
+  /** R3-9: clear the flags of one proposal (and, for a planning proposal, the request's approve flag). */
+  private clearProposalFlags(p: ProposalDoc): void {
+    const rid = p.frontmatter.request;
+    let n = this.store.clearNeedsYouKeyed(this.id, rid, p.frontmatter.id);
+    if (p.frontmatter.origin_task === null) n += this.store.clearNeedsYou(this.id, rid, 'approve');
+    if (n > 0) {
+      this.bus.emit({ type: 'needs_you', projectId: this.id, entityId: rid, reason: null, detail: '', count: this.needsYouCount() });
+      this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [rid] });
+    }
+  }
+
+  /** Paths of a proposal that changed since its author saw them (R3-4); unknown bases count. */
+  staleFiles(p: ProposalDoc): string[] {
+    const out: string[] = [];
+    for (const f of p.files) {
+      let current: string | null;
+      try {
+        current = readSpecFile(this.repo.paths.spec, f.path);
+      } catch {
+        out.push(f.path);
+        continue;
+      }
+      if (f.base === undefined || f.base !== baseMarker(current)) out.push(f.path);
+    }
+    return out;
+  }
+
+  /**
+   * Evaluate an accept without writing (R2-7, R3-1): every transition, path safety (R3-8) and
+   * staleness (R3-4). `force` lists the stale paths the user saw and accepted anyway (R7): the
+   * accept is refused unless every currently stale path is in it.
+   */
+  private evaluateAccept(actor: Actor, id: EntityId, force: readonly string[]) {
+    const p = this.getProposal(id);
+    const pr = transitionProposal({ actor, proposal: p.frontmatter }, { type: 'accept' });
+    if (!pr.ok) throw new ServiceError(`${id}: ${pr.reason}`, pr.code);
+    const req = this.getRequest(p.frontmatter.request);
+    const planning = p.frontmatter.origin_task === null;
+    const drafts: TaskDoc[] = [];
+    let requestTo: RequestStatus | null = null;
+    if (planning) {
+      if (req.frontmatter.proposal !== id) {
+        throw new ServiceError(`${id} is not the current planning proposal of ${req.frontmatter.id}.`, 'invalid_transition');
+      }
+      const tasks = req.frontmatter.tasks.map((t) => this.repo.readTask(t)).filter((t): t is TaskDoc => !!t);
+      const rr = transitionRequest(
+        { actor, request: req.frontmatter, taskStatuses: tasks.map((t) => t.frontmatter.status) },
+        { type: 'accept_proposal' },
+      );
+      if (!rr.ok) throw new ServiceError(`${req.frontmatter.id}: ${rr.reason}`, rr.code);
+      requestTo = rr.to;
+      for (const t of tasks) {
+        if (t.frontmatter.status !== 'draft') continue;
+        const tr = transitionTask(this.taskContext('system', t.frontmatter), { type: 'approve' });
+        if (!tr.ok) throw new ServiceError(`${t.frontmatter.id}: ${tr.reason}`, tr.code);
+        drafts.push(t);
+      }
+    }
+    const files: { path: string; content: string | null; current: string | null }[] = [];
+    const stale: string[] = [];
+    for (const f of p.files) {
+      const current = this.checkProposedPath(f.path);
+      if (f.base === undefined || f.base !== baseMarker(current)) stale.push(f.path);
+      files.push({ path: f.path, content: f.content, current });
+    }
+    const unconfirmed = stale.filter((s) => !force.includes(s));
+    if (unconfirmed.length) {
+      throw new ServiceError(
+        `The spec changed since ${id} was written: ${stale.map((s) => `spec/${s}`).join(', ')}. Review it again, or accept anyway.`,
+        'proposal_stale',
+        409,
+        { paths: stale },
+      );
+    }
+    return { proposal: p, request: req, planning, requestTo, drafts, files, accepted: pr.to };
+  }
+
+  /** True while an accept is between its pre-check and its result (R3-1); the orchestrator waits. */
+  get busy(): boolean {
+    return this.accepting || this.acceptInFlight;
+  }
+
+  /**
+   * Accept a proposal (m3-contracts §2 as amended by R3-1, R3-2, R3-4, R3-6, R3-7, R3-12).
+   * An async coordinator: advisory pre-check → flush board commits (outside git.serial) →
+   * in git.serial: async reads, one synchronous apply, git add/commit. Rolls back on failure.
+   * `force`: the stale paths the user confirmed (R7).
+   */
+  async acceptProposal(actor: Actor, id: EntityId, opts: { force?: readonly string[] } = {}): Promise<{ commit: string | null }> {
+    if (this.busy) throw new BusyError();
+    const force = Array.isArray(opts.force) ? opts.force.filter((x): x is string => typeof x === 'string') : [];
+    this.accepting = true;
+    try {
+      // (a) advisory pre-check: fail fast without touching git
+      this.assertOnBase();
+      this.evaluateAccept(actor, id, force);
+      const isGit = this.gitDir !== null;
+      // (b) flush pending board commits OUTSIDE git.serial (the committer queues itself)
+      if (isGit) await this.committer.flush();
+      // (c) one serialized unit: async reads, synchronous apply, commit
+      const unit = async (): Promise<{ commit: string | null; proposal: ProposalDoc }> => {
+        this.acceptInFlight = true;
+        try {
+          let headBefore: string | null = null;
+          if (isGit) {
+            const prefix = (await git.out(this.root, ['rev-parse', '--show-prefix'])).replace(/\\/g, '/');
+            const st = await git.read(this.root, ['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', 'spec/']);
+            if (st.code !== 0) throw new ServiceError(`git status failed: ${st.stderr.trim()}`, 'git_failed', 500);
+            const dirty = dirtySpecPaths(st.stdout, prefix);
+            if (dirty.length) {
+              throw new ServiceError(
+                `spec/ has uncommitted changes (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}). Commit or discard them first.`,
+                'spec_dirty',
+                409,
+                { paths: dirty },
+              );
+            }
+            const h = await git.read(this.root, ['rev-parse', '-q', '--verify', 'HEAD']);
+            headBefore = h.code === 0 && COMMIT_ID_RE.test(h.stdout.trim()) ? h.stdout.trim() : null;
+          }
+          // ---- the single synchronous apply (authoritative checks + every write) ----
+          const applied = this.applyAcceptedProposal(actor, id, force, headBefore);
+          if (!isGit) {
+            this.store.deletePendingOp(applied.opId);
+            return { commit: null, proposal: applied.proposal };
+          }
+          const sha = await this.commitAccept(applied.opId, applied.snapshot);
+          return { commit: sha, proposal: applied.proposal };
+        } finally {
+          this.acceptInFlight = false;
+        }
+      };
+      const res = isGit ? await git.serial(this.root, unit) : await unit();
+      this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [id, res.proposal.frontmatter.request] });
+      this.clearProposalFlags(res.proposal);
+      return { commit: res.commit };
+    } finally {
+      this.accepting = false;
+      // R2: whatever the outcome, work that hit the latch is retried and the queue re-pumped.
+      try {
+        this.retryDeferred();
+      } catch (e) {
+        process.stderr.write(`specboard: retrying deferred work failed: ${e instanceof Error ? e.message : String(e)}\n`);
+      }
+      this.hooks.onBackOnBase?.(this.id);
+    }
+  }
+
+  /**
+   * git add + commit of an applied accept (R3-2, R8, R10). Rolls back and throws on any
+   * failure unless the commit demonstrably landed. Returns the commit sha.
+   */
+  private async commitAccept(opId: number, snapshot: AcceptSnapshot): Promise<string> {
+    const timeoutMs = Math.max(1, Number(this.store.getSettings().accept_commit_timeout_s) || 60) * 1000;
+    const fail = async (message: string, timedOut = false): Promise<never> => {
+      // A commit that landed despite an error (e.g. a slow post-commit hook) stands.
+      const landed = await this.acceptCommitLanded(snapshot);
+      if (landed) throw new LandedSignal();
+      if (timedOut) {
+        // Our killed git may have left its lock behind; nobody else can hold it inside git.serial.
+        if (this.gitDir) fs.rmSync(path.join(this.gitDir, 'index.lock'), { force: true });
+      }
+      await this.rollbackAccept(snapshot);
+      this.store.deletePendingOp(opId);
+      throw new ServiceError(`Committing ${snapshot.proposal} failed; nothing was changed. ${message}`, 'git_failed', 500);
+    };
+    try {
+      const add = await git.run(this.root, ['--literal-pathspecs', 'add', '-A', '--', ...snapshot.paths], timeoutMs);
+      if (add.code !== 0) await fail(add.stderr.trim() || add.stdout.trim() || 'git add failed', add.timedOut);
+      // R8: HEAD may have moved while we waited; never commit onto another branch.
+      const st = this.repoState();
+      if (st.state === 'off_base' || st.state === 'mid_op') {
+        await this.rollbackAccept(snapshot);
+        this.store.deletePendingOp(opId);
+        throw new RepoStateError(st, this.config().base_branch);
+      }
+      const c = await git.run(
+        this.root,
+        [
+          '-c',
+          'commit.gpgsign=false',
+          '--literal-pathspecs',
+          'commit',
+          '--no-verify',
+          '-q',
+          '-m',
+          snapshot.message,
+          '-m',
+          `${PROPOSAL_TRAILER}: ${snapshot.proposal}`,
+          '--',
+          ...snapshot.paths,
+        ],
+        timeoutMs,
+      );
+      if (c.code !== 0) await fail(c.stderr.trim() || c.stdout.trim() || 'git commit failed', c.timedOut);
+    } catch (e) {
+      if (!(e instanceof LandedSignal)) throw e;
+    }
+    const head = (await git.read(this.root, ['rev-parse', 'HEAD'])).stdout.trim();
+    // R10: record the sha before dropping the op, so recovery can tell the commit landed.
+    if (COMMIT_ID_RE.test(head)) this.store.updatePendingOp(opId, { ...snapshot, commit: head });
+    this.store.deletePendingOp(opId);
+    return head;
+  }
+
+  /**
+   * Did the accept described by `s` commit? true/false, or null when git could not tell (R5).
+   * Matches the recorded sha, else the `Specboard-Proposal:` trailer after `headBefore`.
+   */
+  private async acceptCommitLanded(s: AcceptSnapshot): Promise<boolean | null> {
+    if (!this.gitDir) return false;
+    if (s.commit && COMMIT_ID_RE.test(s.commit)) {
+      const r = await git.read(this.root, ['merge-base', '--is-ancestor', s.commit, 'HEAD']);
+      if (r.code === 0) return true;
+      if (r.code !== 1) return null;
+    }
+    const range = s.headBefore && COMMIT_ID_RE.test(s.headBefore) ? [`${s.headBefore}..HEAD`] : ['-n', '500', 'HEAD'];
+    const log = await git.read(this.root, ['log', '--format=%H', '--fixed-strings', `--grep=${PROPOSAL_TRAILER}: ${s.proposal}`, ...range]);
+    if (log.code !== 0) return null;
+    return log.stdout.trim().length > 0;
+  }
+
+  /**
+   * R3-1 (c): re-read every document, re-run the guard and every transition, then write spec
+   * files, index, changelog and board documents with no await in between. Records the pre-write
+   * snapshot (and the hash of everything written) in pending_ops (R3-2, R5); restores it itself
+   * if a write throws.
+   */
+  private applyAcceptedProposal(actor: Actor, id: EntityId, force: readonly string[], headBefore: string | null) {
+    this.assertOnBase();
+    const plan = this.evaluateAccept(actor, id, force);
+    const { proposal: p, request: req } = plan;
+    const specDir = this.repo.paths.spec;
+    const ts = new Date().toISOString();
+    const cfg = this.config();
+    const commitBoard = this.gitDir !== null && cfg.board_autocommit;
+    const safe = (rel: string): string => {
+      try {
+        return safeSpecTarget(specDir, rel);
+      } catch (e) {
+        if (e instanceof SpecPathError) throw new ServiceError(e.message, 'unsafe_path', 409);
+        throw e;
+      }
+    };
+
+    // ---- compute every new content first ----
+    const writes: { abs: string; rel: string; content: string | null }[] = [];
+    const created: { path: string; content: string }[] = [];
+    const deleted: string[] = [];
+    const changes: { path: string; change: 'added' | 'changed' | 'deleted' }[] = [];
+    for (const f of plan.files) {
+      const abs = safe(f.path);
+      if (f.content === null) {
+        if (f.current === null) continue;
+        writes.push({ abs, rel: `spec/${f.path}`, content: null });
+        deleted.push(f.path);
+        changes.push({ path: f.path, change: 'deleted' });
+      } else {
+        writes.push({ abs, rel: `spec/${f.path}`, content: toLf(f.content) });
+        if (f.current === null) created.push({ path: f.path, content: f.content });
+        changes.push({ path: f.path, change: f.current === null ? 'added' : 'changed' });
+      }
+    }
+    // R3: index.md and changelog.md go through the same realpath/symlink checks.
+    const indexAbs = safe('index.md');
+    const indexNow = readSpecFile(specDir, 'index.md');
+    if (indexNow !== null && (created.length || deleted.length)) {
+      let text = indexNow;
+      for (const c of created) text = addIndexEntry(text, c.path, specPurpose(c.content, p.summary));
+      for (const d of deleted) {
+        const r = removeIndexEntry(text, d);
+        text = r.text;
+        if (!r.removed && indexLists(text, d)) {
+          process.stderr.write(`specboard: spec/index.md still lists spec/${d} (not in the generated format); left as is\n`);
+        }
+      }
+      if (text !== indexNow) writes.push({ abs: indexAbs, rel: 'spec/index.md', content: text });
+    }
+    const changelogAbs = safe('changelog.md');
+    const changelogNow = readSpecFile(specDir, 'changelog.md');
+    writes.push({
+      abs: changelogAbs,
+      rel: 'spec/changelog.md',
+      content: insertChangelogEntry(changelogNow ?? '# Spec changelog\n', {
+        date: localDate(),
+        proposalId: id,
+        title: p.frontmatter.title,
+        requestId: req.frontmatter.id,
+        requestTitle: req.frontmatter.title,
+        files: changes,
+      }),
+    });
+
+    // board documents (serialized up front so the snapshot can record what is written)
+    const boardDocs: { abs: string; rel: string; content: string }[] = [];
+    const propFile = this.repo.findFile(id)!;
+    p.frontmatter.status = plan.accepted;
+    p.frontmatter.updated = ts;
+    boardDocs.push({ abs: propFile.absPath, rel: propFile.relPath, content: serializeProposal(p) });
+    if (plan.planning && plan.requestTo) {
+      const reqFile = this.repo.findFile(req.frontmatter.id)!;
+      req.frontmatter.status = plan.requestTo;
+      req.frontmatter.updated = ts;
+      boardDocs.push({ abs: reqFile.absPath, rel: reqFile.relPath, content: serializeRequest(req) });
+      for (const t of plan.drafts) {
+        const tf = this.repo.findFile(t.frontmatter.id)!;
+        t.frontmatter.status = 'planned';
+        t.frontmatter.updated = ts;
+        boardDocs.push({ abs: tf.absPath, rel: tf.relPath, content: serializeTask(t) });
+      }
+    }
+    for (const b of boardDocs) {
+      if (fs.lstatSync(b.abs).isSymbolicLink()) throw new ServiceError(`${b.rel} is a symbolic link.`, 'unsafe_path', 409);
+    }
+
+    // ---- snapshot (R3-2, R5) ----
+    const dirs: string[] = [];
+    for (const w of writes) {
+      if (w.content === null) continue;
+      let d = path.dirname(w.abs);
+      const missing: string[] = [];
+      while (!fs.existsSync(d)) {
+        missing.push(d);
+        d = path.dirname(d);
+      }
+      for (const m of missing) if (!dirs.includes(m)) dirs.push(m);
+    }
+    dirs.sort((a, b) => b.length - a.length);
+    const snapshot: AcceptSnapshot = {
+      files: [
+        ...writes.map((w) => ({ abs: w.abs, content: readOrNull(w.abs), written: w.content === null ? null : contentHash(w.content) })),
+        ...boardDocs.map((b) => ({ abs: b.abs, content: readOrNull(b.abs), written: contentHash(b.content) })),
+      ],
+      dirs,
+      headBefore,
+      proposal: id,
+      message: proposalCommitMessage(p.frontmatter),
+      paths: [...writes.map((w) => w.rel), ...(commitBoard ? boardDocs.map((b) => b.rel) : [])],
+    };
+    const opId = this.store.addPendingOp(this.id, 'accept', id, snapshot);
+
+    // ---- write (no await from here to the end) ----
+    try {
+      for (const w of writes) {
+        if (w.content === null) fs.rmSync(w.abs, { force: true });
+        else {
+          fs.mkdirSync(path.dirname(w.abs), { recursive: true });
+          fs.writeFileSync(w.abs, w.content, 'utf8');
+        }
+      }
+      for (const b of boardDocs) writeTextFile(b.abs, b.content);
+    } catch (e) {
+      this.restoreSnapshot(snapshot);
+      this.store.deletePendingOp(opId);
+      throw e;
+    }
+    return { opId, snapshot, proposal: p };
+  }
+
+  /** Undo an accept that failed after writing (R3-2): unstage, restore files, remove new dirs. */
+  private async rollbackAccept(s: AcceptSnapshot): Promise<void> {
+    if (this.gitDir && s.paths.length) {
+      await git.read(this.root, ['--literal-pathspecs', 'reset', '-q', '--', ...s.paths]).catch(() => undefined);
+    }
+    this.restoreSnapshot(s);
+  }
+
+  /**
+   * Restore a snapshot (R3-2, R3, R5). A file is restored only while it still holds what the
+   * accept wrote (hash match; for deletions: still absent), never through a symlink and never
+   * outside the checkout. Created directories are removed when empty.
+   */
+  private restoreSnapshot(s: AcceptSnapshot): void {
+    const rootReal = fs.realpathSync.native(this.root);
+    const specDir = this.repo.paths.spec;
+    for (const f of s.files) {
+      try {
+        const relToSpec = path.relative(specDir, f.abs);
+        const inSpec = !relToSpec.startsWith('..') && !path.isAbsolute(relToSpec) && !/^_proposals[\\/]/i.test(relToSpec);
+        if (inSpec) {
+          safeSpecTarget(specDir, relToSpec.split(path.sep).join('/'));
+        } else {
+          let st: fs.Stats | null = null;
+          try {
+            st = fs.lstatSync(f.abs);
+          } catch {
+            st = null;
+          }
+          if (st?.isSymbolicLink()) throw new Error('is a symbolic link');
+          const parentReal = fs.realpathSync.native(path.dirname(f.abs));
+          const rel = path.relative(rootReal.toLowerCase(), parentReal.toLowerCase());
+          if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('is outside the project');
+        }
+        const now = readOrNull(f.abs);
+        const untouched = f.written === undefined ? true : f.written === null ? now === null : now !== null && contentHash(now) === f.written;
+        if (!untouched) {
+          process.stderr.write(`specboard: ${f.abs} changed after the interrupted accept; left as is\n`);
+          continue;
+        }
+        if (f.content === null) fs.rmSync(f.abs, { force: true });
+        else {
+          fs.mkdirSync(path.dirname(f.abs), { recursive: true });
+          fs.writeFileSync(f.abs, f.content, 'utf8');
+        }
+      } catch (e) {
+        process.stderr.write(`specboard: could not restore ${f.abs}: ${e instanceof Error ? e.message : String(e)}\n`);
+      }
+    }
+    for (const d of s.dirs) {
+      try {
+        fs.rmdirSync(d);
+      } catch {
+        /* not empty or already gone */
+      }
+    }
+  }
+
+  /**
+   * Startup recovery (R3-2, R5): an accept recorded in pending_ops whose commit is not in
+   * history is rolled back from its snapshot. Ops are kept (and retried at the next start)
+   * while the checkout is off base or when git can't tell whether the commit landed.
+   */
+  async recoverPendingOps(): Promise<number> {
+    const ops = this.store.pendingOps(this.id);
+    if (!ops.length) return 0;
+    const st = this.repoState().state;
+    if (st === 'off_base' || st === 'mid_op') {
+      process.stderr.write(`specboard: ${ops.length} interrupted accept(s) in ${this.root} wait until the checkout is back on its base branch\n`);
+      return 0;
+    }
+    let restored = 0;
+    for (const op of ops) {
+      const s = op.snapshot as AcceptSnapshot;
+      const committed = await this.acceptCommitLanded(s);
+      if (committed === null) {
+        process.stderr.write(`specboard: could not tell whether the accept of ${op.proposal} was committed; kept for the next start\n`);
+        continue;
+      }
+      if (!committed) {
+        await this.rollbackAccept(s);
+        restored++;
+        process.stderr.write(`specboard: rolled back an interrupted accept of ${op.proposal} in ${this.root}\n`);
+      }
+      this.store.deletePendingOp(op.id);
+    }
+    if (restored) this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [] });
+    return restored;
+  }
+
   // ------------------------------------------------------------------ runtime (DB only)
 
   appendMessage(m: {
@@ -731,14 +1478,35 @@ export class ProjectService {
     this.bus.emit({ type: 'status_line', projectId: this.id, entityId, text: t });
   }
 
-  raiseNeedsYou(entityId: string, reason: NeedsYouReason, detail = ''): void {
-    this.store.raiseNeedsYou(this.id, entityId, reason, detail);
+  /** key (R3-9): one flag per key, carried as the "<key>: " detail prefix (proposal flags). */
+  raiseNeedsYou(entityId: string, reason: NeedsYouReason, detail = '', key?: string): void {
+    this.store.raiseNeedsYou(this.id, entityId, reason, detail, key);
     this.bus.emit({ type: 'needs_you', projectId: this.id, entityId, reason, detail, count: this.needsYouCount() });
     this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [entityId] });
   }
 
   clearNeedsYou(entityId: string, reason?: NeedsYouReason): number {
     const n = this.store.clearNeedsYou(this.id, entityId, reason);
+    if (n > 0) {
+      this.bus.emit({ type: 'needs_you', projectId: this.id, entityId, reason: null, detail: '', count: this.needsYouCount() });
+      this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [entityId] });
+    }
+    return this.needsYouCount();
+  }
+
+  /** R11: clear an entity's flags except proposal flags ("PROP-nnn: …"), e.g. when its card is opened. */
+  clearNeedsYouUnkeyed(entityId: string): number {
+    const n = this.store.clearNeedsYouUnkeyed(this.id, entityId);
+    if (n > 0) {
+      this.bus.emit({ type: 'needs_you', projectId: this.id, entityId, reason: null, detail: '', count: this.needsYouCount() });
+      this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [entityId] });
+    }
+    return this.needsYouCount();
+  }
+
+  /** R3-9: clear one proposal's flag on `entityId` (detail prefix "<key>:"). */
+  clearNeedsYouKeyed(entityId: string, key: string): number {
+    const n = this.store.clearNeedsYouKeyed(this.id, entityId, key);
     if (n > 0) {
       this.bus.emit({ type: 'needs_you', projectId: this.id, entityId, reason: null, detail: '', count: this.needsYouCount() });
       this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [entityId] });
@@ -754,4 +1522,27 @@ export class ProjectService {
   rel(abs: string): string {
     return path.relative(this.root, abs).replace(/\\/g, '/');
   }
+}
+
+/**
+ * Paths under spec/ (outside spec/_proposals/) reported by git status --porcelain=v1 -z (R3-12).
+ * prefix is git rev-parse --show-prefix (porcelain paths are repo-root relative).
+ */
+export function dirtySpecPaths(z: string, prefix: string): string[] {
+  const parts = z.split('\0');
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i]!;
+    if (e.length < 4) continue;
+    const xy = e.slice(0, 2);
+    const paths = [e.slice(3)];
+    if (xy[0] === 'R' || xy[0] === 'C') paths.push(parts[++i] ?? '');
+    for (const q of paths) {
+      const rel = prefix && q.startsWith(prefix) ? q.slice(prefix.length) : q;
+      const low = rel.toLowerCase();
+      if (!low.startsWith('spec/') || low.startsWith('spec/_proposals/')) continue;
+      out.push(rel);
+    }
+  }
+  return [...new Set(out)];
 }

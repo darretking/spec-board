@@ -3,14 +3,20 @@ import type { BoardSnapshot, ProjectSummary, RequestView, TaskView } from '../..
 import type { MessageView, Settings, TurnRow } from '../../src/db/store';
 import type { SeqEvent } from '../../src/server/events';
 import type { ReviewStage } from '../../src/model/types';
+import type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView } from '../../src/core/spec-reads';
+import type { ChangelogEntry } from '../../src/core/spec-files';
 
 export type { BoardSnapshot, ProjectSummary, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
+export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
+export type ProposalStatusFilter = 'pending' | 'accepted' | 'rejected' | 'superseded' | 'all';
 
 export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
     readonly code?: string,
+    /** the full error body (e.g. paths for proposal_stale) */
+    readonly data?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -25,7 +31,7 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   });
   if (r.status === 204) return undefined as T;
   const data = (await r.json().catch(() => ({}))) as { error?: string; code?: string };
-  if (!r.ok) throw new ApiError(data.error ?? `Request failed (${r.status})`, r.status, data.code);
+  if (!r.ok) throw new ApiError(data.error ?? `Request failed (${r.status})`, r.status, data.code, data as Record<string, unknown>);
   return data as T;
 }
 
@@ -58,7 +64,14 @@ export const api = {
     call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/tasks/${tid}/messages`, { text }),
   messages: (pid: string, eid: string) => call<MessageView[]>('GET', `/api/projects/${pid}/entities/${eid}/messages`),
   turns: (pid: string, eid: string) => call<TurnRow[]>('GET', `/api/projects/${pid}/entities/${eid}/turns`),
-  clearNeedsYou: (pid: string, eid: string) => call<{ count: number }>('POST', `/api/projects/${pid}/needs-you/${eid}/clear`, {}),
+  clearNeedsYou: (pid: string, eid: string, key?: string) => call<{ count: number }>('POST', `/api/projects/${pid}/needs-you/${eid}/clear`, key ? { key } : {}),
+  specTree: (pid: string) => call<{ files: SpecFileInfo[] }>('GET', `/api/projects/${pid}/spec/tree`),
+  specFile: (pid: string, path: string) => call<SpecFileView>('GET', `/api/projects/${pid}/spec/file?path=${encodeURIComponent(path)}`),
+  proposals: (pid: string, status: ProposalStatusFilter) => call<ProposalSummary[]>('GET', `/api/projects/${pid}/proposals?status=${status}`),
+  proposal: (pid: string, id: string) => call<ProposalDetail>('GET', `/api/projects/${pid}/proposals/${id}`),
+  acceptProposal: (pid: string, id: string, force: string[] = []) => call<{ ok: true; commit: string | null }>('POST', `/api/projects/${pid}/proposals/${id}/accept`, { force }),
+  rejectProposal: (pid: string, id: string, reason: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/proposals/${id}/reject`, { reason }),
+  changelog: (pid: string) => call<{ entries: ChangelogEntry[] }>('GET', `/api/projects/${pid}/changelog`),
   settings: () => call<Settings>('GET', '/api/settings'),
   patchSettings: (patch: Partial<Settings>) => call<Settings>('PATCH', '/api/settings', patch),
 };

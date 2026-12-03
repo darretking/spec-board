@@ -12,6 +12,7 @@ import { RepoStateError, ServiceError, type ProjectService } from '../core/proje
 import type { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../model/types.js';
 import { ModelError } from '../model/errors.js';
+import { changelog, listProposals, proposalDetail, specFile, specTree } from '../core/spec-reads.js';
 
 export const VERSION = '0.1.0';
 
@@ -120,7 +121,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof RepoStateError) return reply.code(409).send({ error: err.message, code: err.code });
-    if (err instanceof ServiceError) return reply.code(err.status).send({ error: err.message, code: err.code });
+    if (err instanceof ServiceError) return reply.code(err.status).send({ ...(err.extra ?? {}), error: err.message, code: err.code });
     if (err instanceof ModelError) return reply.code(422).send({ error: err.message, code: 'model_error' });
     const e = err as { statusCode?: number; message?: string };
     if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.message, code: 'bad_request' });
@@ -183,7 +184,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const p = svc(req.params.pid);
     const r = p.requestEvent('user', req.params.rid, ev);
     if (!r.ok) return reply.code(409).send({ error: r.reason, code: r.code });
-    p.clearNeedsYou(req.params.rid);
+    p.clearNeedsYouUnkeyed(req.params.rid);
     return { ok: true, request: p.snapshot().requests.find((x) => x.id === req.params.rid) };
   });
 
@@ -288,9 +289,39 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return store.turnsForEntity(req.params.pid, req.params.eid);
   });
 
-  app.post<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/needs-you/:eid/clear', async (req) => {
-    return { count: svc(req.params.pid).clearNeedsYou(req.params.eid) };
+  app.post<{ Params: { pid: string; eid: string }; Body: { key?: string } }>('/api/projects/:pid/needs-you/:eid/clear', async (req) => {
+    const p = svc(req.params.pid);
+    const key = req.body?.key;
+    // R3-9: opening one proposal clears only that proposal's flag.
+    if (typeof key === 'string' && /^PROP-\d{3,}$/.test(key)) return { count: p.clearNeedsYouKeyed(req.params.eid, key) };
+    // R11: opening a card never clears proposal flags; only the proposal dock (keyed) does.
+    return { count: p.clearNeedsYouUnkeyed(req.params.eid) };
   });
+
+  // ---------------------------------------------------------------- spec + proposals (M3)
+  type PP = { pid: string; id: string };
+  app.get<{ Params: P }>('/api/projects/:pid/spec/tree', async (req) => specTree(svc(req.params.pid)));
+  app.get<{ Params: P; Querystring: { path?: string } }>('/api/projects/:pid/spec/file', async (req) => specFile(svc(req.params.pid), req.query?.path));
+  app.get<{ Params: P; Querystring: { status?: string } }>('/api/projects/:pid/proposals', async (req) =>
+    listProposals(svc(req.params.pid), req.query?.status ?? 'pending'),
+  );
+  app.get<{ Params: PP }>('/api/projects/:pid/proposals/:id', async (req) => proposalDetail(svc(req.params.pid), req.params.id));
+  app.post<{ Params: PP; Body: { force?: unknown } }>('/api/projects/:pid/proposals/:id/accept', async (req) => {
+    // R7: force = the stale paths the user was shown and confirmed
+    const f = req.body?.force;
+    if (f !== undefined && !(Array.isArray(f) && f.every((x) => typeof x === 'string'))) {
+      throw new ServiceError('force must be a list of spec paths.', 'invalid', 400);
+    }
+    const r = await svc(req.params.pid).acceptProposal('user', req.params.id, { force: (f as string[] | undefined) ?? [] });
+    return { ok: true, commit: r.commit };
+  });
+  app.post<{ Params: PP; Body: { reason?: string } }>('/api/projects/:pid/proposals/:id/reject', async (req) => {
+    const reason = req.body?.reason;
+    if (typeof reason !== 'string' || !reason.trim()) throw new ServiceError('A reason is required.', 'invalid', 400);
+    svc(req.params.pid).rejectProposal('user', req.params.id, reason);
+    return { ok: true };
+  });
+  app.get<{ Params: P }>('/api/projects/:pid/changelog', async (req) => changelog(svc(req.params.pid)));
 
   app.get('/api/settings', async () => store.getSettings());
   app.patch<{ Body: Record<string, unknown> }>('/api/settings', async (req, reply) => {

@@ -102,6 +102,8 @@ export interface Settings {
   editor_command: string[];
   terminal_command: string[];
   notifications: boolean;
+  /** R10: the proposal-accept git commit is killed and rolled back after this many seconds */
+  accept_commit_timeout_s: number;
 }
 
 export function defaultSettings(): Settings {
@@ -111,6 +113,7 @@ export function defaultSettings(): Settings {
     editor_command: ['code', '{path}'],
     terminal_command: defaultTerminalArgv(),
     notifications: true,
+    accept_commit_timeout_s: 60,
   };
 }
 
@@ -136,6 +139,10 @@ export function validateSettingsPatch(patch: Record<string, unknown>): Partial<S
       case 'notifications':
         if (typeof v !== 'boolean') throw new Error('notifications must be a boolean');
         out.notifications = v;
+        break;
+      case 'accept_commit_timeout_s':
+        if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 3600) throw new Error('accept_commit_timeout_s must be 1–3600');
+        out.accept_commit_timeout_s = v as number;
         break;
       default:
         throw new Error(`unknown setting: ${k}`);
@@ -500,14 +507,54 @@ export class Store {
       }));
   }
 
-  // needs-you
-  raiseNeedsYou(projectId: string, entityId: string, reason: NeedsYouReason, detail = ''): NeedsYouItem {
-    const existing = this.db.get<{ id: number }>(
-      'SELECT id FROM needs_you WHERE project_id = ? AND entity_id = ? AND reason = ? AND cleared_at IS NULL',
+  // pending ops (R3-2)
+  addPendingOp(projectId: string, kind: string, proposal: string, snapshot: unknown): number {
+    return this.db.run(
+      'INSERT INTO pending_ops (project_id, kind, proposal, snapshot, created_at) VALUES (?, ?, ?, ?, ?)',
       projectId,
-      entityId,
-      reason,
-    );
+      kind,
+      proposal,
+      JSON.stringify(snapshot),
+      nowIso(),
+    ).lastInsertRowid;
+  }
+  updatePendingOp(id: number, snapshot: unknown): void {
+    this.db.run('UPDATE pending_ops SET snapshot = ? WHERE id = ?', JSON.stringify(snapshot), id);
+  }
+  deletePendingOp(id: number): void {
+    this.db.run('DELETE FROM pending_ops WHERE id = ?', id);
+  }
+  pendingOps(projectId: string): { id: number; kind: string; proposal: string; snapshot: unknown; createdAt: string }[] {
+    return this.db.all('SELECT * FROM pending_ops WHERE project_id = ? ORDER BY id', projectId).map((r) => ({
+      id: Number(r.id),
+      kind: r.kind as string,
+      proposal: r.proposal as string,
+      snapshot: JSON.parse(r.snapshot as string) as unknown,
+      createdAt: r.created_at as string,
+    }));
+  }
+
+  // needs-you
+  /**
+   * Raise (or refresh) a flag. One open flag per entity + reason; with `key` (R3-9: a proposal
+   * id carried as the "<key>: " detail prefix), one open flag per entity + reason + key.
+   */
+  raiseNeedsYou(projectId: string, entityId: string, reason: NeedsYouReason, detail = '', key?: string): NeedsYouItem {
+    const existing = key
+      ? this.db.get<{ id: number }>(
+          'SELECT id FROM needs_you WHERE project_id = ? AND entity_id = ? AND reason = ? AND cleared_at IS NULL AND substr(detail, 1, ?) = ?',
+          projectId,
+          entityId,
+          reason,
+          key.length + 1,
+          `${key}:`,
+        )
+      : this.db.get<{ id: number }>(
+          'SELECT id FROM needs_you WHERE project_id = ? AND entity_id = ? AND reason = ? AND cleared_at IS NULL',
+          projectId,
+          entityId,
+          reason,
+        );
     if (existing) {
       this.db.run('UPDATE needs_you SET detail = ? WHERE id = ?', detail, existing.id);
       return this.openNeedsYou(projectId).find((n) => n.id === existing.id)!;
@@ -533,6 +580,29 @@ export class Store {
       ).changes;
     return this.db.run('UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND cleared_at IS NULL', nowIso(), projectId, entityId)
       .changes;
+  }
+  /**
+   * Clear the open flags of `entityId` except proposal flags (detail "PROP-nnn: …", R3-9): those
+   * clear only when that proposal is opened, accepted or rejected.
+   */
+  clearNeedsYouUnkeyed(projectId: string, entityId: string): number {
+    return this.db.run(
+      "UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND cleared_at IS NULL AND NOT (detail GLOB 'PROP-[0-9][0-9][0-9]*:*')",
+      nowIso(),
+      projectId,
+      entityId,
+    ).changes;
+  }
+  /** R3-9: clear the open flags of `entityId` whose detail starts with "<key>:". */
+  clearNeedsYouKeyed(projectId: string, entityId: string, key: string): number {
+    return this.db.run(
+      'UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND cleared_at IS NULL AND substr(detail, 1, ?) = ?',
+      nowIso(),
+      projectId,
+      entityId,
+      key.length + 1,
+      `${key}:`,
+    ).changes;
   }
   openNeedsYou(projectId?: string): NeedsYouItem[] {
     const rows = projectId

@@ -7,6 +7,7 @@ import { parseFilesSection, proposalPathProblem, readProposalFrontmatter } from 
 import { BoardRepo, readTextFile } from '../model/repo.js';
 import { readRequestFrontmatter } from '../model/request.js';
 import { specPathProblem } from '../model/specpath.js';
+import { FRAGMENT_RE, headings, splitSpecRef } from '../model/slug.js';
 import { readTaskFrontmatter } from '../model/task.js';
 import type {
   EntityId,
@@ -211,6 +212,7 @@ function run(root: string, issues: Issues): void {
   );
   // Proposals: frontmatter first (so references still resolve), then the Files section (rule 6).
   const proposalFiles = new Map<string, string>(); // relPath -> Files section raw
+  const baseCommitWarnings: string[] = [];
   const proposals = loadDir<ProposalFrontmatter>(
     'PROP',
     repo.paths.proposals,
@@ -218,10 +220,16 @@ function run(root: string, issues: Issues): void {
       const doc = parseMarkdownDoc(text, p);
       const fm = readProposalFrontmatter(doc.data, p);
       proposalFiles.set(p, getSection(doc.sections, 'Files') ?? '');
+      const raw = (doc.data as Record<string, unknown> | null)?.base_commit;
+      if (raw !== undefined && raw !== null && fm.base_commit === null) {
+        baseCommitWarnings.push(p);
+      }
       return fm;
     },
     'proposal',
   );
+
+  for (const p of baseCommitWarnings) issues.warning(p, 'base_commit is not a commit id (7–64 hex characters); it is ignored');
 
   // ---- Rule 6: proposal file paths are safe ----
   for (const p of proposals) {
@@ -410,14 +418,35 @@ function run(root: string, issues: Issues): void {
   }
 
   // ---- spec_refs: spec paths (D-15) that point at existing spec files ----
+  // M3: an entry may carry a section fragment ("features/auth.md#rules", R3-13 slugs).
   const specFiles = new Set(listSpecFiles(repo.paths.spec));
+  const slugCache = new Map<string, Set<string>>();
+  const slugsOf = (rel: string): Set<string> => {
+    let s = slugCache.get(rel);
+    if (!s) {
+      let text = '';
+      try {
+        text = readTextFile(path.join(repo.paths.spec, ...rel.split('/')));
+      } catch {
+        /* unreadable: no sections */
+      }
+      s = new Set(headings(text).map((h) => h.slug));
+      slugCache.set(rel, s);
+    }
+    return s;
+  };
   for (const t of tasks) {
     for (const ref of t.fm.spec_refs) {
-      const problem = specPathProblem(ref);
+      const { path: refPath, fragment } = splitSpecRef(ref);
+      const problem = specPathProblem(refPath);
       if (problem !== null) {
         issues.error(t.path, `spec_refs entry "${ref}" is not a valid spec path: ${problem}`);
-      } else if (!specFiles.has(ref)) {
+      } else if (fragment !== null && !FRAGMENT_RE.test(fragment)) {
+        issues.error(t.path, `spec_refs entry "${ref}" has an invalid section fragment (expected a heading slug)`);
+      } else if (!specFiles.has(refPath)) {
         issues.warning(t.path, `spec_refs entry "${ref}" does not match a file in spec/`);
+      } else if (fragment !== null && !slugsOf(refPath).has(fragment)) {
+        issues.warning(t.path, `spec_refs entry "${ref}": spec/${refPath} has no heading with the slug "${fragment}"`);
       }
     }
   }

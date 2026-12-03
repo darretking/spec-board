@@ -2,19 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, ApiError, connectEvents, type BoardSnapshot, type MessageView, type ProjectSummary, type Settings, type TaskDefaultsInput } from './api';
 import { Board, type Filter, type Selection } from './Board';
 import { RequestDetail, TaskDetail } from './Dock';
+import { ProposalDock } from './Proposal';
+import { ChangelogView, ProposalsView, SpecView } from './SpecViews';
 import { maybeAskNotificationPermission, notify, setNeedsYouCount } from './needs-you';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
 const NAV: { id: View; label: string; milestone?: number }[] = [
   { id: 'board', label: 'Board' },
-  { id: 'spec', label: 'Spec', milestone: 3 },
-  { id: 'proposals', label: 'Proposals', milestone: 3 },
+  { id: 'spec', label: 'Spec' },
+  { id: 'proposals', label: 'Proposals' },
   { id: 'requests', label: 'Requests', milestone: 5 },
   { id: 'usage', label: 'Usage', milestone: 8 },
   { id: 'schedules', label: 'Schedules', milestone: 8 },
-  { id: 'changelog', label: 'Changelog', milestone: 3 },
+  { id: 'changelog', label: 'Changelog' },
   { id: 'settings', label: 'Settings' },
 ];
+
+/** R3-9: proposal flags carry the proposal id as their detail prefix ("PROP-007: …"). */
+export function flagProposal(detail: string): string | null {
+  return /^(PROP-\d{3,}):/.exec(detail)?.[1] ?? null;
+}
 
 const LAST_PROJECT = 'sb.project';
 const relTime = (iso: string, now: number) => {
@@ -30,6 +37,10 @@ export function App() {
   const [snap, setSnap] = useState<BoardSnapshot | null>(null);
   const [view, setView] = useState<View>('board');
   const [selected, setSelected] = useState<Selection>(null);
+  /** proposal open in the review dock (any view) */
+  const [proposalId, setProposalId] = useState<string | null>(null);
+  /** file (and section) the Spec view should show */
+  const [specTarget, setSpecTarget] = useState<{ path: string; section: string | null } | null>(null);
   const [filter, setFilter] = useState<Filter>({ kind: 'all' });
   const [dialog, setDialog] = useState<'new' | 'project' | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; error: boolean } | null>(null);
@@ -85,6 +96,8 @@ export function App() {
   useEffect(() => {
     setSnap(null);
     setSelected(null);
+    setProposalId(null);
+    setSpecTarget(null);
     setFilter({ kind: 'all' });
     setLiveMsgs([]);
     if (pid) {
@@ -119,7 +132,9 @@ export function App() {
         if (e.type === 'needs_you' && e.reason && notifyRef.current) {
           const s = snapRef.current;
           const title = s?.tasks.find((t) => t.id === e.entityId)?.title ?? s?.requests.find((r) => r.id === e.entityId)?.title ?? '';
-          notify(e.entityId, title, e.reason, e.detail, () => openEntity(e.entityId));
+          const entity = e.entityId;
+          const detail = e.detail;
+          notify(entity, title, e.reason, detail, () => openFlag(entity, detail));
         }
         refetch();
       },
@@ -151,12 +166,43 @@ export function App() {
   const openEntity = useCallback(
     (id: string) => {
       setView('board');
+      setProposalId(null);
       setSelected({ kind: id.startsWith('REQ-') ? 'request' : 'task', id });
       const p = pidRef.current;
       if (p && snapRef.current?.needsYou.some((n) => n.entityId === id)) void api.clearNeedsYou(p, id).catch(() => undefined);
     },
     [],
   );
+
+  /** Open the proposal review dock (stays in the current view; the board highlights its lane). */
+  const openProposal = useCallback((id: string) => {
+    setSelected(null);
+    setProposalId(id);
+    const p = pidRef.current;
+    const req = snapRef.current?.proposals.find((x) => x.id === id)?.request;
+    // R3-9: opening a proposal clears only that proposal's flag.
+    if (p && req && snapRef.current?.needsYou.some((n) => n.entityId === req && flagProposal(n.detail) === id)) {
+      void api.clearNeedsYou(p, req, id).catch(() => undefined);
+    }
+  }, []);
+
+  /** Open what a needs-you flag points at: a proposal's dock for proposal flags, else the card. */
+  const openFlag = useCallback(
+    (entityId: string, detail: string) => {
+      const prop = flagProposal(detail);
+      if (prop) {
+        setView('board');
+        openProposal(prop);
+      } else openEntity(entityId);
+    },
+    [openEntity, openProposal],
+  );
+
+  const openSpec = useCallback((path: string, section: string | null) => {
+    setSpecTarget({ path, section });
+    setSelected(null);
+    setView('spec');
+  }, []);
 
   // J opens the next card that needs me, in the order the flags were raised.
   useEffect(() => {
@@ -168,17 +214,20 @@ export function App() {
       const next = snapRef.current?.needsYou[0];
       if (next) {
         e.preventDefault();
-        openEntity(next.entityId);
+        openFlag(next.entityId, next.detail);
       } else toast('Nothing needs you right now.');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [openEntity, toast]);
+  }, [openFlag, toast]);
 
   const project = projects?.find((p) => p.id === pid) ?? null;
   const selTask = selected?.kind === 'task' ? snap?.tasks.find((t) => t.id === selected.id) : undefined;
   const selReq = selected?.kind === 'request' ? snap?.requests.find((r) => r.id === selected.id) : undefined;
   const pendingProposals = snap?.proposals.filter((p) => p.status === 'pending').length ?? 0;
+  const openProposalRequest = proposalId ? (snap?.proposals.find((p) => p.id === proposalId)?.request ?? null) : null;
+  /** changes on every board change and reconnect: views and the proposal dock refetch on it */
+  const refreshKey = `${snap?.generatedAt ?? ''}:${connGen}`;
   const agentInfo = agents ?? snap?.agents ?? null;
 
   const summary = useMemo(() => {
@@ -247,7 +296,11 @@ export function App() {
               <div class="grow" />
               <button
                 class={`pill-needs${needsCount ? '' : ' zero'}`}
-                onClick={() => (needsCount ? openEntity(snap!.needsYou[0]!.entityId) : toast('Nothing needs you right now.'))}
+                onClick={() => {
+                  const next = snap?.needsYou[0];
+                  if (next) openFlag(next.entityId, next.detail);
+                  else toast('Nothing needs you right now.');
+                }}
                 title="Open the next card that needs you (J)"
               >
                 {needsCount} need{needsCount === 1 ? 's' : ''} you
@@ -309,6 +362,8 @@ export function App() {
                     .then(() => toast(`${t.id}: ${ev.type === 'start' ? 'started' : 'stopped'}`))
                     .catch((e) => toast(e instanceof Error ? e.message : String(e), true))
                 }
+                onOpenProposal={openProposal}
+                highlightRequest={openProposalRequest}
               />
             ) : (
               <div class="placeholder">Loading board…</div>
@@ -316,6 +371,12 @@ export function App() {
           </>
         ) : view === 'settings' ? (
           <SettingsView toast={toast} />
+        ) : view === 'spec' && pid ? (
+          <SpecView pid={pid} refreshKey={refreshKey} target={specTarget} onOpenProposal={openProposal} onOpenTask={openEntity} toast={toast} />
+        ) : view === 'proposals' && pid ? (
+          <ProposalsView pid={pid} refreshKey={refreshKey} selected={proposalId} onOpen={openProposal} toast={toast} />
+        ) : view === 'changelog' && pid ? (
+          <ChangelogView pid={pid} refreshKey={refreshKey} toast={toast} />
         ) : (
           <>
             <div class="header">
@@ -327,10 +388,30 @@ export function App() {
       </main>
 
       {view === 'board' && snap && pid && selTask && (
-        <TaskDetail pid={pid} task={selTask} snap={snap} liveMessages={liveMsgs} reconnect={connGen} onClose={() => setSelected(null)} toast={toast} />
+        <TaskDetail
+          pid={pid}
+          task={selTask}
+          snap={snap}
+          liveMessages={liveMsgs}
+          reconnect={connGen}
+          onClose={() => setSelected(null)}
+          onOpenSpec={openSpec}
+          toast={toast}
+        />
       )}
       {view === 'board' && snap && pid && selReq && (
-        <RequestDetail pid={pid} request={selReq} snap={snap} onClose={() => setSelected(null)} onSelectTask={(id) => openEntity(id)} toast={toast} />
+        <RequestDetail
+          pid={pid}
+          request={selReq}
+          snap={snap}
+          onClose={() => setSelected(null)}
+          onSelectTask={(id) => openEntity(id)}
+          onOpenProposal={openProposal}
+          toast={toast}
+        />
+      )}
+      {pid && proposalId && view !== 'settings' && (
+        <ProposalDock pid={pid} id={proposalId} refreshKey={refreshKey} onClose={() => setProposalId(null)} toast={toast} />
       )}
 
       {dialog === 'new' && pid && (
