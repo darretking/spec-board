@@ -1,0 +1,572 @@
+// Typed accessors over the runtime DB.
+import { randomUUID } from 'node:crypto';
+import type { Db } from './db.js';
+import { defaultTerminalArgv } from '../util/spawn.js';
+
+const nowIso = () => new Date().toISOString();
+
+// ---------- types ----------
+
+export interface ProjectRow {
+  id: string;
+  name: string;
+  rootPath: string;
+  rootKey: string;
+  autoPickup: boolean;
+  createdAt: string;
+}
+
+export type SessionStatus = 'starting' | 'running' | 'idle' | 'interrupted' | 'ended' | 'error';
+export interface SessionRow {
+  id: string;
+  projectId: string;
+  entityId: string | null;
+  requestId: string | null;
+  origin: 'board' | 'adopted';
+  role: string;
+  claudeSessionId: string | null;
+  status: SessionStatus;
+  cwd: string;
+  mode: 'plan' | 'edit';
+  mcpToken: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TurnStatus = 'running' | 'done' | 'error' | 'interrupted' | 'undone';
+export interface TurnRow {
+  id: number;
+  sessionId: string;
+  claudeSessionId: string | null;
+  idx: number;
+  status: TurnStatus;
+  startedAt: string;
+  endedAt: string | null;
+  summary: string | null;
+  commitBefore: string | null;
+  commitAfter: string | null;
+  lastMessageId: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number | null;
+}
+
+export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
+export type MessageKind =
+  | 'text'
+  | 'tool'
+  | 'tool_result'
+  | 'plan'
+  | 'status'
+  | 'error'
+  | 'setup_log'
+  | 'question'
+  | 'answer';
+export interface MessageView {
+  id: number;
+  entityId: string;
+  sessionId: string | null;
+  turnId: number | null;
+  role: MessageRole;
+  kind: MessageKind;
+  content: unknown;
+  delivery: 'queued' | 'delivered' | null;
+  createdAt: string;
+}
+
+export type NeedsYouReason = 'approve' | 'plan' | 'question' | 'proposal' | 'review' | 'error';
+export interface NeedsYouItem {
+  id: number;
+  projectId: string;
+  entityId: string;
+  reason: NeedsYouReason;
+  detail: string;
+  raisedAt: string;
+}
+
+export type QueueKind = 'start' | 'resume' | 'answer' | 'restart' | 'request';
+export interface QueueEntry {
+  projectId: string;
+  entityId: string;
+  role: string;
+  kind: QueueKind;
+  enqueuedAt: string;
+  recovery: boolean;
+}
+
+export interface Settings {
+  port: number;
+  max_agents: number;
+  editor_command: string[];
+  terminal_command: string[];
+  notifications: boolean;
+}
+
+export function defaultSettings(): Settings {
+  return {
+    port: 4317,
+    max_agents: 3,
+    editor_command: ['code', '{path}'],
+    terminal_command: defaultTerminalArgv(),
+    notifications: true,
+  };
+}
+
+/** Validate a settings patch; throws Error with a message on bad input. */
+export function validateSettingsPatch(patch: Record<string, unknown>): Partial<Settings> {
+  const out: Partial<Settings> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    switch (k) {
+      case 'port':
+        if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 65535) throw new Error('port must be 1–65535');
+        out.port = v as number;
+        break;
+      case 'max_agents':
+        if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 16) throw new Error('max_agents must be 1–16');
+        out.max_agents = v as number;
+        break;
+      case 'editor_command':
+      case 'terminal_command':
+        if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === 'string') || !v.some((x) => (x as string).includes('{path}')))
+          throw new Error(`${k} must be a non-empty array of strings containing a {path} element`);
+        out[k] = v as string[];
+        break;
+      case 'notifications':
+        if (typeof v !== 'boolean') throw new Error('notifications must be a boolean');
+        out.notifications = v;
+        break;
+      default:
+        throw new Error(`unknown setting: ${k}`);
+    }
+  }
+  return out;
+}
+
+// ---------- mapping ----------
+
+const b = (v: unknown) => v === 1 || v === true;
+
+function toProject(r: Record<string, unknown>): ProjectRow {
+  return {
+    id: r.id as string,
+    name: r.name as string,
+    rootPath: r.root_path as string,
+    rootKey: r.root_key as string,
+    autoPickup: b(r.auto_pickup),
+    createdAt: r.created_at as string,
+  };
+}
+function toSession(r: Record<string, unknown>): SessionRow {
+  return {
+    id: r.id as string,
+    projectId: r.project_id as string,
+    entityId: (r.entity_id as string | null) ?? null,
+    requestId: (r.request_id as string | null) ?? null,
+    origin: r.origin as SessionRow['origin'],
+    role: r.role as string,
+    claudeSessionId: (r.claude_session_id as string | null) ?? null,
+    status: r.status as SessionStatus,
+    cwd: r.cwd as string,
+    mode: r.mode as SessionRow['mode'],
+    mcpToken: (r.mcp_token as string | null) ?? null,
+    createdAt: r.created_at as string,
+    updatedAt: r.updated_at as string,
+  };
+}
+function toTurn(r: Record<string, unknown>): TurnRow {
+  return {
+    id: Number(r.id),
+    sessionId: r.session_id as string,
+    claudeSessionId: (r.claude_session_id as string | null) ?? null,
+    idx: Number(r.idx),
+    status: r.status as TurnStatus,
+    startedAt: r.started_at as string,
+    endedAt: (r.ended_at as string | null) ?? null,
+    summary: (r.summary as string | null) ?? null,
+    commitBefore: (r.commit_before as string | null) ?? null,
+    commitAfter: (r.commit_after as string | null) ?? null,
+    lastMessageId: (r.last_message_id as string | null) ?? null,
+    inputTokens: Number(r.input_tokens),
+    outputTokens: Number(r.output_tokens),
+    cacheReadTokens: Number(r.cache_read_tokens),
+    cacheWriteTokens: Number(r.cache_write_tokens),
+    costUsd: r.cost_usd === null || r.cost_usd === undefined ? null : Number(r.cost_usd),
+  };
+}
+function toMessage(r: Record<string, unknown>): MessageView {
+  let content: unknown = r.content;
+  try {
+    content = JSON.parse(r.content as string);
+  } catch {
+    /* raw */
+  }
+  return {
+    id: Number(r.id),
+    entityId: r.entity_id as string,
+    sessionId: (r.session_id as string | null) ?? null,
+    turnId: r.turn_id === null || r.turn_id === undefined ? null : Number(r.turn_id),
+    role: r.role as MessageRole,
+    kind: r.kind as MessageKind,
+    content,
+    delivery: (r.delivery as MessageView['delivery']) ?? null,
+    createdAt: r.created_at as string,
+  };
+}
+
+// ---------- store ----------
+
+export class Store {
+  constructor(readonly db: Db) {}
+
+  // projects
+  listProjects(): ProjectRow[] {
+    return this.db.all('SELECT * FROM projects ORDER BY created_at').map(toProject);
+  }
+  getProject(id: string): ProjectRow | undefined {
+    const r = this.db.get('SELECT * FROM projects WHERE id = ?', id);
+    return r ? toProject(r) : undefined;
+  }
+  getProjectByKey(rootKey: string): ProjectRow | undefined {
+    const r = this.db.get('SELECT * FROM projects WHERE root_key = ?', rootKey);
+    return r ? toProject(r) : undefined;
+  }
+  /** Insert a project; `slug` gets -2, -3… on collision (D-33). */
+  insertProject(slug: string, name: string, rootPath: string, rootKey: string, autoPickup = false): ProjectRow {
+    const base = slug || 'project';
+    let id = base;
+    for (let n = 2; this.getProject(id); n++) id = `${base}-${n}`;
+    this.db.run(
+      'INSERT INTO projects (id, name, root_path, root_key, auto_pickup, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      id,
+      name,
+      rootPath,
+      rootKey,
+      autoPickup ? 1 : 0,
+      nowIso(),
+    );
+    return this.getProject(id)!;
+  }
+  updateProject(id: string, patch: { name?: string; autoPickup?: boolean }): void {
+    if (patch.name !== undefined) this.db.run('UPDATE projects SET name = ? WHERE id = ?', patch.name, id);
+    if (patch.autoPickup !== undefined) this.db.run('UPDATE projects SET auto_pickup = ? WHERE id = ?', patch.autoPickup ? 1 : 0, id);
+  }
+  deleteProject(id: string): void {
+    this.db.run('DELETE FROM projects WHERE id = ?', id);
+    this.db.run('DELETE FROM queue WHERE project_id = ?', id);
+  }
+
+  // settings
+  getSettings(scope = 'global'): Settings {
+    const s = defaultSettings() as unknown as Record<string, unknown>;
+    for (const r of this.db.all<{ key: string; value: string }>('SELECT key, value FROM settings WHERE scope = ?', scope)) {
+      try {
+        s[r.key] = JSON.parse(r.value);
+      } catch {
+        /* ignore corrupt */
+      }
+    }
+    return s as unknown as Settings;
+  }
+  patchSettings(patch: Record<string, unknown>, scope = 'global'): Settings {
+    const valid = validateSettingsPatch(patch);
+    this.db.tx(() => {
+      for (const [k, v] of Object.entries(valid)) {
+        this.db.run(
+          'INSERT INTO settings (scope, key, value) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value',
+          scope,
+          k,
+          JSON.stringify(v),
+        );
+      }
+    });
+    return this.getSettings(scope);
+  }
+
+  // sessions
+  createSession(s: {
+    projectId: string;
+    entityId: string | null;
+    requestId: string | null;
+    role: string;
+    cwd: string;
+    mode: 'plan' | 'edit';
+    origin?: 'board' | 'adopted';
+    claudeSessionId?: string | null;
+  }): SessionRow {
+    const id = randomUUID();
+    const t = nowIso();
+    this.db.run(
+      `INSERT INTO sessions (id, project_id, entity_id, request_id, origin, role, claude_session_id, status, cwd, mode, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)`,
+      id,
+      s.projectId,
+      s.entityId,
+      s.requestId,
+      s.origin ?? 'board',
+      s.role,
+      s.claudeSessionId ?? null,
+      s.cwd,
+      s.mode,
+      t,
+      t,
+    );
+    return this.getSession(id)!;
+  }
+  getSession(id: string): SessionRow | undefined {
+    const r = this.db.get('SELECT * FROM sessions WHERE id = ?', id);
+    return r ? toSession(r) : undefined;
+  }
+  latestSessionFor(projectId: string, entityId: string): SessionRow | undefined {
+    const r = this.db.get(
+      'SELECT * FROM sessions WHERE project_id = ? AND entity_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+      projectId,
+      entityId,
+    );
+    return r ? toSession(r) : undefined;
+  }
+  sessionsWithStatus(statuses: SessionStatus[]): SessionRow[] {
+    const qs = statuses.map(() => '?').join(',');
+    return this.db.all(`SELECT * FROM sessions WHERE status IN (${qs}) ORDER BY created_at`, ...statuses).map(toSession);
+  }
+  updateSession(id: string, patch: Partial<Pick<SessionRow, 'status' | 'claudeSessionId' | 'mode' | 'mcpToken' | 'cwd'>>): void {
+    const cols: string[] = [];
+    const vals: unknown[] = [];
+    const map: Record<string, string> = { status: 'status', claudeSessionId: 'claude_session_id', mode: 'mode', mcpToken: 'mcp_token', cwd: 'cwd' };
+    for (const [k, v] of Object.entries(patch)) {
+      cols.push(`${map[k]} = ?`);
+      vals.push(v);
+    }
+    if (!cols.length) return;
+    cols.push('updated_at = ?');
+    vals.push(nowIso());
+    this.db.run(`UPDATE sessions SET ${cols.join(', ')} WHERE id = ?`, ...vals, id);
+  }
+
+  // turns
+  startTurn(sessionId: string, claudeSessionId: string | null, commitBefore: string | null = null): TurnRow {
+    const idx = (this.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM turns WHERE session_id = ?', sessionId)?.n ?? 0) + 1;
+    const { lastInsertRowid } = this.db.run(
+      "INSERT INTO turns (session_id, claude_session_id, idx, status, started_at, commit_before) VALUES (?, ?, ?, 'running', ?, ?)",
+      sessionId,
+      claudeSessionId,
+      idx,
+      nowIso(),
+      commitBefore,
+    );
+    return this.getTurn(lastInsertRowid)!;
+  }
+  getTurn(id: number): TurnRow | undefined {
+    const r = this.db.get('SELECT * FROM turns WHERE id = ?', id);
+    return r ? toTurn(r) : undefined;
+  }
+  runningTurn(sessionId: string): TurnRow | undefined {
+    const r = this.db.get("SELECT * FROM turns WHERE session_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1", sessionId);
+    return r ? toTurn(r) : undefined;
+  }
+  endTurn(
+    id: number,
+    p: {
+      status: TurnStatus;
+      summary?: string | null;
+      usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+      costUsd?: number | null;
+      commitAfter?: string | null;
+      lastMessageId?: string | null;
+      claudeSessionId?: string | null;
+    },
+  ): void {
+    this.db.run(
+      `UPDATE turns SET status = ?, ended_at = ?, summary = COALESCE(?, summary),
+        input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
+        cost_usd = ?, commit_after = COALESCE(?, commit_after), last_message_id = COALESCE(?, last_message_id),
+        claude_session_id = COALESCE(?, claude_session_id)
+       WHERE id = ?`,
+      p.status,
+      nowIso(),
+      p.summary ?? null,
+      p.usage?.inputTokens ?? 0,
+      p.usage?.outputTokens ?? 0,
+      p.usage?.cacheReadTokens ?? 0,
+      p.usage?.cacheWriteTokens ?? 0,
+      p.costUsd ?? null,
+      p.commitAfter ?? null,
+      p.lastMessageId ?? null,
+      p.claudeSessionId ?? null,
+      id,
+    );
+  }
+  markRunningTurnsInterrupted(): number {
+    return this.db.run("UPDATE turns SET status = 'interrupted', ended_at = ? WHERE status = 'running'", nowIso()).changes;
+  }
+  turnsForEntity(projectId: string, entityId: string): TurnRow[] {
+    return this.db
+      .all(
+        `SELECT t.* FROM turns t JOIN sessions s ON s.id = t.session_id
+         WHERE s.project_id = ? AND s.entity_id = ? ORDER BY t.id`,
+        projectId,
+        entityId,
+      )
+      .map(toTurn);
+  }
+
+  // messages
+  addMessage(m: {
+    projectId: string;
+    entityId: string;
+    sessionId?: string | null;
+    turnId?: number | null;
+    role: MessageRole;
+    kind: MessageKind;
+    content: unknown;
+    delivery?: 'queued' | 'delivered' | null;
+  }): MessageView {
+    const { lastInsertRowid } = this.db.run(
+      'INSERT INTO messages (project_id, entity_id, session_id, turn_id, role, kind, content, delivery, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      m.projectId,
+      m.entityId,
+      m.sessionId ?? null,
+      m.turnId ?? null,
+      m.role,
+      m.kind,
+      JSON.stringify(m.content),
+      m.delivery ?? null,
+      nowIso(),
+    );
+    return this.getMessage(lastInsertRowid)!;
+  }
+  getMessage(id: number): MessageView | undefined {
+    const r = this.db.get('SELECT * FROM messages WHERE id = ?', id);
+    return r ? toMessage(r) : undefined;
+  }
+  messagesFor(projectId: string, entityId: string, afterId = 0): MessageView[] {
+    return this.db
+      .all('SELECT * FROM messages WHERE project_id = ? AND entity_id = ? AND id > ? ORDER BY id', projectId, entityId, afterId)
+      .map(toMessage);
+  }
+  queuedMessages(projectId: string, entityId: string): MessageView[] {
+    return this.db
+      .all("SELECT * FROM messages WHERE project_id = ? AND entity_id = ? AND delivery = 'queued' ORDER BY id", projectId, entityId)
+      .map(toMessage);
+  }
+  setDelivery(id: number, delivery: 'queued' | 'delivered'): MessageView | undefined {
+    this.db.run('UPDATE messages SET delivery = ? WHERE id = ?', delivery, id);
+    return this.getMessage(id);
+  }
+
+  // queue
+  enqueue(projectId: string, entityId: string, role: string, kind: QueueKind = 'start', recovery = false): void {
+    this.db.run(
+      'INSERT INTO queue (project_id, entity_id, role, kind, enqueued_at, recovery) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, entity_id) DO NOTHING',
+      projectId,
+      entityId,
+      role,
+      kind,
+      nowIso(),
+      recovery ? 1 : 0,
+    );
+  }
+  /** Put an entry back with its original kind and enqueued_at (a launch that could not proceed). */
+  requeue(e: QueueEntry): void {
+    this.db.run(
+      'INSERT INTO queue (project_id, entity_id, role, kind, enqueued_at, recovery) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, entity_id) DO NOTHING',
+      e.projectId,
+      e.entityId,
+      e.role,
+      e.kind,
+      e.enqueuedAt,
+      e.recovery ? 1 : 0,
+    );
+  }
+  dequeueProject(projectId: string): QueueEntry[] {
+    const q = this.queue().filter((e) => e.projectId === projectId);
+    this.db.run('DELETE FROM queue WHERE project_id = ?', projectId);
+    return q;
+  }
+  dequeue(projectId: string, entityId: string): void {
+    this.db.run('DELETE FROM queue WHERE project_id = ? AND entity_id = ?', projectId, entityId);
+  }
+  queue(): QueueEntry[] {
+    return this.db
+      .all('SELECT * FROM queue ORDER BY recovery DESC, enqueued_at, rowid')
+      .map((r) => ({
+        projectId: r.project_id as string,
+        entityId: r.entity_id as string,
+        role: r.role as string,
+        kind: r.kind as QueueKind,
+        enqueuedAt: r.enqueued_at as string,
+        recovery: b(r.recovery),
+      }));
+  }
+
+  // needs-you
+  raiseNeedsYou(projectId: string, entityId: string, reason: NeedsYouReason, detail = ''): NeedsYouItem {
+    const existing = this.db.get<{ id: number }>(
+      'SELECT id FROM needs_you WHERE project_id = ? AND entity_id = ? AND reason = ? AND cleared_at IS NULL',
+      projectId,
+      entityId,
+      reason,
+    );
+    if (existing) {
+      this.db.run('UPDATE needs_you SET detail = ? WHERE id = ?', detail, existing.id);
+      return this.openNeedsYou(projectId).find((n) => n.id === existing.id)!;
+    }
+    const { lastInsertRowid } = this.db.run(
+      'INSERT INTO needs_you (project_id, entity_id, reason, detail, raised_at) VALUES (?, ?, ?, ?, ?)',
+      projectId,
+      entityId,
+      reason,
+      detail,
+      nowIso(),
+    );
+    return this.openNeedsYou(projectId).find((n) => n.id === lastInsertRowid)!;
+  }
+  clearNeedsYou(projectId: string, entityId: string, reason?: NeedsYouReason): number {
+    if (reason)
+      return this.db.run(
+        'UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND reason = ? AND cleared_at IS NULL',
+        nowIso(),
+        projectId,
+        entityId,
+        reason,
+      ).changes;
+    return this.db.run('UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND cleared_at IS NULL', nowIso(), projectId, entityId)
+      .changes;
+  }
+  openNeedsYou(projectId?: string): NeedsYouItem[] {
+    const rows = projectId
+      ? this.db.all('SELECT * FROM needs_you WHERE cleared_at IS NULL AND project_id = ? ORDER BY raised_at, id', projectId)
+      : this.db.all('SELECT * FROM needs_you WHERE cleared_at IS NULL ORDER BY raised_at, id');
+    return rows.map((r) => ({
+      id: Number(r.id),
+      projectId: r.project_id as string,
+      entityId: r.entity_id as string,
+      reason: r.reason as NeedsYouReason,
+      detail: r.detail as string,
+      raisedAt: r.raised_at as string,
+    }));
+  }
+
+  // status lines
+  setStatusLine(projectId: string, entityId: string, text: string): void {
+    this.db.run(
+      'INSERT INTO status_lines (project_id, entity_id, text, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(project_id, entity_id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at',
+      projectId,
+      entityId,
+      text,
+      nowIso(),
+    );
+  }
+  clearStatusLine(projectId: string, entityId: string): void {
+    this.db.run('DELETE FROM status_lines WHERE project_id = ? AND entity_id = ?', projectId, entityId);
+  }
+  statusLines(projectId: string): Map<string, string> {
+    return new Map(
+      this.db.all<{ entity_id: string; text: string }>('SELECT entity_id, text FROM status_lines WHERE project_id = ?', projectId).map((r) => [
+        r.entity_id,
+        r.text,
+      ]),
+    );
+  }
+}

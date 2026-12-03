@@ -1,0 +1,153 @@
+// GitService: system git via execFile (no shell), one promise queue per repository root (D-28).
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface GitResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export class GitError extends Error {
+  constructor(
+    readonly args: string[],
+    readonly result: GitResult,
+  ) {
+    super(`git ${args.join(' ')} failed (${result.code}): ${result.stderr.trim() || result.stdout.trim()}`);
+  }
+}
+
+export type RepoState = { state: 'ok' | 'off_base' | 'mid_op' | 'not_repo'; branch: string | null };
+
+const queues = new Map<string, Promise<unknown>>();
+
+/** A hung git (credential prompt, lock wait…) must not block a repo's write queue forever. */
+export const GIT_TIMEOUT_MS = 60_000;
+
+function key(root: string): string {
+  const r = path.resolve(root).replace(/\\/g, '/');
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+}
+
+function exec(root: string, args: string[], env?: NodeJS.ProcessEnv): Promise<GitResult> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      args,
+      { cwd: root, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env }, windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS },
+      (err, stdout, stderr) => {
+        const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
+        resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
+  });
+}
+
+export const git = {
+  /** Read-only command; not queued. */
+  async read(root: string, args: string[]): Promise<GitResult> {
+    return exec(root, args);
+  },
+
+  /** Read-only command that must succeed; returns trimmed stdout. */
+  async out(root: string, args: string[]): Promise<string> {
+    const r = await exec(root, args);
+    if (r.code !== 0) throw new GitError(args, r);
+    return r.stdout.trim();
+  },
+
+  /** Writing command, serialized per repository root. Throws GitError on failure unless allowFail. */
+  write(root: string, args: string[], opts: { allowFail?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<GitResult> {
+    const k = key(root);
+    const prev = queues.get(k) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        const r = await exec(root, args, opts.env);
+        if (r.code !== 0 && !opts.allowFail) throw new GitError(args, r);
+        return r;
+      });
+    queues.set(k, next);
+    return next;
+  },
+
+  /** Run several commands as one queued unit. */
+  serial<T>(root: string, fn: () => Promise<T>): Promise<T> {
+    const k = key(root);
+    const prev = queues.get(k) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    queues.set(k, next);
+    return next;
+  },
+
+  isRepoSync(root: string): boolean {
+    try {
+      execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  /** Absolute path of the git dir for a checkout (handles worktrees' .git files). */
+  gitDirSync(root: string): string | null {
+    try {
+      const out = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      return String(out).trim();
+    } catch {
+      return null;
+    }
+  },
+
+  /** Current branch name, or null when detached / not a repo. Synchronous (used inside sync mutators). */
+  currentBranchSync(root: string): string | null {
+    try {
+      const out = execFileSync('git', ['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      return String(out).trim() || null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Checkout guard (architecture.md, D-27, R2-6). Reads files only — no git process — so
+   * ProjectService mutators stay synchronous and cheap. Non-git folders report 'not_repo'
+   * (which callers treat as writable).
+   */
+  repoStateSync(root: string, base: string, cachedGitDir?: string | null): RepoState {
+    // Callers that resolved the git dir once (ProjectService, also for repo subfolders) pass it in.
+    const gitDir = cachedGitDir ?? resolveGitDir(root);
+    if (!gitDir) return { state: 'not_repo', branch: null };
+    let head = '';
+    try {
+      head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    } catch {
+      return { state: 'not_repo', branch: null };
+    }
+    const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    const branch = m ? m[1]! : null;
+    const midOp = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'].some((f) =>
+      fs.existsSync(path.join(gitDir, f)),
+    );
+    if (midOp) return { state: 'mid_op', branch };
+    if (branch !== base) return { state: 'off_base', branch };
+    return { state: 'ok', branch };
+  },
+};
+
+/** Find the git dir for a checkout root: `.git` directory, or the target of a `.git` "gitdir:" file. */
+export function resolveGitDir(root: string): string | null {
+  const dotGit = path.join(root, '.git');
+  try {
+    const st = fs.statSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+      if (m) return path.resolve(root, m[1]!.trim());
+    }
+  } catch {
+    /* not a repo root */
+  }
+  return null;
+}

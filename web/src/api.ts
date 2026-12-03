@@ -1,0 +1,78 @@
+// API client. Same-origin; the auth cookie is sent automatically.
+import type { BoardSnapshot, ProjectSummary, RequestView, TaskView } from '../../src/core/project-service';
+import type { MessageView, Settings, TurnRow } from '../../src/db/store';
+import type { SeqEvent } from '../../src/server/events';
+import type { ReviewStage } from '../../src/model/types';
+
+export type { BoardSnapshot, ProjectSummary, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const r = await fetch(url, {
+    method,
+    credentials: 'same-origin',
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (r.status === 204) return undefined as T;
+  const data = (await r.json().catch(() => ({}))) as { error?: string; code?: string };
+  if (!r.ok) throw new ApiError(data.error ?? `Request failed (${r.status})`, r.status, data.code);
+  return data as T;
+}
+
+export interface TaskDefaultsInput {
+  planFirst: boolean;
+  lead: boolean;
+  reviewRounds: number;
+  reviewAt: ReviewStage[];
+  startNow: boolean;
+}
+
+export const api = {
+  projects: () => call<ProjectSummary[]>('GET', '/api/projects'),
+  addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
+  patchProject: (pid: string, patch: { autoPickup?: boolean }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
+  board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),
+  createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput) =>
+    call<RequestView>('POST', `/api/projects/${pid}/requests`, { text, taskDefaults }),
+  requestEvent: (pid: string, rid: string, event: Record<string, unknown>) =>
+    call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/events`, { event }),
+  createTask: (
+    pid: string,
+    body: { request: string; title: string; description?: string; planFirst?: boolean; lead?: boolean; reviewRounds?: number; reviewAt?: ReviewStage[]; startNow?: boolean },
+  ) => call<TaskView>('POST', `/api/projects/${pid}/tasks`, body),
+  patchTask: (pid: string, tid: string, body: Record<string, unknown>) => call<TaskView>('PATCH', `/api/projects/${pid}/tasks/${tid}`, body),
+  deleteTask: (pid: string, tid: string) => call<void>('DELETE', `/api/projects/${pid}/tasks/${tid}`),
+  taskEvent: (pid: string, tid: string, event: Record<string, unknown>) =>
+    call<{ ok: true; task: TaskView }>('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event }),
+  sendMessage: (pid: string, tid: string, text: string) =>
+    call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/tasks/${tid}/messages`, { text }),
+  messages: (pid: string, eid: string) => call<MessageView[]>('GET', `/api/projects/${pid}/entities/${eid}/messages`),
+  turns: (pid: string, eid: string) => call<TurnRow[]>('GET', `/api/projects/${pid}/entities/${eid}/turns`),
+  clearNeedsYou: (pid: string, eid: string) => call<{ count: number }>('POST', `/api/projects/${pid}/needs-you/${eid}/clear`, {}),
+  settings: () => call<Settings>('GET', '/api/settings'),
+  patchSettings: (patch: Partial<Settings>) => call<Settings>('PATCH', '/api/settings', patch),
+};
+
+/** One shared EventSource with reconnect callbacks. */
+export function connectEvents(onEvent: (e: SeqEvent) => void, onOpen: () => void): () => void {
+  const es = new EventSource('/api/events');
+  es.onopen = () => onOpen();
+  es.onmessage = (m) => {
+    try {
+      onEvent(JSON.parse(m.data) as SeqEvent);
+    } catch {
+      /* ignore malformed */
+    }
+  };
+  return () => es.close();
+}

@@ -11,20 +11,31 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json && vite build --config web/vite.config.ts",
+    "build:server": "tsc -p tsconfig.json",
+    "build:web": "vite build --config web/vite.config.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "specboard": "tsx src/cli/index.ts"
   },
   "dependencies": {
+    "@fastify/static": "^11.0.0",
     "commander": "^15.1.0",
+    "fastify": "^5.12.8",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@preact/preset-vite": "^2.10.6",
     "@types/node": "^26.6.11",
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.0",
+    "preact": "^11.2.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
+    "vite": "^8.4.1",
     "vitest": "^5.1.2"
   }
 }

@@ -1,0 +1,286 @@
+import { useState } from 'preact/hooks';
+import type { BoardSnapshot, RequestView, TaskView } from './api';
+import { COLUMNS, type Column, type TaskContext, type TaskStatus } from '../../src/model/types';
+import { dragEvent } from '../../src/state/machine';
+
+export const COLUMN_LABEL: Record<Column, string> = {
+  intake: 'Intake',
+  clarifying: 'Clarifying',
+  planned: 'Planned',
+  in_progress: 'In Progress',
+  review: 'Review',
+  done: 'Done',
+};
+
+const REQUEST_RANK: Record<string, number> = { active: 0, proposed: 1, clarifying: 2, intake: 3, done: 4, cancelled: 5 };
+
+export type Selection = { kind: 'task' | 'request'; id: string } | null;
+export type Filter = { kind: 'all' } | { kind: 'needs' } | { kind: 'request'; id: string };
+
+const shortDate = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+};
+const isToday = (iso: string) => new Date(iso).toDateString() === new Date().toDateString();
+
+const NEEDS_TEXT: Record<string, string> = {
+  plan: 'Plan ready — needs your OK',
+  review: 'Needs your OK',
+  question: 'Question for you',
+  approve: 'Awaiting approval',
+  proposal: 'Spec proposal for you',
+  error: 'Error — needs you',
+};
+
+export function taskContextFor(snap: BoardSnapshot, t: TaskView): TaskContext {
+  const byId = new Map(snap.tasks.map((x) => [x.id, x]));
+  const req = snap.requests.find((r) => r.id === t.parent);
+  const dependencyStatuses: Record<string, TaskStatus> = {};
+  for (const d of t.depends_on) {
+    const dt = byId.get(d);
+    if (dt) dependencyStatuses[d] = dt.status;
+  }
+  const lead = t.parent_task ? byId.get(t.parent_task) : undefined;
+  return {
+    actor: 'user',
+    task: t,
+    dependencyStatuses,
+    requestStatus: req?.status ?? 'cancelled',
+    subtaskStatuses: snap.tasks.filter((x) => x.parent_task === t.id).map((x) => x.status),
+    mergeTarget: lead ? (lead.branch ?? '') : snap.config.base_branch,
+    callerTaskId: null,
+  };
+}
+
+function taskNote(t: TaskView, snap: BoardSnapshot): { text: string; kind: 'live' | 'wait' | '' } {
+  if (t.needsYou) return { text: NEEDS_TEXT[t.needsYou] ?? 'Needs you', kind: 'wait' };
+  if (t.queuePosition) return { text: `Queued #${t.queuePosition}`, kind: '' };
+  if (t.running) return { text: t.statusLine ?? 'Claude working…', kind: 'live' };
+  if (t.status === 'in_progress' && t.statusLine) return { text: t.statusLine, kind: 'live' };
+  if (t.status === 'done') return { text: shortDate(t.updated), kind: '' };
+  if (t.status === 'abandoned') return { text: 'Abandoned', kind: '' };
+  if (t.status === 'planned') {
+    const blocked = t.depends_on.filter((d) => snap.tasks.find((x) => x.id === d)?.status !== 'done');
+    if (blocked.length) {
+      const abandoned = blocked.filter((d) => snap.tasks.find((x) => x.id === d)?.status === 'abandoned');
+      return { text: abandoned.length ? `Blocked: ${abandoned.join(', ')} abandoned` : `Waits for ${blocked.join(', ')}`, kind: abandoned.length ? 'wait' : '' };
+    }
+    return { text: t.statusLine ?? t.spec_refs[0] ?? '', kind: '' };
+  }
+  return { text: t.statusLine ?? '', kind: '' };
+}
+
+function laneStatus(r: RequestView, snap: BoardSnapshot): { text: string; wait: boolean } {
+  const tasks = snap.tasks.filter((t) => t.parent === r.id);
+  switch (r.status) {
+    case 'active': {
+      const inReview = tasks.filter((t) => t.status === 'review').length;
+      const base = r.progress.done === r.progress.total && r.progress.total > 0 ? 'All tasks done' : `${r.progress.done} of ${r.progress.total} tasks done`;
+      return { text: inReview ? `${r.progress.done} of ${r.progress.total} done · ${inReview} in review` : base, wait: false };
+    }
+    case 'proposed':
+      return { text: r.proposal ? `Reviewing ${r.proposal} →` : 'Awaiting approval', wait: true };
+    case 'clarifying':
+      return { text: `Clarifying${r.confidence !== null ? ` · ${r.confidence}% sure` : ''}`, wait: false };
+    case 'intake':
+      return { text: 'New', wait: false };
+    case 'done':
+      return { text: 'Done', wait: false };
+    default:
+      return { text: 'Cancelled', wait: false };
+  }
+}
+
+function requestCard(r: RequestView, snap: BoardSnapshot): { title: string; note: string; kind: 'live' | 'wait' | '' } {
+  const flag = snap.needsYou.find((n) => n.entityId === r.id);
+  const drafts = snap.tasks.filter((t) => t.parent === r.id && t.status === 'draft').length;
+  switch (r.status) {
+    case 'intake':
+      return { title: r.title, note: isToday(r.created) ? 'Added today' : `Added ${shortDate(r.created)}`, kind: r.needsYou ? 'wait' : '' };
+    case 'clarifying':
+      return r.needsYou === 'question'
+        ? {
+            title: (flag?.detail ?? '').replace(/\s*\(round \d+\)\.?$/i, '').replace(/\.$/, '') || 'Questions waiting for you',
+            note: /\((round \d+)\)/i.exec(flag?.detail ?? '')?.[1]?.replace(/^r/, 'R') ?? 'Answer to continue',
+            kind: 'wait',
+          }
+        : { title: 'Clarifying the request', note: r.statusLine ?? 'Agent is asking questions', kind: r.needsYou ? 'wait' : 'live' };
+    case 'proposed':
+      return { title: `Plan + ${drafts} task${drafts === 1 ? '' : 's'} drafted`, note: 'Awaiting approval', kind: 'wait' };
+    default:
+      return { title: r.title, note: r.status === 'cancelled' ? 'Cancelled' : shortDate(r.updated), kind: '' };
+  }
+}
+
+interface BoardProps {
+  snap: BoardSnapshot;
+  filter: Filter;
+  selected: Selection;
+  onSelect: (s: Selection) => void;
+  onDropTask: (task: TaskView, event: { type: string }) => void;
+}
+
+export function Board({ snap, filter, selected, onSelect, onDropTask }: BoardProps) {
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [overCell, setOverCell] = useState<string | null>(null);
+  const dragTask = dragId ? snap.tasks.find((t) => t.id === dragId) : undefined;
+
+  const needsIds = new Set(snap.needsYou.map((n) => n.entityId));
+  let requests = [...snap.requests].sort((a, b) => (REQUEST_RANK[a.status] ?? 9) - (REQUEST_RANK[b.status] ?? 9) || b.id.localeCompare(a.id));
+  if (filter.kind === 'request') requests = requests.filter((r) => r.id === filter.id);
+  if (filter.kind === 'needs')
+    requests = requests.filter((r) => needsIds.has(r.id) || snap.tasks.some((t) => t.parent === r.id && needsIds.has(t.id)));
+
+  const canDrop = (t: TaskView | undefined, col: Column) => (t ? dragEvent(taskContextFor(snap, t), col) : null);
+
+  return (
+    <div class="board" role="region" aria-label="Board">
+      <div class="board-inner">
+        <div class="grid board-head" role="row">
+          <div role="columnheader">Request</div>
+          {COLUMNS.map((c) => (
+            <div role="columnheader" key={c}>
+              {COLUMN_LABEL[c]}
+            </div>
+          ))}
+        </div>
+        {requests.length === 0 && (
+          <div class="placeholder" style={{ margin: 16 }}>
+            {filter.kind === 'needs' ? 'Nothing needs you right now.' : 'No requests yet. Use “+ New request” to add one.'}
+          </div>
+        )}
+        {requests.map((r) => {
+          const ls = laneStatus(r, snap);
+          // Lane highlight is for request-level approval (mockup: REQ-013); other flags outline the card.
+          const laneWait = r.status === 'proposed' || r.needsYou === 'approve' || r.needsYou === 'proposal';
+          const pct = r.progress.total ? Math.round((100 * r.progress.done) / r.progress.total) : 0;
+          const tasks = snap.tasks.filter(
+            (t) => t.parent === r.id && t.status !== 'draft' && !t.parent_task && (filter.kind !== 'needs' || needsIds.has(t.id) || snap.tasks.some((s) => s.parent_task === t.id && needsIds.has(s.id))),
+          );
+          const rc = r.column ? requestCard(r, snap) : null;
+          const isSel = selected?.kind === 'request' && selected.id === r.id;
+          return (
+            <div class={`grid lane${laneWait ? ' wait' : ''}${isSel ? ' highlight' : ''}`} key={r.id} role="row">
+              <button class="lane-head" onClick={() => onSelect({ kind: 'request', id: r.id })} aria-label={`Open request ${r.id} ${r.title}`}>
+                <span class="lane-id">{r.id}</span>
+                <span class="lane-title">{r.title}</span>
+                <div class="progress" aria-hidden="true">
+                  <div style={{ width: `${pct}%` }} />
+                </div>
+                <span class={`lane-status${ls.wait ? ' wait' : ''}`}>{ls.text}</span>
+              </button>
+              {COLUMNS.map((col) => {
+                const cellKey = `${r.id}:${col}`;
+                const cellTasks = tasks.filter((t) => t.column === col).sort((a, b) => a.order - b.order);
+                const dropEvent = dragTask && dragTask.parent === r.id ? canDrop(dragTask, col) : null;
+                return (
+                  <div
+                    key={col}
+                    class={`cell${overCell === cellKey && dropEvent ? ' drop-ok' : ''}`}
+                    role="cell"
+                    onDragOver={(e) => {
+                      if (dropEvent) {
+                        e.preventDefault();
+                        setOverCell(cellKey);
+                      }
+                    }}
+                    onDragLeave={() => setOverCell((c) => (c === cellKey ? null : c))}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setOverCell(null);
+                      if (dragTask && dropEvent) onDropTask(dragTask, dropEvent);
+                      setDragId(null);
+                    }}
+                  >
+                    {rc && r.column === col && (
+                      <button class={`card ${rc.kind}${isSel ? ' selected' : ''}`} onClick={() => onSelect({ kind: 'request', id: r.id })}>
+                        <span class="card-id">{r.id}</span>
+                        <span class="card-title">{rc.title}</span>
+                        {rc.note && <span class="card-note">{rc.note}</span>}
+                      </button>
+                    )}
+                    {cellTasks.map((t) => (
+                      <TaskCard
+                        key={t.id}
+                        t={t}
+                        snap={snap}
+                        selected={selected}
+                        onSelect={onSelect}
+                        onDragStart={() => setDragId(t.id)}
+                        onDragEnd={() => {
+                          setDragId(null);
+                          setOverCell(null);
+                        }}
+                        dragging={dragId === t.id}
+                      />
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function TaskCard({
+  t,
+  snap,
+  selected,
+  onSelect,
+  onDragStart,
+  onDragEnd,
+  dragging,
+}: {
+  t: TaskView;
+  snap: BoardSnapshot;
+  selected: Selection;
+  onSelect: (s: Selection) => void;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  dragging: boolean;
+}) {
+  const note = taskNote(t, snap);
+  const subs = snap.tasks.filter((s) => s.parent_task === t.id).sort((a, b) => a.order - b.order);
+  const isSel = selected?.kind === 'task' && selected.id === t.id;
+  const draggable = t.column === 'planned' || t.column === 'in_progress';
+  return (
+    <>
+      <button
+        class={`card ${note.kind}${isSel ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
+        title={t.branch ? `Branch: ${t.branch}` : 'No branch yet'}
+        draggable={draggable}
+        onDragStart={(e) => {
+          e.dataTransfer?.setData('text/plain', t.id);
+          onDragStart();
+        }}
+        onDragEnd={onDragEnd}
+        onClick={() => onSelect({ kind: 'task', id: t.id })}
+        aria-label={`${t.id} ${t.title}${note.text ? ` — ${note.text}` : ''}`}
+      >
+        <span class="card-id">
+          {t.id}
+          {t.lead ? ' · lead' : ''}
+        </span>
+        <span class="card-title">{t.title}</span>
+        {note.text && <span class="card-note">{note.text}</span>}
+      </button>
+      {subs.length > 0 && (
+        <div class="subtasks" aria-label={`Subtasks of ${t.id}`}>
+          {subs.map((s) => {
+            const n = taskNote(s, snap);
+            return (
+              <button key={s.id} class={`card ${n.kind}`} onClick={() => onSelect({ kind: 'task', id: s.id })}>
+                <span class="card-id">{s.id}</span>
+                <span class="card-title">{s.title}</span>
+                {n.text && <span class="card-note">{n.text}</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,179 @@
+// SQLite runtime state (m2-contracts §2). node:sqlite DatabaseSync; no ORM.
+import { DatabaseSync } from 'node:sqlite';
+
+const MIGRATIONS: string[] = [
+  // 1: initial schema
+  `
+  CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    root_key TEXT NOT NULL UNIQUE,
+    auto_pickup INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE settings (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+  );
+  CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    entity_id TEXT,
+    request_id TEXT,
+    origin TEXT NOT NULL DEFAULT 'board',
+    role TEXT NOT NULL,
+    claude_session_id TEXT,
+    status TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    mcp_token TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX sessions_entity ON sessions(project_id, entity_id);
+  CREATE TABLE turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    claude_session_id TEXT,
+    idx INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    summary TEXT,
+    commit_before TEXT,
+    commit_after TEXT,
+    last_message_id TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL
+  );
+  CREATE INDEX turns_session ON turns(session_id);
+  CREATE INDEX turns_ended ON turns(ended_at);
+  CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    session_id TEXT,
+    turn_id INTEGER,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    delivery TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX messages_entity ON messages(project_id, entity_id, id);
+  CREATE TABLE queue (
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'start',
+    enqueued_at TEXT NOT NULL,
+    recovery INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, entity_id)
+  );
+  CREATE TABLE needs_you (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    raised_at TEXT NOT NULL,
+    cleared_at TEXT
+  );
+  CREATE INDEX needs_you_open ON needs_you(project_id, cleared_at);
+  CREATE TABLE questions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    session_id TEXT,
+    turn_id INTEGER,
+    question TEXT NOT NULL,
+    options TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    answer TEXT,
+    created_at TEXT NOT NULL,
+    answered_at TEXT
+  );
+  CREATE TABLE status_lines (
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, entity_id)
+  );
+  CREATE TABLE schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    template TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    next_run_at TEXT NOT NULL,
+    last_run_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1
+  );
+  `,
+];
+
+export type Row = Record<string, unknown>;
+
+export class Db {
+  readonly raw: DatabaseSync;
+  constructor(file: string) {
+    this.raw = new DatabaseSync(file);
+    this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.raw.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
+    const row = this.raw.prepare('SELECT version FROM schema_version').get() as { version: number } | undefined;
+    let v = row?.version ?? 0;
+    if (!row) this.raw.prepare('INSERT INTO schema_version (version) VALUES (0)').run();
+    while (v < MIGRATIONS.length) {
+      this.tx(() => {
+        this.raw.exec(MIGRATIONS[v]!);
+        this.raw.prepare('UPDATE schema_version SET version = ?').run(v + 1);
+      });
+      v++;
+    }
+  }
+
+  get schemaVersion(): number {
+    return (this.raw.prepare('SELECT version FROM schema_version').get() as { version: number }).version;
+  }
+
+  tx<T>(fn: () => T): T {
+    this.raw.exec('BEGIN IMMEDIATE');
+    try {
+      const r = fn();
+      this.raw.exec('COMMIT');
+      return r;
+    } catch (e) {
+      this.raw.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  all<T = Row>(sql: string, ...params: unknown[]): T[] {
+    return this.raw.prepare(sql).all(...(params as never[])) as T[];
+  }
+  get<T = Row>(sql: string, ...params: unknown[]): T | undefined {
+    return this.raw.prepare(sql).get(...(params as never[])) as T | undefined;
+  }
+  run(sql: string, ...params: unknown[]): { changes: number; lastInsertRowid: number } {
+    const r = this.raw.prepare(sql).run(...(params as never[]));
+    return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
+  }
+
+  close(): void {
+    this.raw.close();
+  }
+}
+
+export function openDb(file: string): Db {
+  return new Db(file);
+}

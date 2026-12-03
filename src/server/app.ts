@@ -1,0 +1,370 @@
+// HTTP server (m2-contracts §5; architecture "Auth and HTTP hardening", D-25).
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import fastifyStatic from '@fastify/static';
+import type { Store } from '../db/store.js';
+import type { EventBus } from '../core/bus.js';
+import type { ProjectRegistry } from '../core/registry.js';
+import { RepoStateError, ServiceError, type ProjectService } from '../core/project-service.js';
+import type { Orchestrator } from '../orchestrator/orchestrator.js';
+import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../model/types.js';
+import { ModelError } from '../model/errors.js';
+
+export const VERSION = '0.1.0';
+
+export interface AppDeps {
+  store: Store;
+  bus: EventBus;
+  registry: ProjectRegistry;
+  orchestrator: Orchestrator;
+  token: string;
+  /** the port the server is (or will be) bound to; used for canonical origin checks */
+  port: () => number;
+  webRoot?: string;
+  instanceId?: string;
+}
+
+const USER_TASK_EVENTS = new Set(['start', 'stop', 'abandon', 'confirm_plan', 'revise_plan']);
+const USER_REQUEST_EVENTS = new Set(['activate_direct', 'cancel']);
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function parseCookies(h: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (h ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+export function defaultWebRoot(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  // dist/server/app.js -> dist/web ; src/server/app.ts (tsx) -> dist/web
+  const candidates = [path.resolve(here, '../web'), path.resolve(here, '../../dist/web')];
+  return candidates.find((c) => fs.existsSync(path.join(c, 'index.html'))) ?? candidates[1]!;
+}
+
+export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
+  const { store, bus, registry, orchestrator, token } = deps;
+  const instanceId = deps.instanceId ?? randomUUID();
+  const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
+  const cookieName = () => `sb_${deps.port()}`;
+  const canonical = () => `http://127.0.0.1:${deps.port()}`;
+
+  // ---------------------------------------------------------------- hardening
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('X-Content-Type-Options', 'nosniff');
+
+    const host = (req.headers.host ?? '').toLowerCase();
+    const port = deps.port();
+    if (host === `localhost:${port}`) {
+      return reply.redirect(`${canonical()}${req.url}`, 302);
+    }
+    if (host !== `127.0.0.1:${port}`) {
+      return reply.code(421).send({ error: 'Misdirected request: unexpected Host header.', code: 'bad_host' });
+    }
+
+    const url = req.url;
+    if (!url.startsWith('/api/')) {
+      // Token bootstrap: /?token=… sets the cookie and redirects to /.
+      const q = url.indexOf('?');
+      if (q >= 0) {
+        const t = new URLSearchParams(url.slice(q + 1)).get('token');
+        if (t !== null) {
+          if (!safeEqual(t, token)) return reply.code(401).type('text/plain').send('Invalid token.');
+          reply.header('Set-Cookie', `${cookieName()}=${token}; HttpOnly; SameSite=Strict; Path=/`);
+          return reply.redirect('/', 302);
+        }
+      }
+      return;
+    }
+
+    // /api/* auth: bearer (CLI) or cookie (browser).
+    const auth = req.headers.authorization ?? '';
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
+    const cookie = parseCookies(req.headers.cookie)[cookieName()] ?? null;
+    let via: 'bearer' | 'cookie' | null = null;
+    if (bearer !== null) via = safeEqual(bearer, token) ? 'bearer' : null;
+    else if (cookie !== null) via = safeEqual(cookie, token) ? 'cookie' : null;
+    if (!via) return reply.code(401).send({ error: 'Not authorised.', code: 'unauthorised' });
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      if (via === 'cookie') {
+        const origin = req.headers.origin;
+        const fetchSite = req.headers['sec-fetch-site'];
+        if (!(origin === canonical() || (!origin && fetchSite === 'same-origin'))) {
+          return reply.code(403).send({ error: 'Cross-origin request refused.', code: 'bad_origin' });
+        }
+      }
+      const ct = (req.headers['content-type'] ?? '').toLowerCase();
+      const hasBody = req.method !== 'DELETE' || (req.headers['content-length'] ?? '0') !== '0';
+      if (hasBody && !ct.startsWith('application/json')) {
+        return reply.code(415).send({ error: 'Requests must be application/json.', code: 'bad_content_type' });
+      }
+    }
+  });
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof RepoStateError) return reply.code(409).send({ error: err.message, code: err.code });
+    if (err instanceof ServiceError) return reply.code(err.status).send({ error: err.message, code: err.code });
+    if (err instanceof ModelError) return reply.code(422).send({ error: err.message, code: 'model_error' });
+    const e = err as { statusCode?: number; message?: string };
+    if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.message, code: 'bad_request' });
+    return reply.code(500).send({ error: e.message ?? 'Internal error', code: 'internal' });
+  });
+
+  const svc = (pid: string): ProjectService => registry.get(pid);
+  const summary = (p: ProjectService) => {
+    const s = p.summary();
+    s.running = p.snapshot().tasks.filter((t) => t.running).length;
+    return s;
+  };
+  type P = { pid: string };
+  type PT = { pid: string; tid: string };
+  type PR = { pid: string; rid: string };
+
+  // ---------------------------------------------------------------- routes
+  app.get('/api/health', async () => ({ ok: true, version: VERSION, instanceId }));
+
+  app.get('/api/projects', async () => registry.all().map(summary));
+
+  app.post<{ Body: { path?: string; init?: boolean } }>('/api/projects', async (req) => {
+    const p = req.body?.path;
+    if (typeof p !== 'string' || !p.trim()) throw new ServiceError('path is required', 'invalid', 400);
+    const row = registry.add(p.trim(), { init: req.body?.init === true });
+    return summary(registry.get(row.id));
+  });
+
+  app.delete<{ Params: P }>('/api/projects/:pid', async (req, reply) => {
+    registry.get(req.params.pid);
+    registry.remove(req.params.pid);
+    return reply.code(204).send();
+  });
+
+  app.patch<{ Params: P; Body: { autoPickup?: boolean } }>('/api/projects/:pid', async (req) => {
+    const p = svc(req.params.pid);
+    if (typeof req.body?.autoPickup === 'boolean') store.updateProject(p.id, { autoPickup: req.body.autoPickup });
+    bus.emit({ type: 'projects_changed' });
+    return summary(p);
+  });
+
+  app.get<{ Params: P }>('/api/projects/:pid/board', async (req) => svc(req.params.pid).snapshot());
+
+  app.post<{ Params: P; Body: { text?: string; title?: string; taskDefaults?: Record<string, unknown> } }>(
+    '/api/projects/:pid/requests',
+    async (req) => {
+      const p = svc(req.params.pid);
+      const b = req.body ?? {};
+      if (typeof b.text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
+      const doc = p.createRequest('user', { text: b.text, title: b.title, taskDefaults: toTaskDefaults(b.taskDefaults) });
+      return p.snapshot().requests.find((r) => r.id === doc.frontmatter.id);
+    },
+  );
+
+  app.post<{ Params: PR; Body: { event?: RequestEvent } }>('/api/projects/:pid/requests/:rid/events', async (req, reply) => {
+    const ev = req.body?.event;
+    if (!ev || typeof ev.type !== 'string' || !USER_REQUEST_EVENTS.has(ev.type)) {
+      return reply.code(400).send({ error: `Event "${ev?.type}" can't be sent from the UI.`, code: 'event_not_routable' });
+    }
+    const p = svc(req.params.pid);
+    const r = p.requestEvent('user', req.params.rid, ev);
+    if (!r.ok) return reply.code(409).send({ error: r.reason, code: r.code });
+    p.clearNeedsYou(req.params.rid);
+    return { ok: true, request: p.snapshot().requests.find((x) => x.id === req.params.rid) };
+  });
+
+  app.post<{
+    Params: P;
+    Body: {
+      request?: string;
+      title?: string;
+      description?: string;
+      planFirst?: boolean;
+      lead?: boolean;
+      reviewRounds?: number;
+      reviewAt?: ReviewStage[];
+      dependsOn?: string[];
+      startNow?: boolean;
+    };
+  }>('/api/projects/:pid/tasks', async (req) => {
+    const p = svc(req.params.pid);
+    const b = req.body ?? {};
+    if (typeof b.request !== 'string' || typeof b.title !== 'string') throw new ServiceError('request and title are required', 'invalid', 400);
+    const doc = p.createTask('user', {
+      request: b.request,
+      title: b.title,
+      description: b.description ?? '',
+      createdVia: 'user',
+      plan_first: b.planFirst,
+      lead: b.lead,
+      review_rounds: b.reviewRounds,
+      review_at: b.reviewAt,
+      depends_on: b.dependsOn,
+    });
+    const id = doc.frontmatter.id;
+    if (b.startNow) {
+      const r = p.taskEvent('user', id, { type: 'start' });
+      if (r.ok) orchestrator.enqueue(p.id, id, 'implementer', 'start');
+    }
+    return p.snapshot().tasks.find((t) => t.id === id);
+  });
+
+  app.patch<{ Params: PT; Body: Record<string, unknown> }>('/api/projects/:pid/tasks/:tid', async (req) => {
+    const p = svc(req.params.pid);
+    const b = req.body ?? {};
+    p.patchTask(req.params.tid, {
+      title: b.title as string | undefined,
+      description: b.description as string | undefined,
+      plan_first: b.planFirst as boolean | undefined,
+      lead: b.lead as boolean | undefined,
+      review_rounds: b.reviewRounds as number | undefined,
+      review_at: b.reviewAt as ReviewStage[] | undefined,
+      depends_on: b.dependsOn as string[] | undefined,
+    });
+    return p.snapshot().tasks.find((t) => t.id === req.params.tid);
+  });
+
+  app.delete<{ Params: PT }>('/api/projects/:pid/tasks/:tid', async (req, reply) => {
+    svc(req.params.pid).deleteDraftTask(req.params.tid);
+    return reply.code(204).send();
+  });
+
+  app.post<{ Params: PT; Body: { event?: TaskEvent } }>('/api/projects/:pid/tasks/:tid/events', async (req, reply) => {
+    const ev = req.body?.event;
+    if (!ev || typeof ev.type !== 'string' || !USER_TASK_EVENTS.has(ev.type)) {
+      return reply.code(400).send({ error: `Event "${ev?.type}" can't be sent from the UI.`, code: 'event_not_routable' });
+    }
+    const p = svc(req.params.pid);
+    const tid = req.params.tid;
+    const r = p.taskEvent('user', tid, ev);
+    if (!r.ok) return reply.code(409).send({ error: r.reason, code: r.code });
+    switch (ev.type) {
+      case 'start':
+        orchestrator.enqueue(p.id, tid, 'implementer', 'start');
+        break;
+      case 'stop':
+      case 'abandon':
+        await orchestrator.stop(p.id, tid);
+        p.clearNeedsYou(tid);
+        break;
+      case 'confirm_plan':
+        orchestrator.afterConfirmPlan(p.id, tid);
+        break;
+      case 'revise_plan':
+        orchestrator.afterRevisePlan(p.id, tid, (ev as { feedback: string }).feedback);
+        break;
+    }
+    return { ok: true, task: p.snapshot().tasks.find((t) => t.id === tid) };
+  });
+
+  app.post<{ Params: PT; Body: { text?: string } }>('/api/projects/:pid/tasks/:tid/messages', async (req) => {
+    const text = req.body?.text;
+    if (typeof text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
+    const delivery = await orchestrator.sendMessage(req.params.pid, req.params.tid, text);
+    return { delivery };
+  });
+
+  app.get<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/entities/:eid/messages', async (req) => {
+    svc(req.params.pid);
+    return store.messagesFor(req.params.pid, req.params.eid);
+  });
+
+  app.get<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/entities/:eid/turns', async (req) => {
+    svc(req.params.pid);
+    return store.turnsForEntity(req.params.pid, req.params.eid);
+  });
+
+  app.post<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/needs-you/:eid/clear', async (req) => {
+    return { count: svc(req.params.pid).clearNeedsYou(req.params.eid) };
+  });
+
+  app.get('/api/settings', async () => store.getSettings());
+  app.patch<{ Body: Record<string, unknown> }>('/api/settings', async (req, reply) => {
+    try {
+      const s = store.patchSettings(req.body ?? {});
+      bus.emit({ type: 'agents', running: orchestrator.runningCount(), max: s.max_agents });
+      void orchestrator.pump();
+      return s;
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message, code: 'invalid' });
+    }
+  });
+
+  // ---------------------------------------------------------------- SSE
+  // Hijacked SSE responses are invisible to Fastify; end them on close or app.close() never resolves.
+  const sseClients = new Set<() => void>();
+  app.addHook('preClose', (done) => {
+    for (const end of [...sseClients]) end();
+    done();
+  });
+  app.get('/api/events', (req: FastifyRequest, reply: FastifyReply) => {
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+      'X-Frame-Options': 'DENY',
+    });
+    res.write(`retry: 2000\n: connected\n\n`);
+    const unsub = bus.subscribe((e) => {
+      res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
+    });
+    const hb = setInterval(() => res.write(`: hb\n\n`), 15_000);
+    const end = () => {
+      if (!sseClients.delete(end)) return;
+      clearInterval(hb);
+      unsub();
+      if (!res.writableEnded) res.end();
+      req.raw.socket?.destroy();
+    };
+    sseClients.add(end);
+    req.raw.on('close', end);
+  });
+
+  // ---------------------------------------------------------------- static SPA
+  const webRoot = deps.webRoot ?? defaultWebRoot();
+  if (fs.existsSync(path.join(webRoot, 'index.html'))) {
+    await app.register(fastifyStatic, { root: webRoot, prefix: '/', index: ['index.html'] });
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found', code: 'not_found' });
+      return reply.type('text/html').sendFile('index.html');
+    });
+  } else {
+    app.get('/', async (_req, reply) =>
+      reply.type('text/html').send('<!doctype html><title>Specboard</title><p>The web UI is not built. Run <code>npm run build:web</code>.</p>'),
+    );
+  }
+
+  return app;
+}
+
+function toTaskDefaults(v: Record<string, unknown> | undefined): TaskDefaults | undefined {
+  if (!v) return undefined;
+  const rounds = Number(v.reviewRounds ?? 0);
+  if (!Number.isInteger(rounds) || rounds < 0 || rounds > 5) throw new ServiceError('reviewRounds must be 0–5', 'invalid', 400);
+  const at = Array.isArray(v.reviewAt) ? (v.reviewAt as string[]).filter((s): s is ReviewStage => s === 'plan' || s === 'changes') : [];
+  return {
+    plan_first: v.planFirst !== false,
+    lead: v.lead === true,
+    review_rounds: rounds,
+    review_at: rounds > 0 && at.length === 0 ? ['changes'] : at,
+    start_now: v.startNow === true,
+  };
+}

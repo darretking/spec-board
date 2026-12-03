@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import { initProject } from '../init/init.js';
 import { validateProject } from '../validate/validate.js';
+import { registerServerCommands } from './commands.js';
 
 export interface CliIO {
   /** stdout writer */
@@ -72,21 +73,7 @@ export function buildProgram(io: Partial<CliIO> = {}): Command {
       line(issues.length === 0 ? 'OK — no problems found' : `OK — no errors, ${warnings} warning(s)`);
     });
 
-  const stub = (name: string, description: string, milestone: number) =>
-    program
-      .command(name)
-      .description(`${description} (not implemented yet)`)
-      .allowUnknownOption()
-      .allowExcessArguments()
-      .action(() => {
-        eline(`specboard ${name}: not implemented yet (milestone ${milestone})`);
-        exitWith(2, 'not_implemented');
-      });
-
-  stub('start', 'run the server and open the browser', 2);
-  stub('request', 'file a request', 2);
-  stub('list', 'print the board', 2);
-  stub('doctor', 'check git, gh, Claude Code, Node version and port availability', 4);
+  registerServerCommands(program, { out: line, err: eline, cwd });
 
   return program;
 }

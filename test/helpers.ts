@@ -1,0 +1,179 @@
+// Shared test helpers (not a test file). Temp dirs, git repos, polling, in-process runtime.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openDb, type Db } from '../src/db/db.js';
+import { Store } from '../src/db/store.js';
+import { EventBus } from '../src/core/bus.js';
+import { ProjectRegistry } from '../src/core/registry.js';
+import type { ProjectService } from '../src/core/project-service.js';
+import { Orchestrator } from '../src/orchestrator/orchestrator.js';
+import { EventChannel, type AgentEvent, type AgentRunner, type AgentSessionHandle, type StartSessionOptions } from '../src/agent/types.js';
+import { initProject } from '../src/init/init.js';
+import type { SeqEvent } from '../src/server/events.js';
+
+const dirs: string[] = [];
+
+export function tmpDir(prefix = 'sb-test-'): string {
+  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  dirs.push(d);
+  return d;
+}
+
+export function cleanupDirs(): void {
+  for (const d of dirs.splice(0)) {
+    try {
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {
+      /* Windows may still hold a handle; the OS temp cleaner gets it */
+    }
+  }
+}
+
+/** Point SPECBOARD_HOME at a fresh temp dir (never the real ~/.specboard). */
+export function tmpHome(): string {
+  const h = tmpDir('sb-home-');
+  process.env.SPECBOARD_HOME = h;
+  return h;
+}
+
+export function gitIn(root: string, ...args: string[]): string {
+  return String(execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })).trim();
+}
+
+/** A git repo on `main` with one commit (README.md). Optionally Specboard-initialised and committed. */
+export function makeGitRepo(opts: { init?: boolean; name?: string } = {}): string {
+  const root = tmpDir('sb-repo-');
+  gitIn(root, 'init', '-q', '-b', 'main');
+  gitIn(root, 'config', 'user.name', 'Specboard Test');
+  gitIn(root, 'config', 'user.email', 'test@specboard.invalid');
+  gitIn(root, 'config', 'commit.gpgsign', 'false');
+  gitIn(root, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(root, 'README.md'), '# test\n');
+  gitIn(root, 'add', '-A');
+  gitIn(root, 'commit', '-q', '-m', 'initial');
+  if (opts.init) {
+    initProject(root, { name: opts.name ?? 'Test Project', baseBranch: 'main' });
+    gitIn(root, 'add', '-A');
+    gitIn(root, 'commit', '-q', '-m', 'specboard init');
+  }
+  return root;
+}
+
+/** A Specboard-initialised folder that is not a git repo. */
+export function makePlainProject(name = 'Plain Project'): string {
+  const root = tmpDir('sb-plain-');
+  initProject(root, { name, baseBranch: 'main' });
+  return root;
+}
+
+export async function waitFor<T>(fn: () => T | Promise<T>, what = 'condition', timeoutMs = 5000): Promise<NonNullable<T>> {
+  const t0 = Date.now();
+  let last: unknown;
+  for (;;) {
+    try {
+      const v = await fn();
+      if (v) return v as NonNullable<T>;
+    } catch (e) {
+      last = e;
+    }
+    if (Date.now() - t0 > timeoutMs) throw new Error(`timed out waiting for ${what}${last ? `: ${String(last)}` : ''}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export interface Runtime {
+  home: string;
+  db: Db;
+  store: Store;
+  bus: EventBus;
+  registry: ProjectRegistry;
+  orch: Orchestrator;
+  pid: string;
+  svc: ProjectService;
+  events: SeqEvent[];
+  close(): Promise<void>;
+}
+
+/** In-process runtime around one project (no HTTP). */
+export function makeRuntime(
+  runner: AgentRunner,
+  opts: { root?: string; maxAgents?: number; workdir?: (svc: ProjectService, entityId: string) => Promise<string> } = {},
+): Runtime {
+  const home = tmpHome();
+  const db = openDb(path.join(home, 'specboard.db'));
+  const store = new Store(db);
+  if (opts.maxAgents) store.patchSettings({ max_agents: opts.maxAgents });
+  const bus = new EventBus();
+  const events: SeqEvent[] = [];
+  bus.subscribe((e) => events.push(e));
+  const registry = new ProjectRegistry(store, bus, { commitDelayMs: 0 });
+  const orch = new Orchestrator({ registry, store, runner, bus, home, workdir: opts.workdir });
+  const root = opts.root ?? makePlainProject();
+  const pid = registry.add(root).id;
+  const svc = registry.get(pid);
+  return {
+    home,
+    db,
+    store,
+    bus,
+    registry,
+    orch,
+    pid,
+    svc,
+    events,
+    async close() {
+      await orch.shutdown();
+      registry.close();
+      for (const s of registry.all()) await s.committer.flush().catch(() => undefined);
+      db.close();
+    },
+  };
+}
+
+/** Create an active request and return its id. */
+export function activeRequest(svc: ProjectService, text = 'Do the thing'): string {
+  const r = svc.createRequest('user', { text });
+  const res = svc.requestEvent('user', r.frontmatter.id, { type: 'activate_direct', reason: 'test' });
+  if (!res.ok) throw new Error(res.reason);
+  return r.frontmatter.id;
+}
+
+/** A runner whose turns end only when the test says so (deterministic mid-turn windows). */
+export class GateRunner implements AgentRunner {
+  readonly name = 'gate';
+  readonly started: StartSessionOptions[] = [];
+  readonly sessions: { opts: StartSessionOptions; endTurn: (ev?: Partial<Extract<AgentEvent, { type: 'turn_end' }>>) => void; push: (e: AgentEvent) => void }[] = [];
+  start(opts: StartSessionOptions): AgentSessionHandle {
+    this.started.push(opts);
+    const ch = new EventChannel<AgentEvent>();
+    const n = this.started.length;
+    queueMicrotask(() => ch.push({ type: 'session', sessionId: opts.resumeSessionId ?? `gate-${n}` }));
+    this.sessions.push({
+      opts,
+      push: (e) => ch.push(e),
+      endTurn: (ev = {}) =>
+        ch.push({
+          type: 'turn_end',
+          summary: 'done',
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          costUsd: 0,
+          isError: false,
+          ...ev,
+        }),
+    });
+    return {
+      events: ch,
+      send: async () => 'delivered',
+      setMode: async () => undefined,
+      interrupt: async () => undefined,
+      close: async () => {
+        ch.push({ type: 'exit' });
+        ch.end();
+      },
+    };
+  }
+}

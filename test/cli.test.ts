@@ -23,9 +23,9 @@ async function run(args: string[], cwd = tmp()) {
 }
 
 describe('buildProgram', () => {
-  it('defines init, validate and the stub commands', () => {
+  it('defines every brief §10 command', () => {
     const names = buildProgram({ out: () => {}, err: () => {} }).commands.map((c) => c.name());
-    expect(names).toEqual(['init', 'validate', 'start', 'request', 'list', 'doctor']);
+    expect(names).toEqual(['init', 'validate', 'start', 'request', 'list', 'doctor', 'demo-seed']);
   });
 
   it('uses exitOverride (throws instead of exiting)', async () => {
@@ -90,18 +90,40 @@ describe('specboard validate', () => {
   });
 });
 
-describe('stub commands', () => {
-  for (const [cmd, extra] of [
-    ['start', ['--port', '4000']],
-    ['request', ['add login']],
-    ['list', ['--json']],
-    ['doctor', []],
-  ] as const) {
-    it(`${cmd} prints "not implemented yet" to stderr and exits 2`, async () => {
-      const r = await run([cmd, ...extra]);
-      expect(r.code).toBe(2);
-      expect(r.err).toMatch(/not implemented yet \(milestone \d+\)/);
-      expect(r.out).toBe('');
-    });
-  }
+describe('request and list (no server running)', () => {
+  it('files a request in-process and lists it as JSON', async () => {
+    const home = tmp();
+    const prev = process.env.SPECBOARD_HOME;
+    process.env.SPECBOARD_HOME = home;
+    try {
+      const proj = tmp();
+      expect((await run(['init'], proj)).code).toBe(0);
+      const r = await run(['request', 'add user login'], proj);
+      expect(r.code).toBe(0);
+      expect(r.out).toMatch(/^REQ-001 add user login/);
+      expect(fs.existsSync(path.join(home, 'server.json'))).toBe(false); // lock released
+      const l = await run(['list', '--json'], proj);
+      expect(l.code).toBe(0);
+      const data = JSON.parse(l.out) as { requests: { id: string; status: string }[]; tasks: unknown[] };
+      expect(data.requests.map((x) => [x.id, x.status])).toEqual([['REQ-001', 'intake']]);
+      expect(data.tasks).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.SPECBOARD_HOME;
+      else process.env.SPECBOARD_HOME = prev;
+    }
+  });
+
+  it('request refuses a folder that is not a Specboard repo', async () => {
+    const home = tmp();
+    const prev = process.env.SPECBOARD_HOME;
+    process.env.SPECBOARD_HOME = home;
+    try {
+      const r = await run(['request', 'x']);
+      expect(r.code).toBe(1);
+      expect(r.err).toMatch(/not a Specboard repo/);
+    } finally {
+      if (prev === undefined) delete process.env.SPECBOARD_HOME;
+      else process.env.SPECBOARD_HOME = prev;
+    }
+  });
 });
