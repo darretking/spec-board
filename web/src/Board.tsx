@@ -143,6 +143,30 @@ export function requestCard(r: RequestView, snap: BoardSnapshot): { title: strin
   }
 }
 
+/**
+ * The card's 3px status rail (worked out at render; the helpers' return shapes stay as they are):
+ * red for errors, failed planning or a blocked note; amber when it waits for you; green when done;
+ * neutral otherwise (a running card adds the live dot instead).
+ */
+export function cardRail(o: { needsYou?: string | null; title?: string; note: string; kind: 'live' | 'wait' | ''; done?: boolean }): 'rail-red' | 'rail-amber' | 'rail-green' | '' {
+  if (o.needsYou === 'error' || o.title === 'Planning failed' || o.note.startsWith('Blocked')) return 'rail-red';
+  if (o.kind === 'wait') return 'rail-amber';
+  if (o.done) return 'rail-green';
+  return '';
+}
+
+/** The card's one-line status: a running card shows the pulsing dot and "Running · status". */
+function CardNote({ text, kind }: { text: string; kind: 'live' | 'wait' | '' }) {
+  if (kind === 'live')
+    return (
+      <span class="card-note">
+        <span class="live-dot" aria-hidden="true" />
+        Running{text ? ` · ${text}` : ''}
+      </span>
+    );
+  return text ? <span class="card-note">{text}</span> : null;
+}
+
 interface BoardProps {
   snap: BoardSnapshot;
   filter: Filter;
@@ -182,7 +206,7 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
         </div>
         {requests.length === 0 && (
           <div class="placeholder" style={{ margin: 16 }}>
-            {filter.kind === 'needs' ? 'Nothing needs you right now.' : filter.kind === 'reviewing' ? 'No plan is being reviewed right now.' : 'No requests yet. Use “+ New request” to add one.'}
+            {filter.kind === 'needs' ? 'Nothing needs you right now.' : filter.kind === 'reviewing' ? 'No plan is being reviewed right now.' : 'No requests yet. Use “New request” to add one.'}
           </div>
         )}
         {requests.map((r) => {
@@ -230,13 +254,16 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
                   >
                     {rc && r.column === col && (
                       <button
-                        class={`card ${rc.kind}${isSel ? ' selected' : ''}`}
+                        class={`card ${rc.kind} ${cardRail({ needsYou: r.needsYou, title: rc.title, note: rc.note, kind: rc.kind, done: r.status === 'done' })}${r.needsYou ? ' needs' : ''}${isSel ? ' selected' : ''}`}
                         onClick={() => (r.status === 'proposed' && r.proposal ? onOpenProposal(r.proposal) : onSelect({ kind: 'request', id: r.id }))}
                         aria-label={r.status === 'proposed' && r.proposal ? `Review ${r.proposal} for ${r.id} ${r.title}` : undefined}
                       >
-                        <span class="card-id">{r.id}</span>
+                        <span class="card-id">
+                          {r.needsYou && <span class="needs-dot" aria-hidden="true" />}
+                          {r.id}
+                        </span>
                         <span class="card-title">{rc.title}</span>
-                        {rc.note && <span class="card-note">{rc.note}</span>}
+                        <CardNote text={rc.note} kind={rc.kind} />
                       </button>
                     )}
                     {cellTasks.map((t) => (
@@ -289,7 +316,7 @@ function TaskCard({
   return (
     <>
       <button
-        class={`card ${note.kind}${isSel ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
+        class={`card ${note.kind} ${cardRail({ needsYou: t.needsYou, note: note.text, kind: note.kind, done: t.status === 'done' })}${t.needsYou ? ' needs' : ''}${isSel ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
         title={t.branch ? `Branch: ${t.branch}` : 'No branch yet'}
         draggable={draggable}
         onDragStart={(e) => {
@@ -301,21 +328,29 @@ function TaskCard({
         aria-label={`${t.id} ${t.title}${note.text ? ` — ${note.text}` : ''}`}
       >
         <span class="card-id">
+          {t.needsYou && <span class="needs-dot" aria-hidden="true" />}
           {t.id}
           {t.lead ? ' · lead' : ''}
         </span>
         <span class="card-title">{t.title}</span>
-        {note.text && <span class="card-note">{note.text}</span>}
+        <CardNote text={note.text} kind={note.kind} />
       </button>
       {subs.length > 0 && (
         <div class="subtasks" aria-label={`Subtasks of ${t.id}`}>
           {subs.map((s) => {
             const n = taskNote(s, snap);
             return (
-              <button key={s.id} class={`card ${n.kind}`} onClick={() => onSelect({ kind: 'task', id: s.id })}>
-                <span class="card-id">{s.id}</span>
+              <button
+                key={s.id}
+                class={`card ${n.kind} ${cardRail({ needsYou: s.needsYou, note: n.text, kind: n.kind, done: s.status === 'done' })}${s.needsYou ? ' needs' : ''}${selected?.kind === 'task' && selected.id === s.id ? ' selected' : ''}`}
+                onClick={() => onSelect({ kind: 'task', id: s.id })}
+              >
+                <span class="card-id">
+                  {s.needsYou && <span class="needs-dot" aria-hidden="true" />}
+                  {s.id}
+                </span>
                 <span class="card-title">{s.title}</span>
-                {n.text && <span class="card-note">{n.text}</span>}
+                <CardNote text={n.text} kind={n.kind} />
               </button>
             );
           })}

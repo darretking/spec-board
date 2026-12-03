@@ -4,6 +4,8 @@
 import { useState } from 'preact/hooks';
 import { api, ApiError, type AdoptedView, type BoardSnapshot, type MessageView, type OutsideView } from './api';
 import { Conversation } from './Dock';
+import { X } from 'lucide-preact';
+import { Icon } from './Icon';
 
 type Toast = (msg: string, error?: boolean) => void;
 export type OutsideSel = { kind: 'outside' | 'adopted'; id: string } | null;
@@ -83,8 +85,8 @@ export function OutsideDock({
       <div class="dock-top">
         <span class="tag">Outside the board</span>
         <div class="grow" />
-        <button class="icon-btn" aria-label="Close panel" onClick={onClose}>
-          ✕
+        <button class="icon-btn" aria-label="Close panel" title="Close panel" onClick={onClose}>
+          <Icon icon={X} />
         </button>
       </div>
       <span class="dock-sub mono">{session.id}</span>
@@ -114,7 +116,7 @@ export function OutsideDock({
       {session.firstPrompt && (
         <div class="section">
           <h3>First prompt</h3>
-          <p style={{ whiteSpace: 'pre-wrap' }}>{session.firstPrompt}</p>
+          <p class="pre">{session.firstPrompt}</p>
         </div>
       )}
       <form
@@ -206,8 +208,8 @@ export function AdoptedDock({
       <div class="dock-top">
         <span class={`tag${adopted.running ? ' live' : ''}`}>{adopted.entityId} · continued here</span>
         <div class="grow" />
-        <button class="icon-btn" aria-label="Close panel" onClick={onClose}>
-          ✕
+        <button class="icon-btn" aria-label="Close panel" title="Close panel" onClick={onClose}>
+          <Icon icon={X} />
         </button>
       </div>
       <span class="dock-sub">

@@ -1,6 +1,8 @@
 // M6 (A2): the Review tab — AI review rounds of a task (stage, round n/N, verdict, summary, findings).
 import { useEffect, useState } from 'preact/hooks';
 import { api, type ReviewState } from './api';
+import { Skeleton } from './Skeleton';
+import { Spinner } from './Icon';
 
 const SEVERITY_ORDER = { high: 0, medium: 1, low: 2 } as const;
 
@@ -18,7 +20,7 @@ export function ReviewTab({ pid, taskId, statusLine, refreshKey }: { pid: string
     };
   }, [pid, taskId, refreshKey]);
   if (err) return <div class="placeholder">{err}</div>;
-  if (!state) return <div class="placeholder">Loading reviews…</div>;
+  if (!state) return <Skeleton lines={4} label="Loading reviews…" />;
   return <ReviewRounds state={state} statusLine={statusLine} />;
 }
 
@@ -37,7 +39,7 @@ export function ReviewRounds({ state, statusLine }: { state: ReviewState; status
       {running && (
         <div class="review-running" role="status">
           <strong>
-            AI review round {running.round} of {config.rounds}…
+            <Spinner /> AI review round {running.round} of {config.rounds}…
           </strong>
           <span class="hint">{running.live ? (statusLine ?? 'The reviewer is reading the work.') : 'Waiting for a free agent slot.'}</span>
         </div>

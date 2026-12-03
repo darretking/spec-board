@@ -36,8 +36,16 @@ function git(cwd: string, args: string[]): string | null {
  */
 export function detectGitBranch(root: string): string | null {
   const b = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']) ?? git(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
-  if (!b || b === 'HEAD') return null;
-  return b;
+  if (b && b !== 'HEAD') return b;
+  // git can refuse to run (e.g. "dubious ownership" when the folder belongs to another Windows
+  // user); read .git/HEAD directly so the base branch isn't silently defaulted to "main"
+  try {
+    const head = fs.readFileSync(path.join(root, '.git', 'HEAD'), 'utf8').trim();
+    const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    return m ? m[1]! : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Scaffold Specboard files in `root`. Never overwrites; idempotent. */

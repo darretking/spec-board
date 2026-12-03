@@ -4,6 +4,10 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ChangesView, type FileChange, type PrInfo, type TaskView } from './api';
 import { askConfirm } from './ConfirmDialog';
+import { Code, FolderX, GitMerge, GitPullRequest, SquareArrowOutUpRight, SquareTerminal, Undo2 } from 'lucide-preact';
+import { BusyLabel, Icon } from './Icon';
+import { Banner } from './Banner';
+import { Skeleton } from './Skeleton';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -31,14 +35,14 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
   }, [pid, task.id, refreshKey, expand.join('\u0000'), gen]);
 
   if (error) return <div class="placeholder">Could not load the changes: {error}</div>;
-  if (!view) return <div class="placeholder">Loading changes…</div>;
+  if (!view) return <Skeleton lines={5} label="Loading changes…" />;
   if (view.source === 'none') return <div class="placeholder">No changes yet — the task has no branch or commits.</div>;
   // R13-10: the branch is not in this checkout (deleted after the merge, or an imported board)
   if (view.source === 'missing')
     return (
-      <div class="placeholder">
-        Branch not in this checkout: <span class="mono">{view.branch}</span> does not exist here, and no merge commit of {task.id} was found on {view.base}.
-      </div>
+      <Banner tone="info" label="Branch not in this checkout">
+        <span class="mono">{view.branch}</span> does not exist here, and no merge commit of {task.id} was found on {view.base}.
+      </Banner>
     );
   if (!view.files.length) return <div class="placeholder">The branch has no changes against {view.base}.</div>;
 
@@ -98,6 +102,7 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
             <span class="grow" />
             {f.blocked && <span class="chip chip-changes">Merge blocked</span>}
             <button class="btn small" disabled={busy || !canRevert} title={revertWhy || 'Revert every change to this file'} onClick={() => void revert(f, null)}>
+              <Icon icon={Undo2} size={14} />
               Revert file
             </button>
           </div>
@@ -142,6 +147,8 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
 export function GitActions({ pid, task, target, refreshKey, toast }: { pid: string; task: TaskView; target: string; refreshKey: string; toast: Toast }) {
   const [pr, setPr] = useState<PrInfo | null>(null);
   const [busy, setBusy] = useState(false);
+  /** the running action: merge or pr (the button shows its verb in progress) */
+  const [act, setAct] = useState<'merge' | 'pr' | null>(null);
   const [first, setFirst] = useState(true);
   useEffect(() => {
     let live = true;
@@ -176,14 +183,15 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
   // R13-10: a finished task whose branch this checkout does not have — no branch actions
   if (task.branchMissing)
     return (
-      <span class="hint branch-missing" title={task.branch ?? undefined}>
-        Branch not in this checkout
-      </span>
+      <Banner tone="info" class="branch-missing" label="Branch not in this checkout" title={task.branch ?? undefined}>
+        Merged or removed; branch actions are not available here.
+      </Banner>
     );
 
   const merge = async () => {
     if (!(await askConfirm({ title: `Merge ${task.id} into ${target}?`, confirmLabel: 'Merge' }))) return;
     setBusy(true);
+    setAct('merge');
     try {
       const r = await api.merge(pid, task.id);
       toast(`Merged into ${r.target} (${r.strategy})${r.notes.length ? ` — ${r.notes.join(' ')}` : ''}`);
@@ -213,36 +221,45 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
       } else toast(errMsg(e), true);
     } finally {
       setBusy(false);
+      setAct(null);
     }
   };
 
   const prDisabled = !pr ? 'Checking gh…' : open ? (pr.gh.available ? null : (pr.gh.reason ?? 'gh is not available')) : pr.disabled;
   return (
     <>
-      <button class="btn primary" disabled={busy || !canMerge} title={canMerge ? `Merge into ${target}` : 'Merge is available in Review while no agent runs'} onClick={() => void merge()}>
-        Merge
+      <button class="btn primary" disabled={busy || !canMerge} aria-busy={act === 'merge' ? 'true' : undefined} title={canMerge ? `Merge into ${target}` : 'Merge is available in Review while no agent runs'} onClick={() => void merge()}>
+        <BusyLabel busy={act === 'merge'} label={<><Icon icon={GitMerge} />Merge</>} busyLabel="Merging…" />
       </button>
       <button
         class="btn"
         disabled={busy || !!prDisabled || !idle}
         title={prDisabled ?? (open ? 'Push again and append an update to the PR description' : 'Push the branch and open a pull request')}
-        onClick={() => run(() => (open ? api.updatePr(pid, task.id) : api.openPr(pid, task.id)), open ? 'PR updated' : 'PR opened')}
+        aria-busy={act === 'pr' ? 'true' : undefined}
+        onClick={() => {
+          setAct('pr');
+          void run(() => (open ? api.updatePr(pid, task.id) : api.openPr(pid, task.id)), open ? 'PR updated' : 'PR opened').finally(() => setAct(null));
+        }}
       >
-        {open ? 'Update PR' : 'Open PR'}
+        <BusyLabel busy={act === 'pr'} label={<><Icon icon={GitPullRequest} />{open ? 'Update PR' : 'Open PR'}</>} busyLabel={open ? 'Pushing…' : 'Opening PR…'} />
       </button>
       {pr?.pr && (
         <a class="btn link" href={pr.pr.url} target="_blank" rel="noopener noreferrer" title={pr.pr.note ?? `PR #${pr.pr.number} (${pr.pr.state})`}>
           PR #{pr.pr.number} · {pr.pr.state === 'merged_pending' ? 'merged' : pr.pr.state}
+          <Icon icon={SquareArrowOutUpRight} size={14} />
         </a>
       )}
       <button class="btn" disabled={busy || !hasWorktree} onClick={() => run(() => api.openIn(pid, task.id, 'editor'))}>
+        <Icon icon={Code} />
         Open in editor
       </button>
       <button class="btn" disabled={busy || !hasWorktree} onClick={() => run(() => api.openIn(pid, task.id, 'terminal'))}>
+        <Icon icon={SquareTerminal} />
         Open in terminal
       </button>
       {(task.status === 'done' || task.status === 'abandoned') && task.branch && (
         <button class="btn" disabled={busy} onClick={() => void cleanup(pid, task, toast, setBusy)}>
+          <Icon icon={FolderX} />
           Clean up…
         </button>
       )}

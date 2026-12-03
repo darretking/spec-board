@@ -8,6 +8,9 @@ import { ChangesTab, cleanup, GitActions } from './GitTabs';
 import { askConfirm } from './ConfirmDialog';
 import { isTurnBoundary } from './live';
 import { dialogDefaults } from './defaults';
+import { CircleAlert, CircleCheck, FileDiff, Eye, Plus, MessageSquare, Pencil, Trash2, Wrench, X, ChartColumn, ListChecks } from 'lucide-preact';
+import { BusyLabel, Icon } from './Icon';
+import { Banner } from './Banner';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -29,6 +32,8 @@ const STATUS_LABEL: Record<string, string> = {
   active: 'active',
   cancelled: 'cancelled',
 };
+
+const TAB_ICON = { conversation: MessageSquare, plan: ListChecks, changes: FileDiff, review: Eye, usage: ChartColumn, overview: ListChecks } as const;
 
 /** R13-10: the one-line notice on the demo's pre-made (imported) history */
 export const IMPORTED_DEMO_NOTICE = 'This demo was imported — its agent conversations aren’t included.';
@@ -76,6 +81,8 @@ export function TaskDetail({
   const [turns, setTurns] = useState<TurnRow[]>([]);
   const [revise, setRevise] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** which action is running (the Start button shows "Starting…") */
+  const [act, setAct] = useState<string | null>(null);
 
   // turns: usage tab and undone-turn styling (refetched when the task file or the convo changes)
   // Refetch at turn boundaries and state changes, not on every streamed message (dry-run fix #5).
@@ -90,8 +97,9 @@ export function TaskDetail({
 
   const ctx = taskContextFor(snap, task);
   const allowed = new Set(allowedTaskEvents(ctx));
-  const run = async (fn: () => Promise<unknown>, ok?: string) => {
+  const run = async (fn: () => Promise<unknown>, ok?: string, action: string | null = null) => {
     setBusy(true);
+    setAct(action);
     try {
       await fn();
       if (ok) toast(ok);
@@ -99,9 +107,10 @@ export function TaskDetail({
       toast(errMsg(e), true);
     } finally {
       setBusy(false);
+      setAct(null);
     }
   };
-  const ev = (type: string, extra: Record<string, unknown> = {}, ok?: string) => run(() => api.taskEvent(pid, task.id, { type, ...extra }), ok);
+  const ev = (type: string, extra: Record<string, unknown> = {}, ok?: string) => run(() => api.taskEvent(pid, task.id, { type, ...extra }), ok, type);
 
   const plan = section(task.sections, 'Plan');
   const canReply = !['done', 'abandoned', 'draft'].includes(task.status);
@@ -114,8 +123,8 @@ export function TaskDetail({
           {task.id} · {STATUS_LABEL[task.status] ?? task.status}
         </span>
         <div class="grow" />
-        <button class="icon-btn" aria-label="Close panel" onClick={onClose}>
-          ✕
+        <button class="icon-btn" aria-label="Close panel" title="Close panel" onClick={onClose}>
+          <Icon icon={X} />
         </button>
       </div>
       <span class="dock-sub">
@@ -132,8 +141,8 @@ export function TaskDetail({
 
       <div class="actions">
         {allowed.has('start') && (
-          <button class="btn primary" disabled={busy} onClick={() => ev('start', {}, `${task.id} queued`)}>
-            Start
+          <button class="btn primary" disabled={busy} aria-busy={act === 'start' ? 'true' : undefined} onClick={() => ev('start', {}, `${task.id} queued`)}>
+            <BusyLabel busy={act === 'start'} label="Start" busyLabel="Starting…" />
           </button>
         )}
         {allowed.has('stop') && (
@@ -191,8 +200,12 @@ export function TaskDetail({
       <div class="tabs" role="tablist">
         {(['conversation', 'plan', 'changes', 'review', 'usage'] as const).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} class={`tab${tab === t ? ' active' : ''}`} onClick={() => setTab(t)}>
+            <Icon icon={TAB_ICON[t]} />
             {t[0]!.toUpperCase() + t.slice(1)}
-            {t === 'plan' && task.status === 'awaiting_plan_confirm' ? ' •' : ''}
+            {t === 'plan' && task.status === 'awaiting_plan_confirm' && <>
+                <span class="tab-dot review" aria-hidden="true" />
+                <span class="sr-only">(needs you)</span>
+              </>}
           </button>
         ))}
       </div>
@@ -200,9 +213,9 @@ export function TaskDetail({
       {questions.length > 0 && <QuestionCards pid={pid} entityId={task.id} questions={questions} running={task.running || task.queuePosition !== null} toast={toast} />}
 
       {(tab === 'conversation' || tab === 'review' || tab === 'usage') && importedDemo(snap, task.created) && turns.length === 0 && !task.running && (
-        <p class="hint imported-note" role="note">
+        <Banner tone="info" role="note" class="imported-note" label="Imported demo">
           {IMPORTED_DEMO_NOTICE}
-        </p>
+        </Banner>
       )}
 
       {tab === 'conversation' && (
@@ -563,14 +576,17 @@ function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: bool
     const target = c.input ? String(c.input.file_path ?? c.input.path ?? c.input.command ?? c.input.pattern ?? '') : '';
     return (
       <div class={`msg tool${dim}`}>
-        → {c.name} {target} {chip}
+        <Icon icon={Wrench} size={14} />
+        <span class="tool-name">{c.name}</span> <span class="tool-target">{target}</span> {chip}
       </div>
     );
   }
   if (m.kind === 'tool_result')
     return (
-      <div class={`msg tool${dim}`}>
-        {c.ok ? '✓' : '✗'} {c.name}
+      <div class={`msg tool${dim}${c.ok ? '' : ' failed'}`}>
+        <Icon icon={c.ok ? CircleCheck : CircleAlert} size={14} />
+        <span class="sr-only">{c.ok ? 'Succeeded:' : 'Failed:'}</span>
+        <span class="tool-name">{c.name}</span>
         {c.summary ? ` — ${c.summary}` : ''} {chip}
       </div>
     );
@@ -769,8 +785,8 @@ export function RequestDetail({
           {request.id} · {STATUS_LABEL[request.status]}
         </span>
         <div class="grow" />
-        <button class="icon-btn" aria-label="Close panel" onClick={onClose}>
-          ✕
+        <button class="icon-btn" aria-label="Close panel" title="Close panel" onClick={onClose}>
+          <Icon icon={X} />
         </button>
       </div>
       <span class="dock-sub">
@@ -852,7 +868,8 @@ export function RequestDetail({
         )}
         {request.status === 'active' && (
           <button class="btn" disabled={busy} onClick={() => setAdding(true)}>
-            + Add task
+            <Icon icon={Plus} />
+            Add task
           </button>
         )}
         {open && (
@@ -916,16 +933,20 @@ export function RequestDetail({
       <div class="tabs" role="tablist">
         {(['overview', 'conversation'] as const).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} class={`tab${tab === t ? ' active' : ''}`} onClick={() => setTab(t)}>
+            <Icon icon={TAB_ICON[t]} />
             {t === 'overview' ? 'Overview' : 'Conversation'}
-            {t === 'conversation' && request.running ? ' •' : ''}
+            {t === 'conversation' && request.running && <>
+                <span class="tab-dot live" aria-hidden="true" />
+                <span class="sr-only">(running)</span>
+              </>}
           </button>
         ))}
       </div>
 
       {tab === 'conversation' && importedDemo(snap, request.created) && !request.session && (
-        <p class="hint imported-note" role="note">
+        <Banner tone="info" role="note" class="imported-note" label="Imported demo">
           {IMPORTED_DEMO_NOTICE}
-        </p>
+        </Banner>
       )}
       {tab === 'conversation' && (
         <Conversation
@@ -951,9 +972,9 @@ export function RequestDetail({
       {tab === 'overview' && (
         <>
           {importedDemo(snap, request.created) && !request.session && (
-            <p class="hint imported-note" role="note">
+            <Banner tone="info" role="note" class="imported-note" label="Imported demo">
               {IMPORTED_DEMO_NOTICE}
-            </p>
+            </Banner>
           )}
           <RequestUsageLine pid={pid} requestId={request.id} refreshKey={requestUsageKey(request, tasks, reconnect)} />
           {request.status === 'proposed' && proposal && (
@@ -1012,8 +1033,8 @@ export function RequestDetail({
                     </div>
                   </form>
                 ) : (
-                  <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <button class="card" style={{ flex: 1 }} onClick={() => onSelectTask(t.id)}>
+                  <div key={t.id} class="task-row">
+                    <button class={`card ${t.status === 'done' ? 'rail-green' : t.needsYou === 'error' ? 'rail-red' : t.needsYou ? 'rail-amber' : ''}`} onClick={() => onSelectTask(t.id)}>
                       <span class="card-id">
                         {t.id} · {STATUS_LABEL[t.status]}
                         {t.depends_on.length ? ` · after ${t.depends_on.join(', ')}` : ''}
@@ -1024,21 +1045,23 @@ export function RequestDetail({
                       <>
                         <button
                           class="icon-btn"
+                          title={`Edit draft ${t.id}`}
                           aria-label={`Edit draft ${t.id}`}
                           disabled={busy}
                           onClick={() => setEditing({ id: t.id, title: t.title, description: section(t.sections, 'Description') })}
                         >
-                          ✎
+                          <Icon icon={Pencil} />
                         </button>
                         <button
-                          class="icon-btn"
+                          class="icon-btn danger"
+                          title={`Delete draft ${t.id}`}
                           aria-label={`Delete draft ${t.id}`}
                           disabled={busy}
                           onClick={async () => {
                             if (await askConfirm({ title: `Delete draft ${t.id}?`, message: t.title, confirmLabel: 'Delete draft', destructive: true })) void run(() => api.deleteTask(pid, t.id), `${t.id} deleted`);
                           }}
                         >
-                          🗑
+                          <Icon icon={Trash2} />
                         </button>
                       </>
                     )}

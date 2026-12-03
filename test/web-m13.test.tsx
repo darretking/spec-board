@@ -89,8 +89,14 @@ describe('App: demo entry points', () => {
     const { App } = await import('../web/src/App');
     render(<App />);
     const btn = await screen.findByRole('button', { name: 'Try the demo project' });
-    const menu = screen.getByRole('combobox', { name: 'Project' });
-    expect(within(menu).getByText('Try the demo project')).toBeTruthy();
+    // the project switcher: a menu button (closed by default) whose menu offers the demo
+    const switcher = screen.getByRole('button', { name: /^Project/ });
+    expect(switcher.getAttribute('aria-haspopup')).toBe('menu');
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.click(switcher);
+    expect(within(screen.getByRole('menu')).getByRole('menuitem', { name: 'Try the demo project' })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
     fireEvent.click(btn);
     fireEvent.click(btn); // double click: one install
     FakeEventSource.last!.emit({ type: 'demo_progress', stage: 'validating', dir: 'x' });
@@ -98,10 +104,13 @@ describe('App: demo entry points', () => {
     release();
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Try the demo project' })).toBeNull());
     expect(calls.filter((c) => c === 'POST /api/projects/demo')).toHaveLength(1);
-    const menu2 = screen.getByRole('combobox', { name: 'Project' });
-    await waitFor(() => expect((menu2 as HTMLSelectElement).value).toBe('dream-app-demo'));
-    expect(within(menu2).queryByText('Try the demo project')).toBeNull();
-    expect(within(menu2).getByText('Remove this project…')).toBeTruthy();
+    // the button's accessible name: the hidden "Project" label plus the current project
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Project Dream App (demo)' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: /^Project/ }));
+    const menu2 = screen.getByRole('menu');
+    expect(within(menu2).getByRole('menuitemradio', { name: /Dream App \(demo\)/ }).getAttribute('aria-checked')).toBe('true');
+    expect(within(menu2).queryByRole('menuitem', { name: 'Try the demo project' })).toBeNull();
+    expect(within(menu2).getByRole('menuitem', { name: 'Remove this project…' })).toBeTruthy();
   });
 });
 

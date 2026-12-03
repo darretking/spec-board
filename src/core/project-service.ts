@@ -490,8 +490,34 @@ export class ProjectService {
   // ------------------------------------------------------------------ reads
 
   config(): ProjectConfig {
-    if (!this.configCache) this.configCache = this.repo.readConfig();
+    if (!this.configCache) this.configCache = this.adoptBaseBranch(this.repo.readConfig());
     return this.configCache;
+  }
+
+  /**
+   * The configured base branch does not exist in this repo (e.g. config says "main" because branch
+   * detection failed at init, but the repo's branch is "master"), and the checkout is on "main" or
+   * "master": that branch is the real base. Adopt it and save it to board/config.yml, so the board
+   * isn't read-only for a repo that simply uses the other default name. A configured base that
+   * exists is never changed, and feature branches are never adopted.
+   */
+  private adoptBaseBranch(cfg: ProjectConfig): ProjectConfig {
+    if (!this.gitDir) return cfg;
+    const base = cfg.base_branch;
+    if (git.branchTipSync(this.root, base, this.gitDir)) return cfg;
+    const st = git.repoStateSync(this.root, base, this.gitDir);
+    const cur = st.branch;
+    if (st.state !== 'off_base' || (cur !== 'main' && cur !== 'master')) return cfg;
+    if (!git.branchTipSync(this.root, cur, this.gitDir)) return cfg; // unborn branch: nothing to anchor on
+    const next = { ...cfg, base_branch: cur };
+    try {
+      this.repo.writeConfig(next);
+      // the committer may not exist yet when config() runs during construction
+      this.committer?.touch(`base branch: ${base} → ${cur}`);
+    } catch {
+      /* read-only file: still use the right base in memory */
+    }
+    return next;
   }
 
   reloadConfig(): void {

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type ChangelogEntry, type ProposalStatusFilter, type ProposalSummary, type SpecFileInfo, type SpecFileView } from './api';
 import { Markdown } from './Markdown';
 import { headings } from '../../src/model/slug';
+import { Skeleton } from './Skeleton';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -155,11 +156,11 @@ export function SpecView({
       </div>
       <div class="spec-layout">
         <nav class="spec-tree" aria-label="Spec files">
-          {files === null ? <div class="placeholder">Loading…</div> : <ul class="tree">{renderNodes(tree, 0)}</ul>}
+          {files === null ? <Skeleton lines={8} /> : <ul class="tree">{renderNodes(tree, 0)}</ul>}
         </nav>
         <section class="spec-body" aria-label={selected ? `spec/${selected}` : 'Spec file'}>
           {!view || view.path !== selected ? (
-            <div class="placeholder">{selected ? 'Loading…' : 'No spec files yet.'}</div>
+            selected ? <Skeleton lines={10} /> : <div class="placeholder">No spec files yet.</div>
           ) : (
             <SpecFileBody
               view={view}
@@ -336,7 +337,7 @@ export function ProposalsView({
         ))}
       </div>
       {rows === null ? (
-        <div class="placeholder">Loading…</div>
+        <Skeleton lines={5} />
       ) : rows.length === 0 ? (
         <div class="placeholder">No {tab === 'all' ? '' : `${tab} `}proposals.</div>
       ) : (
@@ -407,7 +408,7 @@ export function ChangelogView({ pid, refreshKey, toast }: { pid: string; refresh
         <span class="summary">Every accepted spec change, newest first (spec/changelog.md)</span>
       </div>
       {entries === null ? (
-        <div class="placeholder">Loading…</div>
+        <Skeleton lines={5} />
       ) : entries.length === 0 ? (
         <div class="placeholder">No changelog entries yet.</div>
       ) : (

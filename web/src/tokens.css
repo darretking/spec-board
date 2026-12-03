@@ -1,0 +1,158 @@
+/*
+ * Specboard design tokens: the only place raw colour values live (test/web-restyle.test.tsx
+ * fails on hex or rgb values anywhere else in web/src). Light on :root; dark under
+ * [data-theme="dark"] and under prefers-color-scheme: dark unless the user picked light.
+ */
+:root {
+  color-scheme: light;
+
+  /* surfaces */
+  --canvas: #F8F9F5;
+  --side: #F1F3EC;
+  --panel: #FDFDFB;
+  --selected: #E9EDE3;
+  --hover: #F2F4ED;
+  --divider: #E3E6DC;
+  --divider-strong: #CDD2C4;
+  --skeleton: #E9ECE3;
+
+  /* text */
+  --text: #293127;
+  --text-2: #5F685A;
+
+  /* action (green) */
+  --primary: #355B43;
+  --primary-hover: #2D4E39;
+  --primary-pressed: #25412F;
+  --on-primary: #FFFFFF;
+  --tint: #EAF0E5;
+  --green-text: #2F5A3E;
+
+  /* awaiting review (amber) */
+  --amber: #FAF3DF;
+  --amber-text: #7A5A12;
+  --amber-rail: #C9972E;
+
+  /* problem (red) */
+  --red: #A34535;
+  --red-bg: #FAECE7;
+  --red-hover: #8E3B2D;
+  --red-pressed: #7A3226;
+  --on-red: #FFFFFF;
+
+  /* diffs */
+  --diff-add-bg: #E8F1E4;
+  --diff-add-fg: #2F5A3E;
+  --diff-del-bg: #FAECE7;
+  --diff-del-fg: #A34535;
+
+  /* misc */
+  --backdrop: rgba(41, 49, 39, 0.32);
+  --focus: #355B43;
+  --meter-track: #E3E6DC;
+  --elevation: 0 8px 24px rgba(41, 49, 39, 0.10), 0 1px 2px rgba(41, 49, 39, 0.06);
+
+  /* favicon (drawn on a canvas by needs-you.ts) */
+  --favicon-mark: #293127;
+  --favicon-accent: #A9C9A4;
+  --favicon-badge: #A34535;
+  --favicon-badge-text: #FFFFFF;
+
+  /* type */
+  --sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #151815;
+  --side: #181B17;
+  --panel: #1C201B;
+  --selected: #232823;
+  --hover: #20251F;
+  --divider: #2B302A;
+  --divider-strong: #3A4038;
+  --skeleton: #262B25;
+  --text: #E6E9E1;
+  --text-2: #9AA294;
+  --primary: #7FB08C;
+  --primary-hover: #8DBC99;
+  --primary-pressed: #9CC6A7;
+  --on-primary: #10140F;
+  --tint: #1F2A21;
+  --green-text: #7FB08C;
+  --amber: #3A3320;
+  --amber-text: #E3C27A;
+  --amber-rail: #C9A25A;
+  --red: #E08A78;
+  --red-bg: #3A221D;
+  --red-hover: #E89C8C;
+  --red-pressed: #EEAE9F;
+  --on-red: #10140F;
+  --diff-add-bg: #1F2A21;
+  --diff-add-fg: #9CC6A7;
+  --diff-del-bg: #3A221D;
+  --diff-del-fg: #E08A78;
+  --backdrop: rgba(0, 0, 0, 0.55);
+  --focus: #7FB08C;
+  --meter-track: #2B302A;
+  --elevation: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --favicon-mark: #E6E9E1;
+  --favicon-accent: #355B43;
+  --favicon-badge: #E08A78;
+  --favicon-badge-text: #10140F;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --canvas: #151815;
+    --side: #181B17;
+    --panel: #1C201B;
+    --selected: #232823;
+    --hover: #20251F;
+    --divider: #2B302A;
+    --divider-strong: #3A4038;
+    --skeleton: #262B25;
+    --text: #E6E9E1;
+    --text-2: #9AA294;
+    --primary: #7FB08C;
+    --primary-hover: #8DBC99;
+    --primary-pressed: #9CC6A7;
+    --on-primary: #10140F;
+    --tint: #1F2A21;
+    --green-text: #7FB08C;
+    --amber: #3A3320;
+    --amber-text: #E3C27A;
+    --amber-rail: #C9A25A;
+    --red: #E08A78;
+    --red-bg: #3A221D;
+    --red-hover: #E89C8C;
+    --red-pressed: #EEAE9F;
+    --on-red: #10140F;
+    --diff-add-bg: #1F2A21;
+    --diff-add-fg: #9CC6A7;
+    --diff-del-bg: #3A221D;
+    --diff-del-fg: #E08A78;
+    --backdrop: rgba(0, 0, 0, 0.55);
+    --focus: #7FB08C;
+    --meter-track: #2B302A;
+    --elevation: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+    --favicon-mark: #E6E9E1;
+    --favicon-accent: #355B43;
+    --favicon-badge: #E08A78;
+    --favicon-badge-text: #10140F;
+  }
+}
+
+/* density (Settings → Appearance); comfortable is the default */
+:root {
+  --pad: 12px;
+  --gap: 8px;
+  --nav-h: 36px;
+}
+:root[data-density="compact"] {
+  --pad: 8px;
+  --gap: 4px;
+  --nav-h: 32px;
+}

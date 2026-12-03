@@ -3,6 +3,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ProposalDetail } from './api';
 import { askConfirm } from './ConfirmDialog';
+import { Check, X } from 'lucide-preact';
+import { BusyLabel, Icon } from './Icon';
+import { Skeleton } from './Skeleton';
 
 type Toast = (msg: string, error?: boolean) => void;
 type FileDiff = ProposalDetail['files'][number];
@@ -44,6 +47,8 @@ export function ProposalDock({
   const [tab, setTab] = useState(0);
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** the accept request is in flight (the button shows "Accepting…") */
+  const [accepting, setAccepting] = useState(false);
 
   useEffect(() => {
     let off = false;
@@ -70,11 +75,11 @@ export function ProposalDock({
         <div class="dock-top">
           <span class="tag">{id}</span>
           <div class="grow" />
-          <button class="icon-btn" aria-label="Close review panel" onClick={onClose}>
-            ✕
+          <button class="icon-btn" aria-label="Close review panel" title="Close review panel" onClick={onClose}>
+            <Icon icon={X} />
           </button>
         </div>
-        <div class="placeholder">{error ?? 'Loading proposal…'}</div>
+        {error ? <div class="placeholder">{error}</div> : <Skeleton lines={6} label="Loading proposal…" />}
       </aside>
     );
   }
@@ -113,6 +118,7 @@ export function ProposalDock({
       }
     }
     setBusy(true);
+    setAccepting(true);
     try {
       const r = await api.acceptProposal(pid, fm.id, confirmed);
       toast(r.commit ? `${fm.id} accepted · committed ${r.commit.slice(0, 7)}` : `${fm.id} accepted`);
@@ -126,6 +132,7 @@ export function ProposalDock({
       toast(e instanceof Error ? e.message : String(e), true);
     } finally {
       setBusy(false);
+      setAccepting(false);
     }
   };
 
@@ -160,8 +167,8 @@ export function ProposalDock({
           {fm.id} · {fm.status}
         </span>
         <div class="grow" />
-        <button class="icon-btn" aria-label="Close review panel" onClick={onClose}>
-          ✕
+        <button class="icon-btn" aria-label="Close review panel" title="Close review panel" onClick={onClose}>
+          <Icon icon={X} />
         </button>
       </div>
       <span class="dock-sub">
@@ -220,8 +227,8 @@ export function ProposalDock({
 
       {pending && rejecting === null && (
         <div class="actions">
-          <button class="btn primary big" disabled={busy} onClick={() => void accept()}>
-            {stale.length ? 'Accept anyway…' : planOnly ? 'Accept plan' : 'Accept and commit'}
+          <button class="btn primary big" disabled={busy} aria-busy={accepting ? 'true' : undefined} onClick={() => void accept()}>
+            <BusyLabel busy={accepting} label={<><Icon icon={Check} />{stale.length ? 'Accept anyway…' : planOnly ? 'Accept plan' : 'Accept and commit'}</>} busyLabel="Accepting…" />
           </button>
           <button class="btn danger big" disabled={busy} onClick={() => setRejecting('')}>
             Reject with reason…

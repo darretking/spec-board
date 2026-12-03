@@ -1,6 +1,10 @@
 // M8 (C3, R6-14, R6-15): the Usage view — totals, per-day bars, tables by request and task, plan limits.
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type UsageReport } from './api';
+import { CircleAlert } from 'lucide-preact';
+import { Icon } from './Icon';
+import { Banner } from './Banner';
+import { Skeleton } from './Skeleton';
 
 type Totals = UsageReport['totals'];
 const tokens = (t: Totals) => t.inputTokens + t.outputTokens;
@@ -36,8 +40,12 @@ export function UsageView({ pid, projectName, refreshKey }: { pid: string; proje
         <h1>Usage</h1>
         <span class="summary">{projectName} · tokens and cost per task, request and day</span>
       </div>
-      {err && <div class="banner">{err}</div>}
-      {!u ? <div class="placeholder">Loading usage…</div> : <UsageBody u={u} />}
+      {err && (
+        <Banner tone="error" label="Usage unavailable">
+          {err}
+        </Banner>
+      )}
+      {!u ? <Skeleton lines={6} label="Loading usage…" /> : <UsageBody u={u} />}
     </>
   );
 }
@@ -102,7 +110,16 @@ export function LimitsCard({ limits, now }: { limits: UsageReport['limits']; now
                   <span>reset — no current data</span>
                 ) : (
                   <span>
-                    {w.status === 'rejected' ? 'limit reached' : w.status === 'allowed_warning' ? 'close to the limit' : 'within the limit'}
+                    {w.status === 'rejected' ? (
+                      <span class="status-chip problem">
+                        <Icon icon={CircleAlert} size={14} />
+                        limit reached
+                      </span>
+                    ) : w.status === 'allowed_warning' ? (
+                      <span class="status-chip review">close to the limit</span>
+                    ) : (
+                      'within the limit'
+                    )}
                     {w.utilization !== undefined ? ` · ${Math.round(w.utilization * 100)}% used` : ''}
                     {w.resetsAt ? ` · resets ${new Date(w.resetsAt).toLocaleString()}` : ''}
                   </span>

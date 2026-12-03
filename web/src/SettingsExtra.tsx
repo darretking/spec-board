@@ -3,6 +3,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ProjectSummary, type RemovalPlan, type StaleWorktree, type TerminalTokenView } from './api';
 import { askConfirm, askConfirmChoice } from './ConfirmDialog';
+import { Trash2 } from 'lucide-preact';
+import { BusyLabel, Icon } from './Icon';
 
 type Toast = (msg: string, error?: boolean) => void;
 const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
@@ -70,7 +72,7 @@ export function TerminalSection({ projects, toast }: { projects: ProjectSummary[
         </div>
       </form>
       {created && (
-        <div class="banner token-once" role="status">
+        <div class="banner token-once tone-success" role="status">
           <p>
             {created.cwd ? (
               <>
@@ -420,6 +422,7 @@ export function RemoveProjectSection({ project, toast, onRemoved }: { project: P
         <button
           class="btn danger"
           disabled={busy}
+          aria-busy={busy ? 'true' : undefined}
           onClick={() => {
             setBusy(true);
             void removeProjectFlow(project, toast)
@@ -427,7 +430,7 @@ export function RemoveProjectSection({ project, toast, onRemoved }: { project: P
               .finally(() => setBusy(false));
           }}
         >
-          Remove this project…
+          <BusyLabel busy={busy} label={<><Icon icon={Trash2} />Remove this project…</>} busyLabel="Removing…" />
         </button>
       </div>
     </section>

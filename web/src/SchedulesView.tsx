@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, type ScheduleView } from './api';
 import { askConfirm } from './ConfirmDialog';
+import { Skeleton } from './Skeleton';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -34,7 +35,7 @@ export function SchedulesView({ pid, refreshKey, toast }: { pid: string; refresh
         <h1>Schedules</h1>
         <span class="summary">Repeating tasks. Each run is a new task on its own branch; runs missed while Specboard was off run once.</span>
       </div>
-      {!list ? <div class="placeholder">Loading schedules…</div> : <ScheduleList list={list} act={act} pid={pid} />}
+      {!list ? <Skeleton lines={4} label="Loading schedules…" /> : <ScheduleList list={list} act={act} pid={pid} />}
     </>
   );
 }

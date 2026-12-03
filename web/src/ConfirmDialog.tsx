@@ -4,6 +4,8 @@
 // Bacchic Burgundy danger style. The message is untrusted-safe: rendered as text, never HTML.
 import { render } from 'preact';
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { TriangleAlert } from 'lucide-preact';
+import { Icon } from './Icon';
 
 export interface ConfirmOptions {
   title: string;
@@ -22,6 +24,27 @@ export interface ConfirmOptions {
 
 let seq = 0;
 
+/** paths, IDs and branch names: the only parts of a dialog set in mono */
+const MONO_TOKEN = /[A-Za-z]:[\\/][^\s,;()]*[^\s,;().:]|(?<=^|\s)\/[^\s,;()]*[^\s,;().:]|\b(?:REQ|TASK|PROP|OUT)-[0-9A-Za-z]+\b|\b(?:specboard|spec)\/[^\s,;()]*[^\s,;().:]/g;
+
+/** Text with its path / ID / branch tokens wrapped in mono spans (still text, never HTML). */
+export function withMono(text: string): preact.ComponentChildren {
+  const out: preact.ComponentChildren[] = [];
+  let last = 0;
+  for (const m of text.matchAll(MONO_TOKEN)) {
+    const i = m.index ?? 0;
+    if (i > last) out.push(text.slice(last, i));
+    out.push(
+      <span class="mono" key={i}>
+        {m[0]}
+      </span>,
+    );
+    last = i + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
 export function ConfirmDialog({
   title,
   message,
@@ -39,8 +62,11 @@ export function ConfirmDialog({
   const cancelRef = useRef<HTMLButtonElement>(null);
   const id = useRef(`confirm-${++seq}`).current;
   useLayoutEffect(() => {
-    okRef.current?.focus();
+    // destructive: focus starts on Cancel (Enter then cancels); otherwise on the action
+    (destructive && cancelRef.current ? cancelRef.current : okRef.current)?.focus();
   }, []);
+  // acknowledgement dialogs (no Cancel) close with "Close" rather than "OK"
+  const okText = cancelLabel === null && confirmLabel === 'OK' ? 'Close' : confirmLabel;
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -76,16 +102,17 @@ export function ConfirmDialog({
         ref={ref}
         onKeyDown={onKeyDown}
       >
-        <h2 id={`${id}-title`}>{title}</h2>
+        <h2 class="dialog-title">
+          {destructive && <Icon icon={TriangleAlert} class="dialog-icon" />}
+          <span id={`${id}-title`}>{title}</span>
+        </h2>
         {(message || items?.length) && (
           <div id={`${id}-msg`} class="confirm-message">
-            {message && <p style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{message}</p>}
+            {message && <p class="confirm-text">{withMono(message)}</p>}
             {items && items.length > 0 && (
               <ul class="confirm-items">
                 {items.map((x, i) => (
-                  <li key={i} class="mono">
-                    {x}
-                  </li>
+                  <li key={i}>{withMono(x)}</li>
                 ))}
               </ul>
             )}
@@ -93,19 +120,19 @@ export function ConfirmDialog({
         )}
         {checkbox && (
           <label class="toggle confirm-check">
-            <input type="checkbox" checked={checked} disabled={checkbox.disabled} onChange={(e) => setChecked((e.target as HTMLInputElement).checked)} /> {checkbox.label}
+            <input type="checkbox" checked={checked} disabled={checkbox.disabled} onChange={(e) => setChecked((e.target as HTMLInputElement).checked)} /> <span>{withMono(checkbox.label)}</span>
             {checkbox.hint && <span class="hint"> {checkbox.hint}</span>}
           </label>
         )}
-        <div class="actions">
-          <button ref={okRef} type="button" class={`btn big ${destructive ? 'danger destructive' : 'primary'}`} onClick={() => result(true)}>
-            {confirmLabel}
-          </button>
+        <div class="dialog-actions">
           {cancelLabel !== null && (
             <button ref={cancelRef} type="button" class="btn big" onClick={() => result(false)}>
               {cancelLabel}
             </button>
           )}
+          <button ref={okRef} type="button" class={`btn big ${destructive ? 'danger destructive' : 'primary'}`} onClick={() => result(true)}>
+            {okText}
+          </button>
         </div>
       </div>
     </div>

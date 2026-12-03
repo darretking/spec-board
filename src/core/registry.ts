@@ -1,4 +1,5 @@
 // ProjectRegistry: registered projects (DB) ↔ ProjectService instances.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalRoot } from '../config/paths.js';
@@ -10,6 +11,25 @@ import { ProjectService, ServiceError, type RuntimeHooks } from './project-servi
 
 export function isSpecboardRepo(root: string): boolean {
   return fs.existsSync(path.join(root, 'board', 'config.yml'));
+}
+
+/**
+ * Git refuses to work in a repo owned by another OS user ("dubious ownership") unless the folder
+ * is listed in safe.directory. Every merge, worktree and board commit would fail later with a
+ * confusing error, so say so up front, with the exact command. Specboard never changes the
+ * user's git config itself.
+ */
+export function assertGitTrusted(root: string): void {
+  if (!fs.existsSync(path.join(root, '.git'))) return;
+  const r = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+  if (r.status !== 0 && /dubious ownership/i.test(r.stderr ?? '')) {
+    const p = root.replace(/\\/g, '/');
+    throw new ServiceError(
+      `Git won't work in ${root} because the folder belongs to another user account. If this is your repo, run: git config --global --add safe.directory ${p} — then add the project again.`,
+      'git_untrusted',
+      400,
+    );
+  }
 }
 
 export class ProjectRegistry {
@@ -55,6 +75,7 @@ export class ProjectRegistry {
     }
     const existing = this.store.getProjectByKey(key);
     if (existing) return existing;
+    assertGitTrusted(root);
     if (!isSpecboardRepo(root)) {
       if (!opts.init) throw new ServiceError(`${root} is not a Specboard repo (no board/config.yml). Initialise it first.`, 'not_initialised');
       initProject(root);

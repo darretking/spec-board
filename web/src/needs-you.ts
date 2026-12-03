@@ -8,20 +8,22 @@ function drawFavicon(count: number): string {
   c.height = 64;
   const g = c.getContext('2d');
   if (!g) return 'data:,';
-  // Logo: Smoky Black rounded square with a Merin's Fire square.
-  g.fillStyle = '#100C08';
+  // Logo: the mark's rounded square with its inner square; colours come from tokens.css.
+  const css = getComputedStyle(document.documentElement);
+  const tok = (name: string) => css.getPropertyValue(name).trim() || 'currentColor';
+  g.fillStyle = tok('--favicon-mark');
   roundRect(g, 4, 4, 56, 56, 12);
   g.fill();
-  g.fillStyle = '#FF9408';
+  g.fillStyle = tok('--favicon-accent');
   roundRect(g, 22, 22, 20, 20, 4);
   g.fill();
   if (count > 0) {
-    g.fillStyle = '#CA3F16';
+    g.fillStyle = tok('--favicon-badge');
     g.beginPath();
     g.arc(46, 18, 17, 0, Math.PI * 2);
     g.fill();
-    g.fillStyle = '#FFFFFF';
-    g.font = 'bold 22px Inter, system-ui, sans-serif';
+    g.fillStyle = tok('--favicon-badge-text');
+    g.font = "600 22px 'IBM Plex Sans', system-ui, sans-serif";
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.fillText(count > 9 ? '9+' : String(count), 46, 19);
@@ -98,6 +100,8 @@ export function needsYouKeyAction(e: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'c
   const el = (e.target ?? null) as HTMLElement | null;
   const tag = el?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return null;
+  // menus (the project switcher's type-to-select) and dialogs own their keys
+  if (typeof el?.closest === 'function' && el.closest('[role="menu"], [role="dialog"], [role="alertdialog"]')) return null;
   return e.shiftKey ? 'next_project' : 'next';
 }
 

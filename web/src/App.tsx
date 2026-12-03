@@ -12,18 +12,56 @@ import { SchedulesView } from './SchedulesView';
 import { AdoptedDock, OutsideDock, OutsideRow, type OutsideSel } from './Outside';
 import { CleanupSection, PlanReviewSection, RemoveProjectSection, TerminalSection, removeProjectFlow } from './SettingsExtra';
 import { boardRefetcher, isTurnBoundary, patchStatusLine, useOnScreen, visibleInterval } from './live';
+import type { LucideIcon } from 'lucide-preact';
+import { BookOpen, CalendarClock, ChartColumn, FilePenLine, FlaskConical, FolderPlus, GitBranch, History, Inbox, Menu, PanelLeftClose, PanelLeftOpen, Plus, Settings as SettingsIcon, SquareKanban, X } from 'lucide-preact';
+import { Icon, Spinner } from './Icon';
+import { Banner } from './Banner';
+import { ToastStack, useToasts } from './Toasts';
+import { ProjectSwitcher } from './ProjectSwitcher';
+import { Skeleton } from './Skeleton';
+import { getDensity, getRail, getTheme, RAIL_KEY, setDensity, setTheme, writePref, type DensityPref, type RailPref, type ThemePref } from './prefs';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
-const NAV: { id: View; label: string; milestone?: number }[] = [
-  { id: 'board', label: 'Board' },
-  { id: 'spec', label: 'Spec' },
-  { id: 'proposals', label: 'Proposals' },
-  { id: 'requests', label: 'Requests', milestone: 5 },
-  { id: 'usage', label: 'Usage' },
-  { id: 'schedules', label: 'Schedules' },
-  { id: 'changelog', label: 'Changelog' },
-  { id: 'settings', label: 'Settings' },
+const NAV: { id: View; label: string; icon: LucideIcon; milestone?: number }[] = [
+  { id: 'board', label: 'Board', icon: SquareKanban },
+  { id: 'requests', label: 'Requests', icon: Inbox, milestone: 5 },
+  { id: 'proposals', label: 'Proposals', icon: FilePenLine },
+  { id: 'spec', label: 'Spec', icon: BookOpen },
+  { id: 'usage', label: 'Usage', icon: ChartColumn },
+  { id: 'schedules', label: 'Schedules', icon: CalendarClock },
+  { id: 'changelog', label: 'Changelog', icon: History },
+  { id: 'settings', label: 'Settings', icon: SettingsIcon },
 ];
+/** side-menu groups (Settings sits alone at the bottom) */
+const NAV_GROUPS: { label: string; ids: View[] }[] = [
+  { label: 'Work', ids: ['board', 'requests', 'proposals', 'spec'] },
+  { label: 'Activity', ids: ['usage', 'schedules', 'changelog'] },
+];
+
+/** the connection banner shows after this long without the event stream */
+export const DISCONNECT_BANNER_MS = 2000;
+/** "Reconnected" stays this long */
+export const RECONNECTED_MS = 2000;
+
+/** matchMedia as state (false where matchMedia is missing). */
+function useMedia(query: string): boolean {
+  const mql = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(query) : null;
+  const [match, setMatch] = useState(!!mql?.matches);
+  useEffect(() => {
+    if (!mql) return;
+    const on = () => setMatch(mql.matches);
+    on();
+    mql.addEventListener?.('change', on);
+    return () => mql.removeEventListener?.('change', on);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query]);
+  return match;
+}
+
+const READ_ONLY_TEXT = (snap: BoardSnapshot) =>
+  snap.repoState.state === 'mid_op'
+    ? 'Your checkout has a merge or rebase in progress; the board is read-only until it finishes.'
+    : `Your checkout is on “${snap.repoState.branch ?? 'a detached HEAD'}”; the board is read-only until you switch back to “${snap.config.base_branch}”.`;
 
 /** R3-9: proposal flags carry the proposal id as their detail prefix ("PROP-007: …"). */
 export function flagProposal(detail: string): string | null {
@@ -50,7 +88,16 @@ export function App() {
   const [specTarget, setSpecTarget] = useState<{ path: string; section: string | null } | null>(null);
   const [filter, setFilter] = useState<Filter>({ kind: 'all' });
   const [dialog, setDialog] = useState<'new' | 'project' | null>(null);
-  const [toastMsg, setToastMsg] = useState<{ text: string; error: boolean } | null>(null);
+  const toasts = useToasts();
+  /** event stream: 'down' after 2 s without it, 'back' briefly after it returns */
+  const [conn, setConn] = useState<'ok' | 'down' | 'back'>('ok');
+  /** side menu: the drawer (below 1024px) and the rail preference */
+  const [navOpen, setNavOpen] = useState(false);
+  const [railPref, setRailPref] = useState<RailPref>(getRail);
+  const drawerMode = useMedia('(max-width: 1023.98px)');
+  const midWidth = useMedia('(min-width: 1024px) and (max-width: 1279.98px)');
+  const wideWidth = useMedia('(min-width: 1280px)');
+  const isRail = (midWidth && railPref !== 'expanded') || (wideWidth && railPref === 'collapsed');
   const [liveMsgs, setLiveMsgs] = useState<MessageView[]>([]);
   const [now, setNow] = useState(Date.now());
   const [agents, setAgents] = useState<{ running: number; max: number } | null>(null);
@@ -72,10 +119,7 @@ export function App() {
   const [demoBusy, setDemoBusy] = useState(false);
   const [demoStage, setDemoStage] = useState<DemoStage | null>(null);
 
-  const toast = useCallback((text: string, error = false) => {
-    setToastMsg({ text, error });
-    window.setTimeout(() => setToastMsg((t) => (t?.text === text ? null : t)), error ? 6000 : 2500);
-  }, []);
+  const toast = toasts.push;
 
   const loadProjects = useCallback(async () => {
     const ps = await api.projects();
@@ -126,6 +170,9 @@ export function App() {
     }
   }, [pid, loadBoard]);
 
+  const downTimer = useRef<number | undefined>(undefined);
+  const backTimer = useRef<number | undefined>(undefined);
+
   // Live updates (D-37): refetch on every (re)connect. Only board-level events refetch the
   // snapshot, debounced and coalesced (boardRefetcher); `message` events only append to the open
   // conversation and `status_line` events patch the card in place — an agent turn streams
@@ -168,6 +215,15 @@ export function App() {
         refetch();
       },
       () => {
+        // (re)connected: clear a pending disconnect; a shown banner turns into "Reconnected"
+        window.clearTimeout(downTimer.current);
+        downTimer.current = undefined;
+        setConn((c) => {
+          if (c !== 'down') return c;
+          window.clearTimeout(backTimer.current);
+          backTimer.current = window.setTimeout(() => setConn('ok'), RECONNECTED_MS);
+          return 'back';
+        });
         void loadProjects();
         void api
           .settings()
@@ -176,10 +232,20 @@ export function App() {
         setConnGen((g) => g + 1);
         refetch();
       },
+      () => {
+        // the stream dropped (EventSource retries by itself): banner only after 2 s
+        if (downTimer.current !== undefined) return;
+        downTimer.current = window.setTimeout(() => {
+          window.clearTimeout(backTimer.current);
+          setConn('down');
+        }, DISCONNECT_BANNER_MS);
+      },
     );
     return () => {
       off();
       board.dispose();
+      window.clearTimeout(downTimer.current);
+      window.clearTimeout(backTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadBoard, loadProjects]);
@@ -329,6 +395,73 @@ export function App() {
     if (!project) return;
     if (await removeProjectFlow(project, toast)) await loadProjects();
   };
+  // the drawer (below 1024px): Escape closes, focus is trapped while open and returns to the menu
+  // button; while closed it is inert (no keyboard focus inside a hidden pane)
+  const navRef = useRef<HTMLElement>(null);
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    if (drawerMode && !navOpen) nav.setAttribute('inert', '');
+    else nav.removeAttribute('inert');
+  }, [drawerMode, navOpen, projects]);
+  useEffect(() => {
+    if (!drawerMode && navOpen) setNavOpen(false);
+  }, [drawerMode, navOpen]);
+  useEffect(() => {
+    if (!navOpen) return;
+    const nav = navRef.current;
+    nav?.querySelector<HTMLElement>('.drawer-close')?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      // only keys pressed inside the drawer: a dialog or menu opened from it owns its own keys
+      if (!nav || !nav.contains(document.activeElement)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeNav();
+      } else if (e.key === 'Tab' && nav) {
+        const els = [...nav.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input, select, [tabindex]:not([tabindex="-1"])')].filter((x) => x.offsetParent !== null || x === document.activeElement);
+        if (!els.length) return;
+        const i = els.indexOf(document.activeElement as HTMLElement);
+        if (e.shiftKey && (i <= 0 || i === -1)) {
+          e.preventDefault();
+          els[els.length - 1]!.focus();
+        } else if (!e.shiftKey && i === els.length - 1) {
+          e.preventDefault();
+          els[0]!.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navOpen]);
+  const closeNav = () => {
+    setNavOpen(false);
+    menuBtnRef.current?.focus();
+  };
+  /**
+   * Switcher actions close the drawer first (no trap or Escape left over a dialog they open) and
+   * park focus on the menu button, so dialogs restore focus to a reachable element, not the inert
+   * drawer.
+   */
+  const fromDrawer = (fn: () => void) => () => {
+    if (navOpen) {
+      setNavOpen(false);
+      navRef.current?.setAttribute('inert', '');
+      menuBtnRef.current?.focus();
+    }
+    fn();
+  };
+  const go = (v: View) => {
+    setView(v);
+    if (navOpen) closeNav();
+  };
+  const toggleRail = () => {
+    const next: RailPref = isRail ? 'expanded' : 'collapsed';
+    setRailPref(next);
+    writePref(RAIL_KEY, next);
+  };
+
   const selTask = selected?.kind === 'task' ? snap?.tasks.find((t) => t.id === selected.id) : undefined;
   const selReq = selected?.kind === 'request' ? snap?.requests.find((r) => r.id === selected.id) : undefined;
   const pendingProposals = snap?.proposals.filter((p) => p.status === 'pending').length ?? 0;
@@ -347,67 +480,114 @@ export function App() {
     return `${open.length} open request${open.length === 1 ? '' : 's'} · ${tasks} task${tasks === 1 ? '' : 's'} · updated ${relTime(snap.generatedAt, now)}`;
   }, [snap, now]);
 
-  if (projects === null) return <div class="main">Loading…</div>;
+  if (projects === null)
+    return (
+      <div class="main boot">
+        <Skeleton variant="board" label="Loading…" />
+      </div>
+    );
+
+  const navItem = (id: View) => {
+    const n = NAV.find((x) => x.id === id)!;
+    const count = id === 'proposals' ? pendingProposals : 0;
+    return (
+      <button
+        key={n.id}
+        class={`nav-item${view === n.id ? ' active' : ''}`}
+        aria-current={view === n.id ? 'page' : undefined}
+        title={isRail ? `${n.label}${count ? ` · ${count}` : ''}` : undefined}
+        onClick={() => go(n.id)}
+      >
+        <Icon icon={n.icon} />
+        <span class="nav-text">{n.label}</span>
+        {count > 0 && <span class={`nav-count${id === 'proposals' ? ' review' : ''}`}>{count}</span>}
+      </button>
+    );
+  };
+  const readOnly = !!snap && snap.repoState.state !== 'ok' && snap.repoState.state !== 'not_repo';
 
   return (
-    <div class="app" onClick={maybeAskNotificationPermission}>
-      <nav class="sidebar" aria-label="Main">
+    <div class={`app${navOpen ? ' nav-open' : ''}`} data-rail={railPref === 'auto' ? undefined : railPref} onClick={maybeAskNotificationPermission}>
+      {navOpen && <div class="drawer-backdrop" onClick={closeNav} />}
+      <nav class="sidebar" id="side-menu" aria-label="Main" ref={navRef}>
         <div class="logo">
           <span class="logo-mark" aria-hidden="true">
             <span />
           </span>
           <span class="logo-name">specboard</span>
+          <button class="icon-btn drawer-close" aria-label="Close menu" title="Close menu" onClick={closeNav}>
+            <Icon icon={X} />
+          </button>
         </div>
-        <div class="side-label" id="proj-label">
-          Project
-        </div>
-        <select
-          class="project-select"
-          aria-labelledby="proj-label"
-          value={pid ?? ''}
-          onChange={(e) => {
-            const v = (e.target as HTMLSelectElement).value;
-            if (v === '__add') setDialog('project');
-            else if (v === '__demo') void installDemo();
-            else if (v === '__remove') void removeCurrent();
-            else setPid(v);
-          }}
-        >
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-          <option value="__add">Add project…</option>
-          {!hasDemo && (
-            <option value="__demo" disabled={demoBusy}>
-              Try the demo project
-            </option>
-          )}
-          {project && <option value="__remove">Remove this project…</option>}
-        </select>
+        <ProjectSwitcher
+          projects={projects}
+          current={project}
+          baseBranch={snap && snap.project.id === pid ? snap.config.base_branch : null}
+          hasDemo={hasDemo}
+          demoBusy={demoBusy}
+          onSelect={(id) => fromDrawer(() => setPid(id))()}
+          onAdd={fromDrawer(() => setDialog('project'))}
+          onDemo={fromDrawer(() => void installDemo())}
+          onRemove={fromDrawer(() => void removeCurrent())}
+        />
         {demoBusy && projects.length > 0 && (
           <div class="hint demo-progress" role="status">
-            Installing the demo: {DEMO_STAGE_LABEL[demoStage ?? 'verifying']}…
+            <Spinner />
+            <span>Installing the demo: {DEMO_STAGE_LABEL[demoStage ?? 'verifying']}…</span>
           </div>
         )}
-        {NAV.map((n) => (
-          <button key={n.id} class={`nav-item${view === n.id ? ' active' : ''}`} aria-current={view === n.id ? 'page' : undefined} onClick={() => setView(n.id)}>
-            <span>{n.label}</span>
-            {n.id === 'proposals' && pendingProposals > 0 && <span class="count-badge">{pendingProposals}</span>}
-          </button>
+        {NAV_GROUPS.map((g) => (
+          <div class="nav-group" key={g.label}>
+            <div class="nav-label">{g.label}</div>
+            {g.ids.map(navItem)}
+          </div>
         ))}
         <div class="side-grow" />
-        {snap && (
-          <div class="repo-status">
-            {snap.repoState.state === 'ok' || snap.repoState.state === 'not_repo' ? '● watching repo' : '● board read-only'}
-            <br />
-            {snap.repoState.branch ?? snap.config.base_branch} · {agentInfo ? `${agentInfo.running} of ${agentInfo.max} agents running` : ''}
+        <div class="nav-group nav-bottom">{navItem('settings')}</div>
+        <div class="side-footer">
+          <div class="foot-row" title={snap ? (readOnly ? READ_ONLY_TEXT(snap) : 'Specboard watches this checkout and refreshes the board when it changes.') : undefined}>
+            <span class={`state-dot${!snap ? '' : readOnly ? ' warn' : ' ok'}`} aria-hidden="true" />
+            <span class="foot-text">{!snap ? 'Connecting…' : readOnly ? 'Board read-only' : 'Watching repo'}</span>
           </div>
-        )}
+          <div class="foot-row" title={snap ? `Branch: ${snap.repoState.branch ?? snap.config.base_branch}` : undefined}>
+            <Icon icon={GitBranch} size={14} />
+            <span class="foot-text mono">{snap ? (snap.repoState.branch ?? snap.config.base_branch) : '—'}</span>
+          </div>
+          <div class="foot-row" title={agentInfo ? `${agentInfo.running} of ${agentInfo.max} agent slots running` : undefined}>
+            <span class="foot-text mono num">{agentInfo ? `${agentInfo.running} / ${agentInfo.max} running` : '— running'}</span>
+            <span class="slots" aria-hidden="true">
+              {Array.from({ length: Math.min(16, agentInfo?.max ?? 3) }, (_, i) => (
+                <span key={i} class={`slot${agentInfo && i < agentInfo.running ? ' on' : ''}`} />
+              ))}
+            </span>
+          </div>
+        </div>
+        <button class="rail-toggle" aria-expanded={!isRail} aria-controls="side-menu" aria-label={isRail ? 'Expand menu' : 'Collapse menu'} title={isRail ? 'Expand menu' : 'Collapse menu'} onClick={toggleRail}>
+          <Icon icon={isRail ? PanelLeftOpen : PanelLeftClose} />
+          <span class="nav-text">{isRail ? 'Expand' : 'Collapse'}</span>
+        </button>
       </nav>
 
       <main class="main">
+        <div class="topbar">
+          <button ref={menuBtnRef} class="icon-btn menu-btn" aria-label="Open menu" title="Open menu" aria-expanded={navOpen} aria-controls="side-menu" onClick={() => setNavOpen(true)}>
+            <Icon icon={Menu} />
+          </button>
+          <span class="logo-mark" aria-hidden="true">
+            <span />
+          </span>
+          <span class="topbar-project">{project?.name ?? 'specboard'}</span>
+        </div>
+        {conn !== 'ok' &&
+          (conn === 'down' ? (
+            <Banner tone="error" role="alert" label="Disconnected" class="conn-banner">
+              Lost the connection to the Specboard server; reconnecting…
+            </Banner>
+          ) : (
+            <Banner tone="success" role="status" label="Reconnected" class="conn-banner">
+              Live updates are back.
+            </Banner>
+          ))}
         {projects.length === 0 ? (
           <Welcome onAdd={() => setDialog('project')} onDemo={() => void installDemo()} busy={demoBusy} stage={demoStage} />
         ) : view === 'board' ? (
@@ -423,11 +603,12 @@ export function App() {
                   if (next) openFlag(next.entityId, next.detail);
                   else toast('Nothing needs you right now.');
                 }}
-                title="Open the next card that needs you (J)"
+                title="Open the next card that needs you (J · Shift+J: next project)"
               >
-                {needsCount} need{needsCount === 1 ? 's' : ''} you
+                {needsCount > 0 && <span class="needs-dot" aria-hidden="true" />}
+                <span class="num">{needsCount}</span> need{needsCount === 1 ? 's' : ''} you
               </button>
-              <label class="toggle" title="Free agent slots pick up Planned tasks automatically (agent-filed tasks still plan first and wait for you)">
+              <label class="toggle switch" title="Free agent slots pick up Planned tasks automatically (agent-filed tasks still plan first and wait for you)">
                 <input
                   type="checkbox"
                   checked={project?.autoPickup ?? false}
@@ -463,15 +644,14 @@ export function App() {
                 <option value="request">Group: Request</option>
               </select>
               <button class="btn primary" onClick={() => setDialog('new')}>
-                + New request
+                <Icon icon={Plus} />
+                New request
               </button>
             </div>
-            {snap && snap.repoState.state !== 'ok' && snap.repoState.state !== 'not_repo' && (
-              <div class="banner" role="status">
-                {snap.repoState.state === 'mid_op'
-                  ? 'Your checkout has a merge or rebase in progress; the board is read-only until it finishes.'
-                  : `Your checkout is on “${snap.repoState.branch ?? 'a detached HEAD'}”; the board is read-only until you switch back to “${snap.config.base_branch}”.`}
-              </div>
+            {snap && readOnly && (
+              <Banner tone="warning" role="status" label="Board read-only">
+                {READ_ONLY_TEXT(snap)}
+              </Banner>
             )}
             {snap && snap.baseBehind?.length > 0 && <BaseBehindBanner entries={snap.baseBehind} />}
             {snap ? (
@@ -490,7 +670,7 @@ export function App() {
                 highlightRequest={openProposalRequest}
               />
             ) : (
-              <div class="placeholder">Loading board…</div>
+              <Skeleton variant="board" label="Loading board…" />
             )}
             {snap && (
               <div ref={outsideRef} class="outside-sentinel">
@@ -523,7 +703,10 @@ export function App() {
             <div class="header">
               <h1>{NAV.find((n) => n.id === view)?.label}</h1>
             </div>
-            <div class="placeholder">Coming in milestone {NAV.find((n) => n.id === view)?.milestone}.</div>
+            <div class="placeholder empty">
+              <Icon icon={NAV.find((n) => n.id === view)?.icon ?? Inbox} size={20} />
+              <span>Coming in milestone {NAV.find((n) => n.id === view)?.milestone}.</span>
+            </div>
           </>
         )}
       </main>
@@ -627,11 +810,7 @@ export function App() {
           }}
         />
       )}
-      {toastMsg && (
-        <div class={`toast${toastMsg.error ? ' error' : ''}`} role={toastMsg.error ? 'alert' : 'status'}>
-          {toastMsg.text}
-        </div>
-      )}
+      <ToastStack items={toasts.items} onDismiss={toasts.dismiss} />
     </div>
   );
 }
@@ -641,9 +820,9 @@ export function BaseBehindBanner({ entries }: { entries: BoardSnapshot['baseBehi
   const base = entries[0]!.base;
   const what = entries.map((e) => `${e.taskId} (PR #${e.prNumber})`).join(', ');
   return (
-    <div class="banner base-behind" role="status">
+    <Banner tone="warning" role="status" class="base-behind" label="Stale base">
       Your {base} is behind origin: {what} {entries.length === 1 ? 'was' : 'were'} merged on GitHub. Tasks that depend on {entries.length === 1 ? 'it' : 'them'} wait until you pull — run <code>git pull</code> on {base} in your checkout.
-    </div>
+    </Banner>
   );
 }
 
@@ -658,21 +837,24 @@ export const DEMO_STAGE_LABEL: Record<DemoStage, string> = {
 
 export function Welcome({ onAdd, onDemo, busy = false, stage = null }: { onAdd: () => void; onDemo: () => void; busy?: boolean; stage?: DemoStage | null }) {
   return (
-    <div class="section" style={{ maxWidth: 560 }}>
-      <h1 style={{ margin: 0 }}>Welcome to Specboard</h1>
+    <div class="section welcome">
+      <h1>Welcome to Specboard</h1>
       <p>Add a project folder to get started. Specboard creates board/ and spec/ in it if they are missing.</p>
       <div class="actions">
-        <button class="btn primary" disabled={busy} onClick={onDemo}>
+        <button class="btn primary" disabled={busy} aria-busy={busy ? 'true' : undefined} onClick={onDemo}>
+          {busy ? <Spinner /> : <Icon icon={FlaskConical} />}
           Try the demo project
         </button>
         <button class="btn" onClick={onAdd}>
+          <Icon icon={FolderPlus} />
           Add project…
         </button>
       </div>
       <span class="hint">Clones a small sample app with one request already through the whole flow. Remove it any time.</span>
       {busy && (
         <div class="hint demo-progress" role="status">
-          Installing the demo: {DEMO_STAGE_LABEL[stage ?? 'verifying']}…
+          <Spinner />
+          <span>Installing the demo: {DEMO_STAGE_LABEL[stage ?? 'verifying']}…</span>
         </div>
       )}
     </div>
@@ -693,7 +875,24 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
   }, [onClose]);
   return (
     <div class="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div class="dialog" role="dialog" aria-modal="true" aria-label={title} ref={ref}>
+      <div
+        class="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        ref={ref}
+        onKeyDown={(e) => {
+          if (e.key !== 'Tab') return;
+          // focus trap: Tab / Shift+Tab cycle through the dialog's own controls
+          const els = [...(ref.current?.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])].filter((x) => !x.hasAttribute('disabled'));
+          if (!els.length) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const i = els.indexOf(document.activeElement as HTMLElement);
+          const next = i < 0 ? (e.shiftKey ? els.length - 1 : 0) : (i + (e.shiftKey ? -1 : 1) + els.length) % els.length;
+          els[next]!.focus();
+        }}
+      >
         <h2>{title}</h2>
         {children}
       </div>
@@ -868,6 +1067,69 @@ function AddProjectDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (pat
   );
 }
 
+/** Settings → Appearance: theme and density (client-only, remembered in this browser). */
+export function AppearanceSection() {
+  const [theme, setT] = useState<ThemePref>(getTheme);
+  const [density, setD] = useState<DensityPref>(getDensity);
+  const themes: { id: ThemePref; label: string }[] = [
+    { id: 'system', label: 'System' },
+    { id: 'light', label: 'Light' },
+    { id: 'dark', label: 'Dark' },
+  ];
+  const densities: { id: DensityPref; label: string }[] = [
+    { id: 'comfortable', label: 'Comfortable' },
+    { id: 'compact', label: 'Compact' },
+  ];
+  return (
+    <section class="section appearance" aria-label="Appearance">
+      <h3>Appearance</h3>
+      <div class="field-row">
+        <span class="field-label" id="theme-label">
+          Theme
+        </span>
+        <div class="seg" role="group" aria-labelledby="theme-label">
+          {themes.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              class="seg-btn"
+              aria-pressed={theme === t.id}
+              onClick={() => {
+                setTheme(t.id);
+                setT(t.id);
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div class="field-row">
+        <span class="field-label" id="density-label">
+          Density
+        </span>
+        <div class="seg" role="group" aria-labelledby="density-label">
+          {densities.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              class="seg-btn"
+              aria-pressed={density === d.id}
+              onClick={() => {
+                setDensity(d.id);
+                setD(d.id);
+              }}
+            >
+              {d.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <span class="hint">Stored in this browser only.</span>
+    </section>
+  );
+}
+
 function SettingsView({
   toast,
   projects,
@@ -889,7 +1151,7 @@ function SettingsView({
       setTerminal(JSON.stringify(x.terminal_command));
     });
   }, []);
-  if (!s) return <div class="placeholder">Loading settings…</div>;
+  if (!s) return <Skeleton lines={6} label="Loading settings…" />;
   const save = async (patch: Partial<Settings>) => {
     try {
       setS(await api.patchSettings(patch));
@@ -903,7 +1165,9 @@ function SettingsView({
       <div class="header">
         <h1>Settings</h1>
       </div>
-      <div class="section" style={{ maxWidth: 640, gap: 16 }}>
+      <div class="section settings">
+        <AppearanceSection />
+        <h3>Agents and server</h3>
         <label class="field">
           <span>Max concurrent agents</span>
           <input type="number" min={1} max={16} value={s.max_agents} onChange={(e) => save({ max_agents: Number((e.target as HTMLInputElement).value) })} />

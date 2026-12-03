@@ -175,10 +175,11 @@ export const api = {
   patchSettings: (patch: Partial<Settings>) => call<Settings>('PATCH', '/api/settings', patch),
 };
 
-/** One shared EventSource with reconnect callbacks. */
-export function connectEvents(onEvent: (e: SeqEvent) => void, onOpen: () => void): () => void {
+/** One shared EventSource with reconnect callbacks (onDisconnect: the stream errored or dropped). */
+export function connectEvents(onEvent: (e: SeqEvent) => void, onOpen: () => void, onDisconnect?: () => void): () => void {
   const es = new EventSource('/api/events');
   es.onopen = () => onOpen();
+  if (onDisconnect) es.onerror = () => onDisconnect();
   es.onmessage = (m) => {
     try {
       onEvent(JSON.parse(m.data) as SeqEvent);
