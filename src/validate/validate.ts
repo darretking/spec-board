@@ -5,10 +5,11 @@ import { idFromFileName, parseId } from '../model/ids.js';
 import { FenceTracker, findUnclosedFence, getSection, normalizeNewlines, parseMarkdownDoc } from '../model/markdown.js';
 import { parseFilesSection, proposalPathProblem, readProposalFrontmatter } from '../model/proposal.js';
 import { BoardRepo, readTextFile } from '../model/repo.js';
-import { readRequestFrontmatter } from '../model/request.js';
+import { invalidReviewFocus, readRequestFrontmatter } from '../model/request.js';
 import { specPathProblem } from '../model/specpath.js';
 import { FRAGMENT_RE, headings, splitSpecRef } from '../model/slug.js';
-import { readTaskFrontmatter } from '../model/task.js';
+import { invalidPlanKeys, readTaskFrontmatter } from '../model/task.js';
+import { planPathProblem } from '../model/plan.js';
 import type {
   EntityId,
   IdKind,
@@ -293,6 +294,16 @@ function run(root: string, issues: Issues): void {
     if (reason !== null && reason !== undefined && (/[\r\n]/.test(reason) || reason.length > 200)) issues.error(t.path, 'model_reason must be one line of at most 200 characters');
     if (t.fm.model && !reason?.trim()) issues.warning(t.path, `model ${t.fm.model} is set without a model_reason`);
   }
+
+  // ---- M15 (R15-4): structured plan keys are read leniently; a bad shape is a warning ----
+  for (const t of tasks) {
+    for (const k of Object.keys(invalidPlanKeys(t.fm))) issues.warning(t.path, `${k} has an invalid shape; it is ignored (kept in the file)`);
+    for (const f of t.fm.files ?? []) {
+      const pr = planPathProblem(f.path);
+      if (pr) issues.warning(t.path, `files entry "${f.path}" ${pr}`);
+    }
+  }
+  for (const r of requests) if (invalidReviewFocus(r.fm) !== undefined) issues.warning(r.path, 'review_focus must be a list of strings; it is ignored (kept in the file)');
 
   // ---- Rule 4: referential integrity ----
   for (const r of requests) {

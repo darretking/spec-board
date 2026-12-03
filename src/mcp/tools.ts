@@ -23,6 +23,9 @@ import { MODEL_TIERS, type ModelTier } from '../model/types.js';
 import { escalateOnChangesRequested, type StepResult } from '../core/escalation.js';
 import { tierIndex, tierLabel } from '../agent/models.js';
 import { parseCriteria, verificationProblem, type VerificationSubmission } from '../core/verify.js';
+import { checkLine, fileMap, planChecks, taskContractProblems } from '../core/plan-checks.js';
+import { hasPlanHeader, renderSteps } from '../model/plan.js';
+import type { PlanFile, PlanStep, TaskInterfaces } from '../model/types.js';
 
 export interface ToolDeps {
   registry: ProjectRegistry;
@@ -65,6 +68,36 @@ export const MAX_TODOS_PER_SESSION = 5;
 /** ask_user batch size and options (R5-5). */
 export const MAX_QUESTIONS = 4;
 export const MAX_OPTIONS = 6;
+
+/** M15 (R15-10): create_task / update_task arguments above this size (serialized JSON) are refused. */
+export const MAX_TASK_ARGS_BYTES = 16 * 1024;
+
+// M15 (§1.2 as amended by R15-6, R15-10): the structured plan shapes
+const planFileShape = z.object({
+  path: z.string().min(1).max(300).describe('repo-relative, forward slashes'),
+  action: z.enum(['create', 'modify', 'test', 'delete']),
+  role: z.string().min(1).max(200).describe('its single responsibility'),
+});
+const interfacesShape = z
+  .object({
+    consumes: z.array(z.object({ name: z.string().min(1).max(120), signature: z.string().min(1).max(500), from: z.string().regex(/^(TASK-\d+|existing)$/) })).max(12).default([]),
+    produces: z.array(z.object({ name: z.string().min(1).max(120), signature: z.string().min(1).max(500) })).max(12).default([]),
+  })
+  .describe('consumes: what this task uses from an earlier task (from: TASK-n) or existing code (from: "existing"); produces: what later tasks use. Exact signatures.');
+const stepShape = z.object({
+  kind: z.enum(['test', 'run', 'implement', 'other']),
+  text: z.string().min(1).max(600).describe('one checkable action'),
+  command: z.string().max(300).optional().describe('kind "run": the exact command'),
+  expect: z.enum(['fail', 'pass']).optional().describe('kind "run": the expected result'),
+  focus: z.array(z.number().int().min(1).max(6)).max(6).optional().describe('the review-focus item numbers this test step covers'),
+  code: z.string().max(2000).optional().describe('only exact text the spec fixes, or an otherwise undetermined algorithm'),
+});
+const contractShape = {
+  files: z.array(planFileShape).max(25).optional().describe('every file the task creates, modifies, tests or deletes (an existing test file is "modify")'),
+  interfaces: interfacesShape.optional(),
+  steps: z.array(stepShape).max(20).optional().describe('test first: test → run (expect fail) → implement → run (expect pass)'),
+  no_tests: z.string().max(300).optional().describe('"no tests" escape: the reason (≥ 10 characters), e.g. docs-only'),
+};
 
 /** A refusal shown to the agent as a tool error. */
 export class ToolError extends Error {}
@@ -389,18 +422,44 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: 'set_plan',
-    description: "Write the request's Plan section (Markdown; replaces it).",
-    shape: { markdown: z.string().min(1) },
+    description:
+      "Write the plan header (replaces the whole header): goal (one sentence), architecture (2–3 sentences), tech_stack (one line), spec (the spec files it relies on, \"path\" or \"path#slug\"), global_constraints (project-wide requirements from the spec and the request, one line each), review_focus (up to 6 likely failure modes no task would otherwise test, most likely first; tag the covering test step with focus: [n]) and an optional short approach.",
+    shape: {
+      goal: z.string().min(1).max(300),
+      architecture: z.string().min(1).max(1200),
+      tech_stack: z.string().max(300).optional(),
+      spec: z.array(z.string()).max(20).default([]),
+      global_constraints: z.array(z.string().min(1).max(200)).max(12).default([]),
+      review_focus: z.array(z.string().min(1).max(300)).max(6).default([]),
+      approach: z.string().max(4000).default(''),
+    },
     audience: ['planner'],
     run: (ctx, a) => {
       const { req } = gatePlanner(ctx);
-      ctx.svc.setRequestSection(req.frontmatter.id, 'Plan', String(a.markdown));
-      return 'Plan saved.';
+      const spec = (a.spec as string[]) ?? [];
+      for (const r of spec) {
+        const [p, frag, extra] = r.split('#');
+        if (extra !== undefined || (frag !== undefined && !/^[\p{L}\p{N}_-]+$/u.test(frag))) throw new ToolError(`spec: "${r}" is not "path" or "path#section-slug".`);
+        normalizeSpecPath(p!.replace(/^spec\//i, ''));
+      }
+      const focus = ((a.review_focus as string[]) ?? []).map((x) => oneLine(x));
+      ctx.svc.setRequestPlan(req.frontmatter.id, {
+        goal: String(a.goal),
+        architecture: String(a.architecture),
+        tech_stack: a.tech_stack === undefined ? undefined : String(a.tech_stack),
+        spec: spec.map((x) => x.replace(/^spec\//i, '')),
+        global_constraints: ((a.global_constraints as string[]) ?? []).map((x) => oneLine(x)),
+        review_focus: focus,
+        approach: String(a.approach ?? ''),
+      });
+      // R15-6: the item numbers are what test steps tag
+      const list = focus.length ? ` Review focus: ${focus.map((x, i) => `${i + 1}. ${clip(x, 60)}`).join(' · ')}. Tag the test step that covers item n with focus: [n]; renumbering the list means re-tagging those steps (update_task).` : '';
+      return `Plan header saved (it replaces the whole header).${list}`;
     },
   },
   {
     name: 'create_task',
-    description: `Create one small draft task (one focused session) under this request. depends_on may name tasks you created earlier in this round. At most ${MAX_PLANNER_TASKS} tasks.`,
+    description: `Create one draft task (one focused session that carries its own test cycle) under this request, with its Files, Interfaces and Steps (test first) — or no_tests with a reason. depends_on may name tasks you created earlier in this round. At most ${MAX_PLANNER_TASKS} tasks.`,
     shape: {
       title: z.string().min(1),
       description: z.string(),
@@ -410,10 +469,12 @@ const TOOLS: ToolDef[] = [
       order: z.number().int().min(1).optional(),
       model: z.enum(MODEL_TIERS).optional().describe('model tier for this task: haiku = small mechanical, sonnet = normal, opus = design-heavy or risky'),
       model_reason: z.string().max(200).optional().describe('one line: why this tier'),
+      ...contractShape,
     },
     audience: ['planner'],
     run: (ctx, a) => {
       const { req } = gatePlanner(ctx);
+      argsSize(a);
       const rid = req.frontmatter.id;
       const tasks = req.frontmatter.tasks.map((t) => ctx.svc.repo.readTask(t)).filter((t): t is TaskDoc => !!t);
       const drafts = tasks.filter((t) => t.frontmatter.status === 'draft');
@@ -430,6 +491,8 @@ const TOOLS: ToolDef[] = [
       }
       const order = a.order as number | undefined;
       if (order !== undefined && order > drafts.length + 1) throw new ToolError(`order must be between 1 and ${drafts.length + 1}.`);
+      const contract = contractOf(a);
+      contractCheck(ctx, contract, new Set(drafts.map((t) => t.frontmatter.id)));
       const td = req.frontmatter.task_defaults;
       // M14 (§2.2): tiers are required when per-task tiers are on, ignored when off
       let tier: ModelTier | null = null;
@@ -461,6 +524,7 @@ const TOOLS: ToolDef[] = [
         model: tier,
         model_reason: reason,
         model_set_by: tier ? 'planner' : null,
+        ...definedContract(contract),
       });
       return `Created ${doc.frontmatter.id} (draft): ${doc.frontmatter.title}${tier ? ` · ${tier}${capNote}` : ''}`;
     },
@@ -487,6 +551,74 @@ const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'update_task',
+    description:
+      'Change one draft task in place (for example to fix a plan reviewer finding): any of title, description, acceptance, spec_refs, depends_on, files, interfaces, steps, no_tests ("" clears it). Fields you leave out stay. Model fields change only with set_task_model.',
+    shape: {
+      task: z.string().regex(/^TASK-\d+$/),
+      title: z.string().min(1).optional(),
+      description: z.string().optional(),
+      acceptance: z.string().optional(),
+      spec_refs: z.array(z.string()).optional(),
+      depends_on: z.array(z.string()).optional(),
+      ...contractShape,
+      model: z.unknown().optional().describe('not accepted: use set_task_model'),
+      model_reason: z.unknown().optional().describe('not accepted: use set_task_model'),
+    },
+    audience: ['planner'],
+    run: (ctx, a) => {
+      const { req } = gatePlanner(ctx);
+      argsSize(a);
+      const rid = req.frontmatter.id;
+      const id = String(a.task);
+      const t = ctx.svc.repo.readTask(id);
+      if (!t || t.frontmatter.parent !== rid || t.frontmatter.status !== 'draft') throw new ToolError(`${id} is not a draft task of ${rid}.`);
+      if ((a as { model?: unknown }).model !== undefined || (a as { model_reason?: unknown }).model_reason !== undefined) throw new ToolError('update_task never changes the model; use set_task_model.');
+      const drafts = req.frontmatter.tasks.map((x) => ctx.svc.repo.readTask(x)).filter((x): x is TaskDoc => x?.frontmatter.status === 'draft');
+      const ids = new Set(drafts.map((x) => x.frontmatter.id));
+      const deps = a.depends_on === undefined ? undefined : [...new Set(a.depends_on as string[])];
+      if (deps) {
+        for (const d of deps) if (d === id || !ids.has(d)) throw new ToolError(`depends_on: ${d} is not another draft task of ${rid}.`);
+        // no cycles: nothing `id` would depend on may (transitively) depend on `id`
+        const dep = new Map(drafts.map((x) => [x.frontmatter.id, x.frontmatter.id === id ? deps : x.frontmatter.depends_on]));
+        const seen = new Set<string>();
+        const stack = [...deps];
+        while (stack.length) {
+          const n = stack.pop()!;
+          if (n === id) throw new ToolError(`depends_on: that would make a cycle through ${id}.`);
+          if (seen.has(n)) continue;
+          seen.add(n);
+          stack.push(...(dep.get(n) ?? []));
+        }
+      }
+      const refs = a.spec_refs as string[] | undefined;
+      for (const r of refs ?? []) {
+        const [p, frag, extra] = r.split('#');
+        if (extra !== undefined || (frag !== undefined && !/^[\p{L}\p{N}_-]+$/u.test(frag))) throw new ToolError(`spec_refs: "${r}" is not "path" or "path#section-slug".`);
+        normalizeSpecPath(p!);
+      }
+      const given = contractOf(a);
+      const f = t.frontmatter;
+      const merged = {
+        files: given.files ?? f.files ?? [],
+        interfaces: given.interfaces ?? f.interfaces ?? { consumes: [], produces: [] },
+        steps: given.steps ?? f.steps ?? [],
+        no_tests: given.no_tests !== undefined ? (given.no_tests.trim() ? given.no_tests : undefined) : f.no_tests,
+      };
+      contractCheck(ctx, merged, new Set([...ids].filter((x) => x !== id)));
+      ctx.svc.updateDraftTask(id, {
+        title: a.title === undefined ? undefined : String(a.title),
+        description: a.description === undefined ? undefined : String(a.description),
+        acceptance: a.acceptance === undefined ? undefined : String(a.acceptance),
+        spec_refs: refs,
+        depends_on: deps,
+        ...definedContract(given),
+      });
+      const changed = Object.keys(a).filter((k) => k !== 'task' && a[k] !== undefined);
+      return `Updated ${id}: ${changed.join(', ') || 'nothing'}.`;
+    },
+  },
+  {
     name: 'finish_planning',
     description:
       'Submit the plan: needs ≥ 1 draft task, a Plan and Acceptance criteria. Pass the Spec impact text (e.g. "None — <reason>" when no spec file changes). An independent reviewer checks the plan first (when plan review is on); then the staged proposal (or a "No spec changes" proposal) goes to the user for approval. End your turn afterwards.',
@@ -502,6 +634,12 @@ const TOOLS: ToolDef[] = [
       if (!drafts.length) throw new ToolError('Create at least one task with create_task first.');
       if (!getSection(req.sections, 'Plan')?.trim()) throw new ToolError('Write the plan with set_plan first.');
       if (!getSection(req.sections, 'Acceptance criteria')?.trim()) throw new ToolError('Write the acceptance criteria with set_acceptance_criteria first.');
+      // M15 (§4, D15-4, R15-5): mechanical contract errors are refused here (also with plan review off)
+      if (ctx.svc.config().plans.structured) {
+        if (!hasPlanHeader(getSection(req.sections, 'Plan'))) throw new ToolError('The Plan has no structured header (it was written before structured plans, or as prose). Call set_plan with goal, architecture, tech_stack, spec, global_constraints and review_focus, then finish_planning again.');
+        const errors = planChecks({ req, drafts, staged: ctx.svc.stagedForChecks(req) }).filter((x) => x.level === 'error');
+        if (errors.length) throw new ToolError(`The plan has ${errors.length} contract error${errors.length === 1 ? '' : 's'}; fix them (update_task, set_plan) and call finish_planning again:\n${errors.map((x) => `- ${x.text}`).join('\n')}`);
+      }
       const impact = String(a.spec_impact).trim();
       const staged = ctx.deps.store.planningDraft(c.projectId, rid, c.round);
       // review #7: staged files ⇔ a Spec impact that is not "None"
@@ -664,6 +802,8 @@ const TOOLS: ToolDef[] = [
       if (stage === 'plan' && bar > 0 && conf === undefined) throw new ToolError('confidence is required for a plan review: your estimated % likelihood that the plan succeeds as written.');
       if (stage === 'plan' && bar > 0 && conf !== undefined && conf < bar && a.verdict === 'approve')
         throw new ToolError(`Your confidence ${conf} is below the bar ${bar}: submit changes_requested with findings that would raise it.`);
+      // M15 (D15-7, R15-13): at the plan stage a high finding always means changes requested
+      if (stage === 'plan' && a.verdict === 'approve' && findings.some((f) => f.severity === 'high')) throw new ToolError(HIGH_FINDING_REFUSAL);
       const belowBar = stage === 'plan' && bar > 0 && conf !== undefined && conf < bar;
       let r;
       let step: StepResult | null = null;
@@ -703,9 +843,9 @@ const TOOLS: ToolDef[] = [
   {
     name: 'read_staged_plan',
     description:
-      'Read the plan under review (read-only, paged): part "overview" (request, acceptance criteria, plan, Spec impact), "tasks" (every draft task in full), "proposal" (the staged spec proposal: per file the proposed content and the diff against the accepted spec), or "file" with a spec path (one proposed file in full). Long parts are split into pages; pass page to continue.',
+      'Read the plan under review (read-only, paged): part "overview" (request, acceptance criteria, plan header with review focus, Spec impact), "tasks" (every draft task in full: Files, Interfaces, Steps, no-tests reason), "files" (the file map and every Specboard check), "proposal" (the staged spec proposal: per file the proposed content and the diff against the accepted spec), or "file" with a spec path (one proposed file in full). Long parts are split into pages; pass page to continue.',
     shape: {
-      part: z.enum(['overview', 'tasks', 'proposal', 'file']).default('overview'),
+      part: z.enum(['overview', 'tasks', 'files', 'proposal', 'file']).default('overview'),
       path: z.string().optional().describe('part "file": the spec path, e.g. "features/auth.md"'),
       page: z.number().int().min(1).default(1),
     },
@@ -719,7 +859,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'submit_plan_review',
     description:
-      'Submit your verdict on the plan: "approve" or "changes_requested", a short summary, concrete findings (severity high/medium/low; area criteria/tasks/dependencies/spec/scope/risk/models; optional target: a draft TASK id or a spec path; text), and your confidence (0–100) that the plan succeeds as written with a rationale. Call it exactly once, then end your turn.',
+      'Submit your verdict on the plan: "approve" or "changes_requested", a short summary, concrete findings (severity high/medium/low; area criteria/tasks/dependencies/spec/scope/risk/models/interfaces/files/tests/placeholders/proportion; optional target: a draft TASK id or a spec path; text), and your confidence (0–100) that the plan succeeds as written with a rationale. A high finding means changes_requested. Call it exactly once, then end your turn.',
     shape: {
       verdict: z.enum(['approve', 'changes_requested']),
       summary: z.string().min(1),
@@ -748,6 +888,8 @@ const TOOLS: ToolDef[] = [
       if (bar > 0 && conf === undefined) throw new ToolError('confidence is required: your estimated % likelihood (0–100) that the plan succeeds as written, with a confidence_rationale.');
       if (bar > 0 && !rationale) throw new ToolError('confidence_rationale is required: say why, and what would raise the number.');
       if (bar > 0 && conf !== undefined && conf < bar && a.verdict === 'approve') throw new ToolError(`Your confidence ${conf} is below the bar ${bar}: submit changes_requested with findings that would raise it.`);
+      // M15 (D15-7): a high finding always means changes requested
+      if (a.verdict === 'approve' && ((a.findings as { severity: string }[]) ?? []).some((f) => f.severity === 'high')) throw new ToolError(HIGH_FINDING_REFUSAL);
       const belowBar = bar > 0 && conf !== undefined && conf < bar;
       let step: StepResult | null = null;
       const rid = c.entityId;
@@ -935,6 +1077,46 @@ const TOOLS: ToolDef[] = [
   },
 ];
 
+/** M15 (D15-7): the refusal of an approval that carries a high finding. */
+export const HIGH_FINDING_REFUSAL = 'Request changes: you reported a high finding.';
+
+interface Contract {
+  files?: PlanFile[];
+  interfaces?: TaskInterfaces;
+  steps?: PlanStep[];
+  no_tests?: string;
+}
+
+function contractOf(a: Record<string, unknown>): Contract {
+  const out: Contract = {};
+  if (a.files !== undefined) out.files = a.files as PlanFile[];
+  if (a.interfaces !== undefined) {
+    const i = a.interfaces as Partial<TaskInterfaces>;
+    out.interfaces = { consumes: i.consumes ?? [], produces: i.produces ?? [] };
+  }
+  if (a.steps !== undefined) out.steps = (a.steps as PlanStep[]).map((s) => ({ ...s, text: s.text.trim() }));
+  if (a.no_tests !== undefined) out.no_tests = String(a.no_tests);
+  return out;
+}
+
+function definedContract(c: Contract): Contract {
+  return Object.fromEntries(Object.entries(c).filter(([, v]) => v !== undefined)) as Contract;
+}
+
+/** R15-10: a create_task / update_task call over 16 KB (serialized) is refused. */
+function argsSize(a: Record<string, unknown>): void {
+  const n = Buffer.byteLength(JSON.stringify(a), 'utf8');
+  if (n > MAX_TASK_ARGS_BYTES) throw new ToolError(`These task arguments are ${Math.round(n / 1024)} KB; the limit is 16 KB. Make the task smaller (split it), shorten the steps, or drop code that is not exact copy.`);
+}
+
+/** §4 (structured plans on): the contract rules of create_task / update_task. */
+function contractCheck(ctx: Ctx, c: { files?: PlanFile[]; interfaces?: TaskInterfaces; steps?: PlanStep[]; no_tests?: string | null }, drafts: ReadonlySet<string>): void {
+  if (!ctx.svc.config().plans.structured) return;
+  const no = c.no_tests === undefined || c.no_tests === null ? undefined : c.no_tests;
+  const problems = taskContractProblems({ files: c.files ?? [], interfaces: c.interfaces ?? { consumes: [], produces: [] }, steps: c.steps ?? [], no_tests: no }, drafts);
+  if (problems.length) throw new ToolError(`The task contract is incomplete:\n${problems.map((p) => `- ${p}`).join('\n')}`);
+}
+
 /** M12 (R12-5): the current reviewer session of a request whose plan is under review. */
 function gatePlanReviewer(ctx: Ctx, opts: { reading: boolean }): SessionCaller {
   const c = assertCurrent(ctx);
@@ -947,7 +1129,7 @@ function gatePlanReviewer(ctx: Ctx, opts: { reading: boolean }): SessionCaller {
   return c;
 }
 
-type StagedPart = 'overview' | 'tasks' | 'proposal' | 'file';
+type StagedPart = 'overview' | 'tasks' | 'files' | 'proposal' | 'file';
 /** Page size of read_staged_plan (characters). */
 export const STAGED_PAGE_CHARS = 16_000;
 
@@ -966,7 +1148,20 @@ function draftTaskText(t: TaskDoc): string {
     `depends_on: ${f.depends_on.join(', ') || 'none'} · spec_refs: ${f.spec_refs.join(', ') || 'none'} · model: ${f.model ? `${f.model}${f.model_reason ? ` (${f.model_reason})` : ''}` : 'inherit'}`,
     sec('Description') ? `Description:\n${sec('Description')}` : 'Description: (none)',
     sec('Acceptance criteria') ? `Acceptance criteria:\n${sec('Acceptance criteria')}` : 'Acceptance criteria: (none)',
+    ...contractText(f),
   ].join('\n');
+}
+
+/** M15 (§5.1): a task's Files, Interfaces, Steps and no-tests reason as reviewers read them. */
+export function contractText(f: TaskDoc['frontmatter'], opts: { steps?: boolean } = {}): string[] {
+  const out: string[] = [];
+  if (f.files?.length) out.push(`Files:\n${f.files.map((x) => `- ${x.action} ${x.path} — ${x.role}`).join('\n')}`);
+  const i = f.interfaces;
+  if (i?.consumes.length) out.push(`Consumes:\n${i.consumes.map((x) => `- ${x.name}: ${x.signature} (from ${x.from})`).join('\n')}`);
+  if (i?.produces.length) out.push(`Produces:\n${i.produces.map((x) => `- ${x.name}: ${x.signature}`).join('\n')}`);
+  if (opts.steps !== false && (f.steps?.length || f.no_tests)) out.push(`Steps:\n${renderSteps(f.steps ?? [], f.no_tests)}`);
+  else if (f.no_tests) out.push(`No tests: ${f.no_tests}`);
+  return out;
 }
 
 /** M12 (R12-5, R12-8): one page of the staged plan for the reviewer. */
@@ -986,7 +1181,21 @@ export function stagedPlanText(svc: ProjectService, store: Store, rid: string, p
   }
   if (part === 'tasks') {
     const drafts = req.frontmatter.tasks.map((t) => svc.repo.readTask(t)).filter((t): t is TaskDoc => t?.frontmatter.status === 'draft');
-    return drafts.length ? drafts.map(draftTaskText).join('\n\n') : '(no draft tasks)';
+    const focus = req.frontmatter.review_focus ?? [];
+    const head = focus.length ? `Review focus (tag numbers):\n${focus.map((x, i) => `${i + 1}. ${x}`).join('\n')}\n\n` : '';
+    return drafts.length ? head + drafts.map(draftTaskText).join('\n\n') : '(no draft tasks)';
+  }
+  if (part === 'files') {
+    // M15 (R15-8): the file map and every check
+    const drafts = req.frontmatter.tasks.map((t) => svc.repo.readTask(t)).filter((t): t is TaskDoc => t?.frontmatter.status === 'draft');
+    const map = fileMap(drafts);
+    const checks = svc.config().plans.structured ? planChecks({ req, drafts, staged: svc.stagedForChecks(req) }) : [];
+    return [
+      `# File map (${map.length} file${map.length === 1 ? '' : 's'})`,
+      map.length ? map.map((e) => `- ${e.path}: ${e.uses.map((u) => `${u.task} ${u.action} (${u.role})`).join('; ')}${e.overlap ? ` — OVERLAP: ${e.overlap}` : ''}`).join('\n') : '(no files listed)',
+      `# Specboard checks (${checks.length})`,
+      checks.length ? checks.map((x) => `- ${checkLine(x)}`).join('\n') : '(none)',
+    ].join('\n\n');
   }
   if (!staged?.files.length) return `No spec changes are staged. The planner's Spec impact claims: ${sec('Spec impact') || '(none)'}\nCheck that claim against the plan and the spec.`;
   if (part === 'file') {

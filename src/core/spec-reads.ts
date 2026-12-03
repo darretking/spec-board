@@ -60,6 +60,9 @@ export interface ProposalFileDiff {
   additions: number;
   deletions: number;
   hunks: Hunk[];
+  /** M15 addition (formatted markdown view): the full old and new text, LF (null = absent) */
+  oldText?: string | null;
+  newText?: string | null;
 }
 export interface ProposalDetail {
   frontmatter: ProposalFrontmatter;
@@ -196,7 +199,7 @@ export function diffFile(path: string, oldText: string | null, newText: string |
       }),
   }));
   const change: PendingChange = newText === null ? 'deleted' : oldText === null ? 'new' : 'modified';
-  return { path, change, additions, deletions, hunks };
+  return { path, change, additions, deletions, hunks, oldText: oldText === null ? null : a, newText: newText === null ? null : b };
 }
 
 /** Content of spec/<rel> at `rev` (a validated commit id, optionally with "^"); null when absent. */

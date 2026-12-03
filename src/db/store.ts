@@ -239,7 +239,8 @@ export interface ReviewFinding {
   text: string;
 }
 /** M12: areas of a request plan review finding (§1). */
-export const PLAN_REVIEW_AREAS = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk', 'models'] as const;
+/** M15 (§5.1): interfaces, files, tests, placeholders and proportion join the M12/M14 areas (code-only enum). */
+export const PLAN_REVIEW_AREAS = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk', 'models', 'interfaces', 'files', 'tests', 'placeholders', 'proportion'] as const;
 export type PlanReviewArea = (typeof PLAN_REVIEW_AREAS)[number];
 /** M12 (R12-1): the plan_state of a request's planning round. */
 export type PlanState = 'planning' | 'reviewing' | 'revising' | 'proposed';

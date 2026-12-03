@@ -60,6 +60,14 @@ Everything runs on your machine: a server on `127.0.0.1`, opened in your browser
 A task is **Done** when its branch is merged, by **Merge** or by a pull request that GitHub
 reports as merged. A request is Done when all its tasks are.
 
+**Structured plans.** Every plan has a header (goal, architecture, tech stack, spec, global
+constraints and a short review focus), a file map of every file it touches with the owning task,
+and per task its **Files**, **Interfaces** (exact signatures it consumes and produces) and
+**Steps**, test first: failing test, run (Expected: FAIL), implement, run (Expected: PASS). Docs-only
+tasks use a "no tests" reason instead. Specboard checks the contract (interfaces match, no two tasks
+create one file, every review-focus item has a test) before the plan reviewer sees it, and shows
+overlaps, placeholders and oversized plans as warnings. Turn it off with `plans.structured: false`.
+
 ## Screenshots
 
 <table>
@@ -158,9 +166,11 @@ branches. Only the demo's folder can be deleted, after safety checks.
 - **Swimlanes**: one row per request; columns Intake · Clarifying · Planned · In Progress ·
   Review · Done. Subtasks are nested under their lead card. Your own Claude Code sessions in the
   project appear in an **Outside the board** row.
-- **Cards**: a running card shows a dot and what the agent is doing; an amber edge means the card
-  **needs you** (a plan to confirm, a question, a proposal, finished work, or an error); a red edge
-  marks an error or a blocked card, a green edge done work.
+- **Cards**: the colour says the state, and an icon in the card's note says it again.
+  **Amber** (hand icon) means the card **needs you**: a plan to confirm, a question, a proposal or
+  finished work. **Blue** (spinning loader, the card gently pulses) means an agent is running it,
+  and the note shows what it is doing. **Grey and faded** (check icon) means done. **Red** (alert
+  icon) means it failed or is blocked. Idle cards stay neutral; green is only for buttons.
 - **Needs you**: the count is in the header, in the tab title (`(3) Specboard`) and on the
   favicon; you get browser notifications while the tab is in the background. Press **J** to open
   the next card that needs you (oldest first), **Shift+J** for the next project. The header filter
@@ -359,6 +369,13 @@ the "Outside the board" row. **Continue** talks to such a session read-only from
   is bundled (a pinned git bundle in `assets/demo/`), not downloaded.
 - Runtime data (conversations, usage, settings, tokens) stays in `~/.specboard` on your machine;
   the appearance choice is kept in your browser's local storage.
+- Specboard's own bookkeeping commits don't run your git hooks; merges do. Board commits,
+  accepted proposals, the init and scaffold commits, reverted hunks and the commit after each agent
+  turn run with `core.hooksPath` pointed at an empty folder in `~/.specboard`, so a post-commit
+  hook (a deploy, say) never fires for them. **Merge** of a task into your base branch keeps your
+  hooks: that is your code landing at your click.
+- Adding a project with init commits the new `board/` and `spec/` files once
+  ("specboard: add board/ and spec/"), and nothing else you have staged.
 
 ## Restarting
 
@@ -386,3 +403,7 @@ Design documents: `docs/brief.md` (requirements), `docs/design/architecture.md`,
 contracts `docs/design/m*-contracts.md`, and every design-review decision recorded at the end of
 those files. The user manual is `docs/manual.html`; its screenshots are embedded, and the source
 images are in `docs/manual-img/`.
+
+## Credits
+
+Plan structure adapted from the writing-plans skill in [obra/superpowers](https://github.com/obra/superpowers) (MIT License).

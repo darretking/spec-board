@@ -77,7 +77,7 @@ describe('planner tiers (§2) and the implementer model', () => {
         if (ctx.opts.role === 'planner')
           return [
             call('set_acceptance_criteria', { markdown: '- works' }),
-            call('set_plan', { markdown: '1. do' }),
+            call('set_plan', { goal: '1. do', architecture: '1. do' }),
             call('create_task', { title: 'No tier', description: 'd' }),
             call('create_task', { title: 'Rename a field', description: 'd', model: 'haiku', model_reason: 'mechanical rename' }),
             call('create_task', { title: 'Migrate data', description: 'd', model: 'sonnet', model_reason: 'normal' }),
@@ -115,7 +115,7 @@ describe('planner tiers (§2) and the implementer model', () => {
       root: makePlainProject('Tiers2', { rounds: 0, tasks: false }, { perTask: true, maxTier: 'sonnet' }),
       script: (ctx) =>
         ctx.opts.role === 'planner'
-          ? [call('set_acceptance_criteria', { markdown: '- a' }), call('set_plan', { markdown: '1' }), call('create_task', { title: 'Big', description: 'd', model: 'opus', model_reason: 'design' }), call('finish_planning', { spec_impact: 'None — x' })]
+          ? [call('set_acceptance_criteria', { markdown: '- a' }), call('set_plan', { goal: '1', architecture: '1' }), call('create_task', { title: 'Big', description: 'd', model: 'opus', model_reason: 'design' }), call('finish_planning', { spec_impact: 'None — x' })]
           : ctx.opts.role === 'clarifier'
             ? [call('skip_clarification', { reason: 't' })]
             : null,
@@ -211,7 +211,7 @@ describe('the confidence bar (§4, R14-9)', () => {
       root: makePlainProject('Bar', { rounds: 1, tasks: false }, { minConfidence: 90, afterChangesRequested: 0 }),
       script: (ctx) => {
         if (ctx.opts.role === 'clarifier') return [call('skip_clarification', { reason: 't' })];
-        if (ctx.opts.role === 'planner') return [call('set_acceptance_criteria', { markdown: '- a' }), call('set_plan', { markdown: '1' }), call('create_task', { title: 'T', description: 'd', model: 'sonnet', model_reason: 'normal' }), call('finish_planning', { spec_impact: 'None — x' })];
+        if (ctx.opts.role === 'planner') return [call('set_acceptance_criteria', { markdown: '- a' }), call('set_plan', { goal: '1', architecture: '1' }), call('create_task', { title: 'T', description: 'd', model: 'sonnet', model_reason: 'normal' }), call('finish_planning', { spec_impact: 'None — x' })];
         if (ctx.opts.role === 'reviewer') {
           reviews++;
           return [

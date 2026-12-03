@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git, GitError, type GitResult } from '../git/git.js';
+import { git, GitError, noHooksArgs, type GitResult } from '../git/git.js';
 import { applyRevert, blockedPaths, diffFiles, toView, type FileChange } from '../git/changes.js';
 import { buildPrBody, firstLines, GhService, withPushLock, TASK_TRAILER, updateSection, type GhStatus, type PrBodyInput } from '../git/gh.js';
 import type { WorktreeManager } from '../git/worktree.js';
@@ -228,7 +228,7 @@ export class TaskGitOps {
         if (!out.ok) throw new ServiceError(`The change could not be reverted cleanly: ${out.reason}`, 'revert_failed', 409);
         const staged = (await gOk(wt, ['diff', '--cached', '--name-only'])).trim();
         if (!staged) throw new ServiceError('Nothing to revert: the file already matches.', 'nothing_to_revert', 409);
-        const ident = await this.identityFallback(wt);
+        const ident = [...noHooksArgs(), ...(await this.identityFallback(wt))]; // M15: bookkeeping, hooks off
         await gOk(wt, [...ident, '-c', 'gc.auto=0', '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', `${tid}: ${label}`.slice(0, 200)]);
         return (await gOk(wt, ['rev-parse', 'HEAD'])).trim();
       });
@@ -574,7 +574,7 @@ export class TaskGitOps {
       const targetSha = await this.tip(c.top, c.target);
       if (!targetSha) throw new ServiceError(`Could not resolve ${c.target}.`, 'no_branch', 409);
       const out = await git.serial(wt, async () => {
-        const ident = await this.identityFallback(wt);
+        const ident = [...noHooksArgs(), ...(await this.identityFallback(wt))]; // M15: worktree bookkeeping, hooks off
         const r = await g(wt, [...ident, '-c', 'gc.auto=0', '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', '--no-verify', '-m', `${tid}: merge ${c.target} into ${c.fm.branch}`, targetSha]);
         if (r.code === 0) return { conflicts: [] as string[], error: null as string | null };
         const conflicts = await this.unmerged(wt);

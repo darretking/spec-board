@@ -108,7 +108,7 @@ code { font-family: var(--mono); font-size: 12px; }
 .state-dot.warn { background: var(--amber-rail); }
 .slots { display: inline-flex; gap: 2px; margin-left: auto; }
 .slot { width: 10px; height: 4px; border-radius: 1px; background: var(--meter-track); }
-.slot.on { background: var(--primary); }
+.slot.on { background: var(--state-run-rail); }
 .rail-toggle {
   display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 10px; margin-top: 4px; border: 0; border-radius: 6px;
   background: none; color: var(--text-2); font-size: 12px; text-align: left;
@@ -244,9 +244,6 @@ select.btn { appearance: auto; padding-right: 6px; font-weight: 400; }
 }
 .card:hover { background: var(--hover); }
 .card:active { transform: translateY(1px); }
-.card.rail-green { border-left-color: var(--primary); }
-.card.rail-amber { border-left-color: var(--amber-rail); }
-.card.rail-red { border-left-color: var(--red); }
 .card.selected { background: var(--selected); border-top-color: var(--divider-strong); border-right-color: var(--divider-strong); border-bottom-color: var(--divider-strong); }
 .card.dragging { opacity: 0.5; }
 .card-id { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; line-height: 16px; color: var(--text-2); }
@@ -254,10 +251,28 @@ select.btn { appearance: auto; padding-right: 6px; font-weight: 400; }
 .card.needs .card-title { font-weight: 600; }
 .card-note { align-items: center; gap: 6px; font-size: 11.5px; line-height: 16px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .card-note { display: block; }
-.card.live .card-note { display: flex; }
-.card.wait .card-note { color: var(--amber-text); }
-.card.rail-red .card-note { color: var(--red); }
-.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); flex-shrink: 0; animation: sb-pulse 1.2s ease-in-out infinite; }
+.card.live .card-note, .card-note.state-live, .card-note.state-needs, .card-note.state-done, .card-note.state-error { display: flex; }
+.card-note .icon { flex-shrink: 0; }
+/* card states (M15 scheme): amber = needs you, blue = running (breathing), grey + faded = done,
+   red = failed; each with an icon in the note. Green stays the colour of actions and buttons. */
+/* heartbeat: a running card breathes — it fades to the blue run tint and back, its border going
+   to the run rail at the peak (2.4s cycle; static under reduced motion) */
+@keyframes sb-heartbeat {
+  0%, 100% { background: var(--panel); border-color: var(--divider); opacity: 1; }
+  50% { background: var(--state-run-tint); border-color: var(--state-run-rail); opacity: 0.72; }
+}
+.card.live { border-left-color: var(--state-run-rail); animation: sb-heartbeat 2.4s ease-in-out infinite; }
+.card.live.selected { animation: none; }
+.card.live .card-note, .card-note.state-live { color: var(--state-run-text); }
+.card.rail-amber { border-left-color: var(--state-needs-rail); background: var(--state-needs-bg); }
+.card.wait .card-note, .card-note.state-needs { color: var(--state-needs-text); }
+.card.rail-red { border-left-color: var(--state-error-rail); background: var(--state-error-bg); }
+.card.rail-red .card-note, .card-note.state-error { color: var(--state-error-text); }
+.card.rail-done { border-left-color: var(--state-done-rail); }
+.card.done { opacity: 0.7; transition: opacity 120ms, background-color 120ms, border-color 120ms; }
+.card.done:hover, .card.done:focus-within, .card.done:focus-visible, .card.done.selected { opacity: 1; }
+.card.rail-amber.selected, .card.rail-red.selected { background: var(--selected); }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--state-run-rail); flex-shrink: 0; animation: sb-pulse 1.2s ease-in-out infinite; }
 .subtasks { display: flex; flex-direction: column; gap: var(--gap); padding-left: 8px; border-left: 1px solid var(--divider); margin-left: 4px; }
 .outside-lane .lane-title { color: var(--text-2); }
 
@@ -286,7 +301,7 @@ select.btn { appearance: auto; padding-right: 6px; font-weight: 400; }
 .tab .icon { color: currentColor; }
 .tab-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
 .tab-dot.review { background: var(--amber-rail); }
-.tab-dot.live { background: var(--primary); animation: sb-pulse 1.2s ease-in-out infinite; }
+.tab-dot.live { background: var(--state-run-rail); animation: sb-pulse 1.2s ease-in-out infinite; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .dock .actions .btn { flex: 0 1 auto; }
 .note-ok { font-size: 13px; color: var(--red); }
@@ -650,7 +665,7 @@ input.mono, textarea.mono { font-family: var(--mono); font-size: 13px; }
 /* reduced motion: no movement, opacity fades only; nothing pulses or spins */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-property: opacity, background-color, border-color, color !important; }
-  .spin, .live-dot, .tab-dot.live, .sk { animation: none !important; }
+  .spin, .live-dot, .tab-dot.live, .sk, .card.live { animation: none !important; }
   .menu, .dialog, .toast, .dock, .backdrop, .drawer-backdrop, .conn-banner { animation: sb-fade 160ms ease-out !important; }
   .btn:active:not(:disabled), .card:active, .pill-needs:active { transform: none; }
   .sidebar { transition: visibility 0s !important; }
@@ -717,3 +732,62 @@ input.mono, textarea.mono { font-family: var(--mono); font-size: 13px; }
 .dock pre, .dock .output-tail, .dock .plan-summary { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dock table { table-layout: fixed; width: 100%; }
 .dock td, .dock th { overflow-wrap: anywhere; }
+
+/* M15 (§6): structured plans — header, file map, checks, task contract (tokens only) */
+.task-row.has-structure { flex-wrap: wrap; }
+.task-row > .section-collapse { flex-basis: 100%; margin: 0 0 4px; }
+.plan-header p { margin: 4px 0; }
+.plan-header h4 { margin: 10px 0 4px; font-weight: 500; }
+.plan-goal { font-size: 14px; line-height: 21px; }
+.plan-header ul, .plan-header ol { margin: 0; padding-left: 20px; }
+.review-focus li { margin: 2px 0; }
+.focus-ok { display: inline-flex; align-items: center; gap: 2px; color: var(--green-text); font-size: 12px; }
+.chip.warn-chip, .chip.no-tests { border-color: var(--amber); background: var(--amber); color: var(--amber-text); }
+.chip.task-chip { font-family: var(--mono); cursor: default; background: var(--panel); min-height: 0; }
+button.chip.task-chip { cursor: pointer; }
+button.chip.task-chip:hover { border-color: var(--divider-strong); color: var(--text); }
+.chip.action-create { border-color: var(--tint); background: var(--tint); color: var(--green-text); }
+.chip.action-delete { border-color: var(--red-bg); background: var(--red-bg); color: var(--red); }
+.chip.expect-fail { border-color: var(--red-bg); background: var(--red-bg); color: var(--red); }
+.chip.expect-pass { border-color: var(--tint); background: var(--tint); color: var(--green-text); }
+.file-map { width: 100%; border-collapse: collapse; font-size: 12px; }
+.file-map th { text-align: left; font-weight: 500; color: var(--text-2); border-bottom: 1px solid var(--divider); padding: 4px 6px; }
+.file-map td { border-bottom: 1px solid var(--divider); padding: 4px 6px; vertical-align: top; overflow-wrap: anywhere; }
+.file-map tr.overlap td { background: var(--amber); color: var(--amber-text); }
+.overlap-note { display: flex; align-items: center; gap: 4px; margin-top: 2px; font-family: var(--sans); font-size: 11px; color: var(--amber-text); }
+.plan-checks { margin: 0; padding-left: 0; list-style: none; }
+.plan-checks li { display: flex; gap: 6px; align-items: baseline; padding: 3px 0; font-size: 13px; }
+.plan-checks li.check-warning { color: var(--amber-text); }
+.plan-checks li.check-error { color: var(--red); }
+.task-structure h4 { margin: 8px 0 4px; font-weight: 500; }
+.task-structure ul, .task-structure ol { margin: 0; padding-left: 20px; font-size: 13px; }
+.task-structure li { margin: 2px 0; overflow-wrap: anywhere; }
+.plan-step .step-kind { font-weight: 600; }
+.step-cmd { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 2px; }
+.step-cmd code, .task-structure code { font-family: var(--mono); font-size: 12px; }
+.step-code { margin: 4px 0; padding: 6px 8px; background: var(--side); border: 1px solid var(--divider); border-radius: 4px; font-family: var(--mono); font-size: 12px; }
+.plan-line { margin: 4px 0 8px; font-size: 13px; color: var(--text-2); }
+
+/* M15 addition: the Requests view (restyle list-table; numbers right-aligned) */
+.requests-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 8px 0; }
+.search-field { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--divider); border-radius: 6px; padding: 0 8px; background: var(--panel); color: var(--text-2); }
+.search-field input { border: 0; background: transparent; color: var(--text); font: inherit; min-height: 30px; }
+.search-field:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.requests-table th.num-col, .requests-table td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.requests-table tr.request-row { cursor: pointer; }
+.requests-table .needs-hint { color: var(--amber-text); font-weight: 500; }
+.status-chip.req-done, .status-chip.verify-pass { border-color: var(--tint); color: var(--green-text); background: var(--tint); }
+.status-chip.req-proposed, .status-chip.req-clarifying, .status-chip.verify-overridden { border-color: var(--amber); color: var(--amber-text); background: var(--amber); }
+.status-chip.req-cancelled { color: var(--text-2); text-decoration: line-through; }
+.status-chip.verify-fail { border-color: var(--red-bg); color: var(--red); background: var(--red-bg); }
+.requests-table .status-chip { margin-left: 0; }
+.requests-table .run-badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; font-size: 11px; color: var(--state-run-text); }
+
+/* M15 addition: formatted markdown in the proposal dock (Formatted / Changes per file; tokens only) */
+.file-view-bar { display: flex; justify-content: flex-end; margin: 6px 0; }
+.diff.formatted .md-diff { padding: 8px 12px; font-family: var(--sans); }
+.md-block { margin: 2px 0; padding: 2px 8px; border-left: 3px solid transparent; border-radius: 2px; }
+.md-block.add { background: var(--diff-add-bg); border-left-color: var(--diff-add-fg); }
+.md-block.del { background: var(--diff-del-bg); color: var(--text-2); }
+.md-block.del .md, .md-block.del .md * { text-decoration: line-through; }
+.md-collapsed { display: block; margin: 4px 8px; color: var(--text-2); }

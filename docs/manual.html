@@ -213,9 +213,10 @@ specboard start              # starts the server and opens the board</code></pre
 </table>
 <h3>Reading a card</h3>
 <ul>
-  <li><span class="chip c-run">running dot</span> an agent is working on it right now; the note shows what it's doing.</li>
-  <li><span class="chip c-wait">amber edge</span> it <strong>needs you</strong>: a plan to confirm, a question, a proposal, finished work, or an error.</li>
-  <li>A red edge marks an error or a blocked card; a green edge marks done work.</li>
+  <li><strong>Amber</strong> card with a hand icon: it <strong>needs you</strong> — a plan to confirm, a question, a proposal or finished work.</li>
+  <li><strong>Blue</strong> card that gently pulses, with a spinning loader: an agent is running it right now; the note shows what it's doing.</li>
+  <li><strong>Grey and faded</strong> card with a check: done (it becomes fully visible when you hover or select it).</li>
+  <li><strong>Red</strong> card with an alert icon: it failed or is blocked. Idle cards stay neutral, and green is used only for buttons.</li>
   <li>Hover a card to see its branch name. Queued cards show their place in the queue. Subtasks are nested under their lead card.</li>
   <li><strong>Drag</strong> a Planned card to In Progress to start it, or back to Planned to stop it. Other moves are buttons.</li>
 </ul>
@@ -243,6 +244,11 @@ specboard start              # starts the server and opens the board</code></pre
   <li><strong>Cancel request</strong> stops its sessions and abandons its open tasks.</li>
   <li>If the clarifier or planner fails, use <strong>Retry</strong> / <strong>Retry planning</strong>.</li>
 </ul>
+<h3 id="structured-plans">Structured plans</h3>
+<p>Every request plan has the same shape. A <strong>plan header</strong> states the goal in one sentence, the architecture in two or three, the tech stack, the spec files it relies on, the project-wide constraints, and a short <strong>review focus</strong>: the likely failure modes that no task would otherwise test, each covered by one task's test step. The <strong>file map</strong> lists every file the plan creates, changes or tests, with its one responsibility and the task that owns it; files that two tasks change without depending on each other are flagged as overlaps. Each task carries its <strong>Files</strong>, its <strong>Interfaces</strong> (what it uses from earlier tasks or existing code, and what it produces for later ones, as exact signatures) and its <strong>Steps</strong>, test first: write the failing test, run it (Expected: FAIL), implement the minimum, run it again (Expected: PASS). A docs-only or config-only task uses the <strong>no-tests escape</strong> with a reason instead.</p>
+<p>Before a plan reaches the reviewer, Specboard runs its own <strong>checks</strong>: a consumed interface that the named task does not produce, a consumer that does not depend on its producer, two tasks creating the same file, or a review-focus item without a covering test are errors the planner must fix first; overlaps, signature differences, placeholders such as "TBD" and an oversized plan are warnings the reviewer weighs. You see the header, the file map, the checks and each task's contract in the request panel (expand a task row). Plan-first tasks write their own plan in the same template (Files, Interfaces, Steps); a plan missing those parts is sent back twice and then accepted with a "Plan template incomplete" note, and such a plan is never confirmed automatically. A reviewer that reports a <strong>high</strong> finding always requests changes, and every change request also moves the author one model tier up (see escalation). Switch the structure off per project under Settings → Models &amp; quality → <em>Structured plans</em> (<code>plans.structured: false</code>).</p>
+<p>The <strong>Requests</strong> page lists every request of the project, including done and cancelled ones, with filters for Open, Done, Cancelled and All and a search over ID and title; click a row to open it.</p>
+<p class="hint">Plan structure adapted from the writing-plans skill in <a href="https://github.com/obra/superpowers">obra/superpowers</a> (MIT License).</p>
 <h3 id="plan-review">Independent plan review</h3>
 <p>Every plan an agent writes is checked by <strong>another agent</strong> before it reaches you. After the planner finishes, a separate reviewer — a fresh Claude Code session that never sees the planner's conversation and cannot change anything — reads the plan, the draft tasks and the spec proposal, and checks that every acceptance criterion is covered, that tasks are small and correctly ordered, that the spec changes match the plan and the existing spec, and that nothing risky or out of scope slipped in.</p>
 <ul>
@@ -309,7 +315,7 @@ specboard start              # starts the server and opens the board</code></pre
 <section id="merge">
 <h2>Merge &amp; pull requests</h2>
 <h3>Merge</h3>
-<p><strong>Merge</strong> brings the task's branch into your base branch in your checkout, using the project's <code>merge_strategy</code> (squash by default, also merge or rebase). It uses your own git identity, signing and hooks. Merge is refused, with the reason, when:</p>
+<p><strong>Merge</strong> brings the task's branch into your base branch in your checkout, using the project's <code>merge_strategy</code> (squash by default, also merge or rebase). It uses your own git identity, signing and hooks (Specboard's own bookkeeping commits skip your hooks; Merge does not). Merge is refused, with the reason, when:</p>
 <ul>
   <li>the branch changes <code>spec/</code> or <code>board/</code> (spec changes go through proposals);</li>
   <li>your checkout has uncommitted changes to files the merge would touch, or staged changes;</li>
@@ -530,6 +536,7 @@ spec/_proposals/PROP-001-&lt;slug&gt;.md   proposals
   <li><strong>Agents never touch your checkout.</strong> Each works in its own worktree. Clarifier, planner and reviewers are read-only.</li>
   <li><strong>A tool policy</strong> blocks writes outside the worktree, edits to <code>spec/</code>, <code>board/</code>, <code>.git</code>, <code>.claude</code> and similar, git commands that move branches, and reads of Specboard's own secrets.</li>
   <li><strong>You make the decisions.</strong> Agents can't confirm their own plans, accept proposals, or merge into your base branch.</li>
+  <li><strong>Your git hooks.</strong> Specboard's own bookkeeping commits don't run your git hooks; merges do. Board commits, accepted proposals, the init and scaffold commits, reverted hunks and the commit after each agent turn skip them, so a post-commit hook (for example one that deploys) never fires for them. <strong>Merge</strong> keeps your hooks, because that is your code landing at your click. Adding a project with init commits the new <code>board/</code> and <code>spec/</code> files once; if an older project still has the untouched spec scaffold uncommitted, Accept commits it first ("specboard: add the spec scaffold"); any other uncommitted spec file still stops Accept until you commit it yourself.</li>
   <li><strong>Defence in depth, not a sandbox.</strong> Agents run as your user account, so Specboard also re-checks everything that matters (diffs, branch tips, paths) before acting on it.</li>
 </ul>
 <h3>Restarting</h3>

@@ -25,7 +25,7 @@ function script(ctx: FakeTurnContext): FakeStep[] {
   if (ctx.opts.role === 'planner') {
     return [
       call('set_acceptance_criteria', { markdown: '- GET /health → 200' }),
-      call('set_plan', { markdown: '1. Route\n2. Test' }),
+      call('set_plan', { goal: '1. Route\n2. Test', architecture: '1. Route\n2. Test' }),
       call('create_task', { title: 'Route', description: 'Add it' }),
       call('create_task', { title: 'Test', description: 'Cover it' }),
       call('propose_spec_change', { files: [{ path: 'features/health.md', content: '# Health\n\nGET /health returns ok.\n', base: 'absent' }], title: 'Health endpoint', summary: 'Add the health feature', rationale: 'Ops' }),

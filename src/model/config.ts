@@ -26,6 +26,7 @@ export function DEFAULT_CONFIG(name: string): ProjectConfig {
     escalation: { on_error: true, after_changes_requested: DEFAULT_ESCALATE_AFTER },
     verify: { enabled: true, commands: [], command_timeout_s: DEFAULT_VERIFY_TIMEOUT_S },
     auto: { confirm_plans: true, confirm_unreviewed_plans: false },
+    plans: { structured: true },
   };
 }
 
@@ -179,6 +180,13 @@ export function parseConfig(text: string, path?: string, defaultName = ''): Proj
     if (a.confirm_plans != null) cfg.auto.confirm_plans = bool(a.confirm_plans, 'auto.confirm_plans');
     if (a.confirm_unreviewed_plans != null) cfg.auto.confirm_unreviewed_plans = bool(a.confirm_unreviewed_plans, 'auto.confirm_unreviewed_plans');
   }
+  // M15 (D15-9): a missing key means structured plans on (R15-9: no max_ratio setting)
+  const pl = data.plans;
+  if (pl !== undefined && pl !== null) {
+    if (!isObj(pl)) fail('"plans" must be a mapping');
+    const p = pl as Record<string, unknown>;
+    if (p.structured != null) cfg.plans.structured = bool(p.structured, 'plans.structured');
+  }
   return cfg;
 }
 
@@ -202,5 +210,6 @@ export function serializeConfig(cfg: ProjectConfig): string {
     escalation: { on_error: cfg.escalation.on_error, after_changes_requested: cfg.escalation.after_changes_requested },
     verify: { enabled: cfg.verify.enabled, commands: [...cfg.verify.commands], command_timeout_s: cfg.verify.command_timeout_s },
     auto: { confirm_plans: cfg.auto.confirm_plans, confirm_unreviewed_plans: cfg.auto.confirm_unreviewed_plans },
+    plans: { structured: cfg.plans.structured },
   });
 }

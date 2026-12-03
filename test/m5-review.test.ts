@@ -90,7 +90,7 @@ describe('M5 review: tools (probe cases)', () => {
     const rid = planning(e);
     const p = mk(e, 'p', rid, 'planner');
     await p.run('set_acceptance_criteria', { markdown: 'ok' });
-    await p.run('set_plan', { markdown: 'ok' });
+    await p.run('set_plan', { goal: 'ok', architecture: 'ok' });
     await p.run('create_task', { title: 'T1', description: 'd' });
     expect((await p.run('finish_planning', { spec_impact: 'None — x' })).isError).toBeFalsy();
     const late = await p.run('create_todo', { title: 'late', description: 'injected after finish', parent: rid });
@@ -126,7 +126,7 @@ describe('M5 review: tools (probe cases)', () => {
     const r3 = planning(e, 'Stopped');
     const p3 = mk(e, 'p', r3, 'planner');
     e.store.updateSession(p3.row.id, { status: 'interrupted' });
-    const s4 = await p3.run('set_plan', { markdown: 'after stop' });
+    const s4 = await p3.run('set_plan', { goal: 'after stop', architecture: 'after stop' });
     expect(s4.isError).toBe(true);
     expect(s4.text).toMatch(/stopped/);
     e.store.updateSession(p3.row.id, { status: 'idle' });
@@ -139,7 +139,7 @@ describe('M5 review: tools (probe cases)', () => {
     const rid = planning(e);
     const p = mk(e, 'p', rid, 'planner');
     await p.run('set_acceptance_criteria', { markdown: 'ok' });
-    await p.run('set_plan', { markdown: 'ok' });
+    await p.run('set_plan', { goal: 'ok', architecture: 'ok' });
     await p.run('create_task', { title: 'T', description: '' });
     await p.run('propose_spec_change', { files: [{ path: 'features/x.md', content: '# X\n', base: 'absent' }], title: 'X', summary: 's', rationale: 'r' });
     const none = await p.run('finish_planning', { spec_impact: 'None — nothing' });

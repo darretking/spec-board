@@ -5,6 +5,7 @@ import path from 'node:path';
 import { canonicalRoot } from '../config/paths.js';
 import type { Store, ProjectRow } from '../db/store.js';
 import { initProject } from '../init/init.js';
+import { commitInitScaffold } from '../init/scaffold.js';
 import { slugify } from '../model/ids.js';
 import type { EventBus } from './bus.js';
 import { ProjectService, ServiceError, type RuntimeHooks } from './project-service.js';
@@ -78,7 +79,9 @@ export class ProjectRegistry {
     assertGitTrusted(root);
     if (!isSpecboardRepo(root)) {
       if (!opts.init) throw new ServiceError(`${root} is not a Specboard repo (no board/config.yml). Initialise it first.`, 'not_initialised');
-      initProject(root);
+      const res = initProject(root);
+      // the scaffold is committed once (board/ and spec/; the committer manages only board/)
+      commitInitScaffold(root, res.created, new ProjectService('tmp', root, this.store, this.bus).config().base_branch);
     }
     const svc = new ProjectService('tmp', root, this.store, this.bus);
     const name = svc.config().name || path.basename(root);

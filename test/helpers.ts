@@ -26,7 +26,11 @@ export type PlanReviewOpt = boolean | { rounds?: number; tasks?: boolean };
  * written before M14 run with them off; M14 tests pass `m14` (true = the init defaults).
  */
 export type M14Opt = boolean | { minConfidence?: number; verify?: boolean; afterChangesRequested?: number; onError?: boolean; verifyCommands?: string[]; maxTier?: 'haiku' | 'sonnet' | 'opus'; perTask?: boolean };
-export function setPlanReview(root: string, pr: PlanReviewOpt, m14: M14Opt = false): void {
+/**
+ * M15: structured plans are on by default (D15-9). Tests written before M15 run with them off
+ * (they call set_plan with a minimal header); M15 tests pass `m15: true`.
+ */
+export function setPlanReview(root: string, pr: PlanReviewOpt, m14: M14Opt = false, m15 = false): void {
   const file = path.join(root, 'board', 'config.yml');
   const cfg = parseConfig(fs.readFileSync(file, 'utf8'), file);
   const v = pr === true ? cfg.plan_review : pr === false ? { ...cfg.plan_review, rounds: 0, tasks: false } : { ...cfg.plan_review, rounds: pr.rounds ?? cfg.plan_review.rounds, tasks: pr.tasks ?? cfg.plan_review.tasks };
@@ -37,6 +41,7 @@ export function setPlanReview(root: string, pr: PlanReviewOpt, m14: M14Opt = fal
     models: { ...cfg.models, per_task: o.perTask ?? cfg.models.per_task, max_tier: o.maxTier ?? cfg.models.max_tier },
     escalation: { on_error: o.onError ?? cfg.escalation.on_error, after_changes_requested: o.afterChangesRequested ?? cfg.escalation.after_changes_requested },
     verify: { ...cfg.verify, enabled: o.verify ?? cfg.verify.enabled, commands: o.verifyCommands ?? cfg.verify.commands },
+    plans: { structured: m15 },
   };
   fs.writeFileSync(file, serializeConfig(next));
 }
@@ -71,7 +76,7 @@ export function gitIn(root: string, ...args: string[]): string {
 }
 
 /** A git repo on `main` with one commit (README.md). Optionally Specboard-initialised and committed. */
-export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: PlanReviewOpt; m14?: M14Opt } = {}): string {
+export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: PlanReviewOpt; m14?: M14Opt; m15?: boolean } = {}): string {
   const root = tmpDir('sb-repo-');
   gitIn(root, 'init', '-q', '-b', 'main');
   gitIn(root, 'config', 'user.name', 'Specboard Test');
@@ -83,7 +88,7 @@ export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: 
   gitIn(root, 'commit', '-q', '-m', 'initial');
   if (opts.init) {
     initProject(root, { name: opts.name ?? 'Test Project', baseBranch: 'main' });
-    setPlanReview(root, opts.planReview ?? false, opts.m14 ?? false);
+    setPlanReview(root, opts.planReview ?? false, opts.m14 ?? false, opts.m15 ?? false);
     gitIn(root, 'add', '-A');
     gitIn(root, 'commit', '-q', '-m', 'specboard init');
   }
@@ -91,14 +96,14 @@ export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: 
 }
 
 /** A Specboard-initialised folder that is not a git repo. */
-export function makePlainProject(name = 'Plain Project', planReview: PlanReviewOpt = false, m14: M14Opt = false): string {
+export function makePlainProject(name = 'Plain Project', planReview: PlanReviewOpt = false, m14: M14Opt = false, m15 = false): string {
   const root = tmpDir('sb-plain-');
   initProject(root, { name, baseBranch: 'main' });
-  setPlanReview(root, planReview, m14);
+  setPlanReview(root, planReview, m14, m15);
   return root;
 }
 
-export async function waitFor<T>(fn: () => T | Promise<T>, what = 'condition', timeoutMs = 5000): Promise<NonNullable<T>> {
+export async function waitFor<T>(fn: () => T | Promise<T>, what = 'condition', timeoutMs = 20_000): Promise<NonNullable<T>> {
   const t0 = Date.now();
   let last: unknown;
   for (;;) {

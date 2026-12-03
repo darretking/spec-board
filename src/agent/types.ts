@@ -46,6 +46,11 @@ export interface StartSessionOptions {
   readOnlyInPlace?: boolean;
   /** M14 (R14-8): the verifier's Bash allowlist (the resolved verify commands, as command lines) */
   verifyCommands?: string[];
+  /**
+   * M15 (§3, R15-3): lint task plans at ExitPlanMode (structured plans on, plan mode, not a lead):
+   * a plan missing template parts is denied at most twice per launch, then accepted with `lint`.
+   */
+  planLint?: boolean;
   /** Specboard tools served in-process as the `specboard` MCP server (M5) */
   tools?: SpecboardToolset;
   env?: Record<string, string>;
@@ -74,7 +79,8 @@ export type AgentEvent =
   | { type: 'text'; text: string; messageId?: string }
   | { type: 'tool'; name: string; input: unknown; messageId?: string }
   | { type: 'tool_result'; name: string; ok: boolean; summary?: string }
-  | { type: 'plan'; plan: string }
+  /** M15 (R15-3): `lint` lists what the plan lacks from the template (accepted after two denials) */
+  | { type: 'plan'; plan: string; lint?: string[] }
   | { type: 'user_delivered'; text: string; messageId?: number }
   | {
       type: 'turn_end';

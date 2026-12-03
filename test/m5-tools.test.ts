@@ -51,7 +51,7 @@ function planningRequest(e: Svc, text = 'Plan me'): string {
 
 async function fullPlan(run: (n: string, a?: unknown) => Promise<{ text: string; isError?: boolean }>) {
   expect((await run('set_acceptance_criteria', { markdown: '- works' })).isError).toBeFalsy();
-  expect((await run('set_plan', { markdown: '1. do' })).isError).toBeFalsy();
+  expect((await run('set_plan', { goal: '1. do', architecture: '1. do' })).isError).toBeFalsy();
   expect((await run('create_task', { title: 'T1', description: 'd' })).isError).toBeFalsy();
 }
 
@@ -60,7 +60,7 @@ describe('M5 tools: registry and scope', () => {
     const base = ['spec_index', 'read_spec', 'report_status', 'ask_user', 'create_todo', 'list_todos', 'get_todo'];
     const s = (role: AgentRole): McpCaller => ({ kind: 'session', projectId: 'p', sessionId: 's', entityId: 'REQ-001', role, taskId: null, requestId: 'REQ-001', round: 0 });
     expect(toolNamesFor(s('clarifier')).sort()).toEqual([...base, 'record_clarification', 'skip_clarification'].sort());
-    expect(toolNamesFor(s('planner')).sort()).toEqual([...base, 'propose_spec_change', 'set_acceptance_criteria', 'set_plan', 'create_task', 'set_task_model', 'finish_planning'].sort());
+    expect(toolNamesFor(s('planner')).sort()).toEqual([...base, 'propose_spec_change', 'set_acceptance_criteria', 'set_plan', 'create_task', 'set_task_model', 'update_task', 'finish_planning'].sort());
     // M7: the lead tools are in the implementer registry; createToolset hands them to lead tasks only
     expect(toolNamesFor(s('implementer')).sort()).toEqual([...base, 'propose_spec_change', 'create_subtask', 'wait_todo', 'message_todo', 'merge_subtask'].sort());
     // M6 (A1): the reviewer reads the spec and submits its verdict, nothing else
@@ -127,14 +127,14 @@ describe('M5 tools: registry and scope', () => {
 
     // finish_planning needs a plan and acceptance criteria
     expect((await cur.run('finish_planning', { spec_impact: 'None' })).text).toMatch(/set_plan/);
-    await cur.run('set_plan', { markdown: '1.' });
+    await cur.run('set_plan', { goal: '1.', architecture: '1.' });
     expect((await cur.run('finish_planning', { spec_impact: 'None' })).text).toMatch(/set_acceptance_criteria/);
     await cur.run('set_acceptance_criteria', { markdown: '- a' });
     expect((await cur.run('finish_planning', { spec_impact: 'None — internal' })).isError).toBeFalsy();
     // proposed: every planner mutator is refused now
     for (const [n, a] of [
       ['create_task', { title: 'late', description: '' }],
-      ['set_plan', { markdown: 'x' }],
+      ['set_plan', { goal: 'x', architecture: 'x' }],
       ['finish_planning', { spec_impact: 'x' }],
       ['propose_spec_change', { files: [{ path: 'x.md', content: 'x', base: 'absent' }], title: 't', summary: 's', rationale: 'r' }],
     ] as const) {
@@ -145,12 +145,12 @@ describe('M5 tools: registry and scope', () => {
     expect(() => e.svc.createTask('agent', { request: rid, title: 'late', createdVia: 'planner' })).toThrow(/before the plan is proposed/);
     // a planner of an intake request whose clarification was not skipped is refused
     const fresh = e.svc.createRequest('user', { text: 'intake' }).frontmatter.id;
-    expect((await caller(e, fresh, 'planner').run('set_plan', { markdown: 'x' })).text).toMatch(/is intake/);
+    expect((await caller(e, fresh, 'planner').run('set_plan', { goal: 'x', architecture: 'x' })).text).toMatch(/is intake/);
     // a round that is over (rejected meanwhile) is refused
     const r2 = planningRequest(e, 'Round');
     const p0 = caller(e, r2, 'planner', 0);
     e.store.bumpRequestRound('p', r2);
-    expect((await p0.run('set_plan', { markdown: 'x' })).text).toMatch(/round is over/);
+    expect((await p0.run('set_plan', { goal: 'x', architecture: 'x' })).text).toMatch(/round is over/);
   });
 
   it('create_task caps drafts at 12 per round', async () => {

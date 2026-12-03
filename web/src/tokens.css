@@ -57,6 +57,17 @@
   --favicon-accent: #A9C9A4;
   --favicon-badge: #A34535;
   --favicon-badge-text: #FFFFFF;
+  /* card states: amber = needs you, blue = running, grey = done, red = failed */
+  --state-needs-rail: #B7791F;
+  --state-needs-bg: #FAF3DF;
+  --state-needs-text: #7A5A12;
+  --state-run-rail: #0072B2;
+  --state-run-text: #0072B2;
+  --state-run-tint: #E6F0F7;
+  --state-done-rail: #CDD2C4;
+  --state-error-rail: #A34535;
+  --state-error-bg: #FAECE7;
+  --state-error-text: #A34535;
 
   /* type */
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
@@ -101,6 +112,17 @@
   --favicon-accent: #355B43;
   --favicon-badge: #E08A78;
   --favicon-badge-text: #10140F;
+  /* card states: amber = needs you, blue = running, grey = done, red = failed */
+  --state-needs-rail: #E3C27A;
+  --state-needs-bg: #3A3320;
+  --state-needs-text: #E3C27A;
+  --state-run-rail: #56B4E9;
+  --state-run-text: #56B4E9;
+  --state-run-tint: #16293A;
+  --state-done-rail: #3A4038;
+  --state-error-rail: #E08A78;
+  --state-error-bg: #3A221D;
+  --state-error-text: #E08A78;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -142,6 +164,17 @@
     --favicon-accent: #355B43;
     --favicon-badge: #E08A78;
     --favicon-badge-text: #10140F;
+    /* card states: amber = needs you, blue = running, grey = done, red = failed */
+    --state-needs-rail: #E3C27A;
+    --state-needs-bg: #3A3320;
+    --state-needs-text: #E3C27A;
+    --state-run-rail: #56B4E9;
+    --state-run-text: #56B4E9;
+    --state-run-tint: #16293A;
+    --state-done-rail: #3A4038;
+    --state-error-rail: #E08A78;
+    --state-error-bg: #3A221D;
+    --state-error-text: #E08A78;
   }
 }
 

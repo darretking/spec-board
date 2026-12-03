@@ -3,6 +3,8 @@ import type { BoardSnapshot, RequestView, TaskView } from './api';
 import { COLUMNS, type Column, type TaskContext, type TaskStatus } from '../../src/model/types';
 import { dragEvent } from '../../src/state/machine';
 import { nextStepHint } from './next-hint';
+import { Check, CircleAlert, Hand, LoaderCircle } from 'lucide-preact';
+import { Icon } from './Icon';
 
 export const COLUMN_LABEL: Record<Column, string> = {
   intake: 'Intake',
@@ -174,27 +176,60 @@ function requestCardBase(r: RequestView, snap: BoardSnapshot): { title: string; 
 }
 
 /**
- * The card's 3px status rail (worked out at render; the helpers' return shapes stay as they are):
- * red for errors, failed planning or a blocked note; amber when it waits for you; green when done;
- * neutral otherwise (a running card adds the live dot instead).
+ * The card's status rail and state classes (worked out at render): red (`rail-red`) for errors,
+ * failed planning or a blocked note; amber (`rail-amber`) when it waits for you; a grey rail and
+ * the faded `done` class when done; neutral otherwise (a running card is `.live`, blue).
+ * Green stays the colour of actions and buttons.
  */
-export function cardRail(o: { needsYou?: string | null; title?: string; note: string; kind: 'live' | 'wait' | ''; done?: boolean }): 'rail-red' | 'rail-amber' | 'rail-green' | '' {
+export function cardRail(o: { needsYou?: string | null; title?: string; note: string; kind: 'live' | 'wait' | ''; done?: boolean }): 'rail-red' | 'rail-amber' | 'rail-done done' | '' {
   if (o.needsYou === 'error' || o.title === 'Planning failed' || o.note.startsWith('Blocked')) return 'rail-red';
   if (o.kind === 'wait') return 'rail-amber';
-  if (o.done) return 'rail-green';
+  if (o.done) return 'rail-done done';
   return '';
 }
 
-/** The card's one-line status: a running card shows the pulsing dot and "Running · status". */
-function CardNote({ text, kind }: { text: string; kind: 'live' | 'wait' | '' }) {
-  if (kind === 'live')
+export type CardState = 'error' | 'live' | 'needs' | 'done' | '';
+/** The state the card note shows an icon for (error first, then running, needs you, done). */
+export function cardState(rail: string, kind: 'live' | 'wait' | ''): CardState {
+  if (rail === 'rail-red') return 'error';
+  if (kind === 'live') return 'live';
+  if (kind === 'wait' || rail === 'rail-amber') return 'needs';
+  if (rail.startsWith('rail-done')) return 'done';
+  return '';
+}
+
+const STATE_ICON = { error: CircleAlert, needs: Hand, done: Check } as const;
+
+/**
+ * The card's one-line status, always with an icon besides the colour: running shows the spinning
+ * loader and "Running · status"; needs you a hand before the next-step hint; done a check; failed
+ * an alert circle.
+ */
+export function CardNote({ text, kind, rail = '' }: { text: string; kind: 'live' | 'wait' | ''; rail?: string }) {
+  const st = cardState(rail, kind);
+  if (st === 'live')
     return (
-      <span class="card-note">
-        <span class="live-dot" aria-hidden="true" />
+      <span class="card-note state-live">
+        <Icon icon={LoaderCircle} size={14} class="spin" />
         Running{text ? ` · ${text}` : ''}
       </span>
     );
-  return text ? <span class="card-note">{text}</span> : null;
+  if (st === 'done')
+    return (
+      <span class="card-note state-done">
+        <Icon icon={STATE_ICON.done} size={14} />
+        {text || 'Done'}
+      </span>
+    );
+  if (!text) return null;
+  if (st === 'needs' || st === 'error')
+    return (
+      <span class={`card-note state-${st}`}>
+        <Icon icon={STATE_ICON[st]} size={14} />
+        {text}
+      </span>
+    );
+  return <span class="card-note">{text}</span>;
 }
 
 interface BoardProps {
@@ -248,6 +283,7 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
             (t) => t.parent === r.id && t.status !== 'draft' && !t.parent_task && (filter.kind !== 'needs' || needsIds.has(t.id) || snap.tasks.some((s) => s.parent_task === t.id && needsIds.has(s.id))),
           );
           const rc = r.column ? requestCard(r, snap) : null;
+          const reqRail = rc ? cardRail({ needsYou: r.needsYou, title: rc.title, note: rc.note, kind: rc.kind, done: r.status === 'done' }) : '';
           const isSel = selected?.kind === 'request' && selected.id === r.id;
           return (
             <div class={`grid lane${laneWait ? ' wait' : ''}${isSel ? ' highlight' : ''}`} key={r.id} role="row">
@@ -284,7 +320,7 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
                   >
                     {rc && r.column === col && (
                       <button
-                        class={`card ${rc.kind} ${cardRail({ needsYou: r.needsYou, title: rc.title, note: rc.note, kind: rc.kind, done: r.status === 'done' })}${r.needsYou ? ' needs' : ''}${isSel ? ' selected' : ''}`}
+                        class={`card ${rc.kind} ${reqRail}${r.needsYou ? ' needs' : ''}${isSel ? ' selected' : ''}`}
                         onClick={() => (r.status === 'proposed' && r.proposal ? onOpenProposal(r.proposal) : onSelect({ kind: 'request', id: r.id }))}
                         aria-label={r.status === 'proposed' && r.proposal ? `Review ${r.proposal} for ${r.id} ${r.title}` : undefined}
                       >
@@ -293,7 +329,7 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
                           {r.id}
                         </span>
                         <span class="card-title">{rc.title}</span>
-                        <CardNote text={rc.note} kind={rc.kind} />
+                        <CardNote text={rc.note} kind={rc.kind} rail={reqRail} />
                       </button>
                     )}
                     {cellTasks.map((t) => (
@@ -342,11 +378,12 @@ function TaskCard({
   const note = taskNote(t, snap);
   const subs = snap.tasks.filter((s) => s.parent_task === t.id).sort((a, b) => a.order - b.order);
   const isSel = selected?.kind === 'task' && selected.id === t.id;
+  const rail = cardRail({ needsYou: t.needsYou, note: note.text, kind: note.kind, done: t.status === 'done' });
   const draggable = t.column === 'planned' || t.column === 'in_progress';
   return (
     <>
       <button
-        class={`card ${note.kind} ${cardRail({ needsYou: t.needsYou, note: note.text, kind: note.kind, done: t.status === 'done' })}${t.needsYou ? ' needs' : ''}${isSel ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
+        class={`card ${note.kind} ${rail}${t.needsYou ? ' needs' : ''}${isSel ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
         title={t.branch ? `Branch: ${t.branch}` : 'No branch yet'}
         draggable={draggable}
         onDragStart={(e) => {
@@ -373,16 +410,17 @@ function TaskCard({
           )}
         </span>
         <span class="card-title">{t.title}</span>
-        <CardNote text={note.text} kind={note.kind} />
+        <CardNote text={note.text} kind={note.kind} rail={rail} />
       </button>
       {subs.length > 0 && (
         <div class="subtasks" aria-label={`Subtasks of ${t.id}`}>
           {subs.map((s) => {
             const n = taskNote(s, snap);
+            const sRail = cardRail({ needsYou: s.needsYou, note: n.text, kind: n.kind, done: s.status === 'done' });
             return (
               <button
                 key={s.id}
-                class={`card ${n.kind} ${cardRail({ needsYou: s.needsYou, note: n.text, kind: n.kind, done: s.status === 'done' })}${s.needsYou ? ' needs' : ''}${selected?.kind === 'task' && selected.id === s.id ? ' selected' : ''}`}
+                class={`card ${n.kind} ${sRail}${s.needsYou ? ' needs' : ''}${selected?.kind === 'task' && selected.id === s.id ? ' selected' : ''}`}
                 onClick={() => onSelect({ kind: 'task', id: s.id })}
               >
                 <span class="card-id">
@@ -390,7 +428,7 @@ function TaskCard({
                   {s.id}
                 </span>
                 <span class="card-title">{s.title}</span>
-                <CardNote text={n.text} kind={n.kind} />
+                <CardNote text={n.text} kind={n.kind} rail={sRail} />
               </button>
             );
           })}

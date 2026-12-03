@@ -78,7 +78,7 @@ describe('Orchestrator', () => {
     await waitFor(() => !running(r, tid), 'plan session released');
     expect(runner.started[0]!.mode).toBe('plan');
     expect(flags(r, tid)).toEqual(['plan']);
-    expect(getSection(r.svc.getTask(tid).sections, 'Plan')).toMatch(/1\. Read the relevant spec sections/);
+    expect(getSection(r.svc.getTask(tid).sections, 'Plan')).toMatch(/Expected: FAIL/);
     const first = r.store.latestSessionFor(r.pid, tid)!;
     expect(first.claudeSessionId).toBeTruthy();
     expect(first.status).toBe('idle');

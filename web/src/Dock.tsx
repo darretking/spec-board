@@ -12,6 +12,7 @@ import { CircleAlert, CircleCheck, FileDiff, Eye, Plus, MessageSquare, Pencil, T
 import { BusyLabel, Icon } from './Icon';
 import { Banner } from './Banner';
 import { LongText, RequestNextStep, Section, TaskNextStep } from './NextStep';
+import { FileMapSection, PlanChecksSection, PlanHeaderSection, TaskStructure, TaskStructureRow, hasStructure } from './PlanViews';
 import { ActionRow, buildConvoRows, ExploreRow, loadConvoView, saveConvoView, type ConvoView } from './Activity';
 
 type Toast = (msg: string, error?: boolean) => void;
@@ -273,6 +274,17 @@ export function TaskDetail({
 
       {tab === 'plan' && (
         <div class="section">
+          {/* M15 (§6): the task contract first (open while the plan waits for confirmation) */}
+          {hasStructure(task) && (
+            <Section kind="task_structure" summary="Task contract (from the request plan)" open={task.status === 'awaiting_plan_confirm' ? true : undefined}>
+              <TaskStructure task={task} />
+            </Section>
+          )}
+          {task.planLint?.length ? (
+            <Banner tone="warning" role="status" label="Plan template incomplete:">
+              {task.planLint.join('; ')}
+            </Banner>
+          ) : null}
           {plan ? (
             <Section kind="plan" summary="Plan" open={task.status === 'awaiting_plan_confirm' ? true : undefined}>
               <Markdown text={plan} />
@@ -902,6 +914,7 @@ export function RequestDetail({
   onClose,
   onSelectTask,
   onOpenProposal,
+  onOpenSpec,
   toast,
 }: {
   pid: string;
@@ -912,6 +925,8 @@ export function RequestDetail({
   onClose: () => void;
   onSelectTask: (id: string) => void;
   onOpenProposal: (id: string) => void;
+  /** M15: the plan header's spec links */
+  onOpenSpec?: (path: string, section: string | null) => void;
   toast: Toast;
 }) {
   const [busy, setBusy] = useState(false);
@@ -1202,6 +1217,10 @@ export function RequestDetail({
             </div>
           )}
 
+          {/* M15 (§6, R15-11): the structured plan lives here, not in the proposal dock */}
+          <PlanHeaderSection request={request} onOpenTask={onSelectTask} onOpenSpec={onOpenSpec} />
+          <PlanChecksSection request={request} />
+          <FileMapSection request={request} onOpenTask={onSelectTask} />
           {tasks.length > 0 && (
             <div class="section">
               <h3>{drafts.length === tasks.length ? `Draft tasks (${drafts.length})` : 'Tasks'}</h3>
@@ -1234,8 +1253,8 @@ export function RequestDetail({
                     </div>
                   </form>
                 ) : (
-                  <div key={t.id} class="task-row">
-                    <button class={`card ${t.status === 'done' ? 'rail-green' : t.needsYou === 'error' ? 'rail-red' : t.needsYou ? 'rail-amber' : ''}`} onClick={() => onSelectTask(t.id)}>
+                  <div key={t.id} class={`task-row${hasStructure(t) ? ' has-structure' : ''}`}>
+                    <button class={`card ${t.status === 'done' ? 'rail-done done' : t.needsYou === 'error' ? 'rail-red' : t.needsYou ? 'rail-amber' : ''}`} onClick={() => onSelectTask(t.id)}>
                       <span class="card-id">
                         {t.id} · {STATUS_LABEL[t.status]}
                         {t.depends_on.length ? ` · after ${t.depends_on.join(', ')}` : ''}
@@ -1268,6 +1287,7 @@ export function RequestDetail({
                         </button>
                       </>
                     )}
+                    <TaskStructureRow task={t} onOpenTask={onSelectTask} />
                   </div>
                 ),
               )}
@@ -1276,6 +1296,8 @@ export function RequestDetail({
 
           {request.sections
             .filter((s) => s.content.trim())
+            // M15: a structured Plan renders above (plan_header); an old prose Plan stays markdown
+            .filter((s) => !(s.heading === 'Plan' && request.planHeader))
             .map((s) => (
               <Section key={s.heading} kind={`req_${s.heading.toLowerCase().replace(/\s+/g, '_')}`} summary={s.heading}>
                 {s.heading === 'Clarification log' ? <ClarificationLog text={s.content} /> : <Markdown text={s.content} />}

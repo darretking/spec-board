@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git, GitError, type GitResult } from './git.js';
+import { git, GitError, noHooksArgs, type GitResult } from './git.js';
 import type { Store } from '../db/store.js';
 import type { ProjectService } from '../core/project-service.js';
 import { ServiceError } from '../core/project-service.js';
@@ -583,7 +583,7 @@ export class WorktreeManager {
         const which = lower(specTouched[0]!).startsWith(lower(`${prefix}spec/`)) ? 'spec/' : 'board/';
         warnings.push(`Merge will be blocked: this branch changes ${which}… (${specTouched.slice(0, 3).join(', ')})`);
       }
-      const ident: string[] = [];
+      const ident: string[] = [...noHooksArgs()]; // M15: bookkeeping in a task worktree, hooks off
       if ((await g(top, ['config', 'user.name'])).code !== 0) ident.push('-c', 'user.name=Specboard');
       if ((await g(top, ['config', 'user.email'])).code !== 0) ident.push('-c', 'user.email=specboard@localhost');
       const first = (summary.split(/\r?\n/).find((l) => l.trim()) ?? '').trim();
@@ -648,7 +648,7 @@ export class WorktreeManager {
   async mergeBranch(dir: string, branch: string, message: string): Promise<{ ok: true; head: string } | { ok: false; conflicts: string[]; error?: string }> {
     const top = await this.topOf(dir);
     return git.serial(top, async () => {
-      const ident: string[] = [];
+      const ident: string[] = [...noHooksArgs()]; // M15: bookkeeping in a task worktree, hooks off
       if ((await g(top, ['config', 'user.name'])).code !== 0) ident.push('-c', 'user.name=Specboard');
       if ((await g(top, ['config', 'user.email'])).code !== 0) ident.push('-c', 'user.email=specboard@localhost');
       const r = await g(top, [...ident, '-c', 'gc.auto=0', '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', '--no-verify', '-m', message, branch]);

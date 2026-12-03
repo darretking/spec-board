@@ -61,7 +61,8 @@ import type {
 } from '../model/types.js';
 import { REQUEST_SECTIONS } from '../model/types.js';
 import { requestColumn, taskColumn, transitionProposal, transitionRequest, transitionTask, OPEN_TASK_STATUSES } from '../state/machine.js';
-import { git, identityArgs, type RepoState } from '../git/git.js';
+import { git, bookkeepingArgs, type RepoState } from '../git/git.js';
+import { isPristineScaffold, SCAFFOLD_COMMIT_MESSAGE, untrackedPaths } from '../init/scaffold.js';
 import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole, QuestionRow, ReviewRow } from '../db/store.js';
 import { listSpecPaths } from './spec-files.js';
 import type { EventBus } from './bus.js';
@@ -70,6 +71,9 @@ import { entityLevel, resetEscalation, resolveFor } from './escalation.js';
 import { tierLabel } from '../agent/models.js';
 import { MODEL_TIERS, type ModelTier, type ModelSetBy, type RequestVerification } from '../model/types.js';
 import type { LimitPauseRow, VerificationState } from '../db/store.js';
+import { normalizePlanPath, parsePlanHeader, renderPlanHeader, type PlanHeader } from '../model/plan.js';
+import { fileMap, planChecks, reviewFocusView, type FileMapEntry, type PlanCheck } from './plan-checks.js';
+import type { PlanFile, PlanStep, TaskInterfaces } from '../model/types.js';
 
 /**
  * Make agent-written markdown safe to store inside a level-2 section: drop a leading heading that
@@ -240,6 +244,14 @@ export type RequestView = RequestDoc['frontmatter'] & {
   planConfidence: { value: number; bar: number; belowBar: boolean } | null;
   /** M14 Addendum A (W13): the request's session waits for the usage limit */
   limitWaiting: boolean;
+  /** M15 (§6): the structured plan header (null: no plan, or an old prose Plan) */
+  planHeader: { goal: string; architecture: string; techStack: string; spec: string[]; constraints: string[]; approach: string } | null;
+  /** M15 (§6, R15-6): review-focus items with the tasks whose test steps cover them */
+  reviewFocus: { index: number; text: string; tasks: string[] }[];
+  /** M15 (§4, R15-14): plan checks — clarifying / proposed requests only; errors show as warnings once proposed */
+  planChecks: PlanCheck[];
+  /** M15 (§6): the file map of the request's tasks */
+  fileMap: FileMapEntry[];
 };
 
 /** M5 (R5-5): an open ask_user question as the UI shows it. */
@@ -268,6 +280,10 @@ export type TaskView = TaskDoc['frontmatter'] & {
   effectiveModel: { tier: string | null; id: string | null; source: string; level: number; pending: boolean; clamped: boolean; requestedTier: string | null };
   /** M14 Addendum A: the task's session waits for the usage limit */
   limitWaiting: boolean;
+  /** M15 (§6): the no-tests reason (frontmatter no_tests) */
+  noTests: string | null;
+  /** M15 (§3, R15-3): what the latest task plan lacks from the template (null: complete or no plan) */
+  planLint: string[] | null;
 };
 
 /** A PR merged on GitHub whose merge commit the local base branch does not contain yet. */
@@ -376,6 +392,11 @@ export interface CreateTaskInput {
   order?: number;
   /** M8 (R6-4): a TASK id reserved by a schedule run; creation is idempotent on it */
   id?: EntityId;
+  /** M15 (§1.2): the planner's contract for the task */
+  files?: PlanFile[];
+  interfaces?: TaskInterfaces;
+  steps?: PlanStep[];
+  no_tests?: string;
 }
 
 export class ProjectService {
@@ -651,6 +672,8 @@ export class ProjectService {
       branchMissing: this.branchMissing(t.frontmatter),
       effectiveModel: this.effectiveModel(t.frontmatter.id, escRows),
       limitWaiting: waiting.has(t.frontmatter.id),
+      noTests: t.frontmatter.no_tests ?? null,
+      planLint: PLAN_LINT_STATUSES.includes(t.frontmatter.status) ? this.planLint(t.frontmatter.id) : null,
     }));
     const requestViews: RequestView[] = requests.map((r) => {
       const ts = r.frontmatter.tasks.map((id) => byId.get(id)).filter((t): t is TaskDoc => !!t);
@@ -672,6 +695,7 @@ export class ProjectService {
         verificationRun: verificationRunView(verifs.filter((v) => v.requestId === rid).at(-1)),
         planConfidence: this.planConfidence(rid),
         limitWaiting: waiting.has(rid),
+        ...this.planViews(r, ts),
       };
     });
     const summary = this.summary();
@@ -719,6 +743,49 @@ export class ProjectService {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * M15 (§6, R15-14): the request's plan header, review focus, file map and checks. Checks are
+   * computed for clarifying / proposed requests only; once proposed, error-level checks show as
+   * warnings (a draft deleted after finish_planning never blocks Accept).
+   */
+  planViews(r: RequestDoc, tasks: TaskDoc[]): Pick<RequestView, 'planHeader' | 'reviewFocus' | 'planChecks' | 'fileMap'> {
+    const st = r.frontmatter.status;
+    const drafts = tasks.filter((t) => t.frontmatter.status === 'draft');
+    const live = tasks.filter((t) => t.frontmatter.status !== 'abandoned');
+    const planning = st === 'clarifying' || st === 'proposed' || (st === 'intake' && r.frontmatter.clarification_skipped === true);
+    let checks: PlanCheck[] = [];
+    if (planning && drafts.length && this.config().plans.structured) {
+      try {
+        checks = planChecks({ req: r, drafts, staged: this.stagedForChecks(r) });
+        if (st === 'proposed') checks = checks.map((c) => (c.level === 'error' ? { ...c, level: 'warning' as const } : c));
+      } catch {
+        checks = [];
+      }
+    }
+    return {
+      planHeader: parsePlanHeader(getSection(r.sections, 'Plan')),
+      reviewFocus: reviewFocusView(r, planning ? drafts : live),
+      planChecks: checks,
+      fileMap: fileMap(planning ? drafts : live),
+    };
+  }
+
+  /** M15: the staged (or proposed) spec files with their accepted content, for the proportion check. */
+  stagedForChecks(r: RequestDoc): { path: string; content: string | null; current: string | null }[] {
+    const rid = r.frontmatter.id;
+    let files: { path: string; content: string | null }[] = [];
+    if (r.frontmatter.status === 'proposed' && r.frontmatter.proposal) files = this.repo.readProposal(r.frontmatter.proposal)?.files ?? [];
+    else files = this.store.planningDraft(this.id, rid, this.store.requestRound(this.id, rid).round)?.files ?? [];
+    return files.map((f) => ({ path: f.path, content: f.content, current: readSpecFile(this.repo.paths.spec, f.path) }));
+  }
+
+  /** M15 (§3): the lint of the task's latest plan message (null: none, or the plan was complete). */
+  planLint(taskId: EntityId): string[] | null {
+    const last = [...this.store.messagesFor(this.id, taskId)].reverse().find((m) => m.kind === 'plan');
+    const lint = (last?.content as { lint?: unknown } | null)?.lint;
+    return Array.isArray(lint) && lint.length ? lint.map(String) : null;
   }
 
   /** M12 (R12-11): the derived plan review state of a request (card, chips, filters). */
@@ -1075,6 +1142,48 @@ export class ProjectService {
     return doc;
   }
 
+  /** M15 (§1.2): set_plan — the Plan section under fixed headings, and review_focus in frontmatter. */
+  setRequestPlan(requestId: EntityId, header: PlanHeader): RequestDoc {
+    this.assertWritable();
+    const doc = this.getRequest(requestId);
+    doc.sections = setSection(doc.sections, 'Plan', renderPlanHeader(header), REQUEST_SECTIONS);
+    if (header.review_focus.length) doc.frontmatter.review_focus = header.review_focus.map((x) => x.replace(/\s+/g, ' ').trim());
+    else delete doc.frontmatter.review_focus;
+    doc.frontmatter.updated = new Date().toISOString();
+    this.repo.writeRequest(doc);
+    this.changed([requestId], `${requestId} plan`);
+    return doc;
+  }
+
+  /**
+   * M15 (§1.2, R15-7): the planner's update_task — change a draft in place. Never the model fields
+   * (set_task_model does that). Absent fields stay; no_tests "" clears the escape.
+   */
+  updateDraftTask(
+    taskId: EntityId,
+    patch: { title?: string; description?: string; acceptance?: string; spec_refs?: string[]; depends_on?: string[]; files?: PlanFile[]; interfaces?: TaskInterfaces; steps?: PlanStep[]; no_tests?: string },
+  ): TaskDoc {
+    this.assertWritable();
+    const doc = this.getTask(taskId);
+    if (doc.frontmatter.status !== 'draft') throw new ServiceError(`${taskId} is ${doc.frontmatter.status}, not a draft.`, 'not_draft', 409);
+    const fm = doc.frontmatter;
+    if (patch.title !== undefined) {
+      const t = safeTaskTitle(patch.title);
+      if (!t) throw new ServiceError('A task needs a title.', 'invalid', 400);
+      fm.title = t;
+      doc.preamble = `# ${t}`;
+    }
+    if (patch.description !== undefined) doc.sections = setSection(doc.sections, 'Description', normalizeEmbeddedMarkdown(patch.description, 'Description'), TASK_SECTION_ORDER);
+    if (patch.acceptance !== undefined) doc.sections = setSection(doc.sections, 'Acceptance criteria', normalizeEmbeddedMarkdown(patch.acceptance, 'Acceptance criteria'), TASK_SECTION_ORDER);
+    if (patch.spec_refs !== undefined) fm.spec_refs = [...patch.spec_refs];
+    if (patch.depends_on !== undefined) fm.depends_on = [...new Set(patch.depends_on)];
+    applyContract(doc, patch);
+    fm.updated = new Date().toISOString();
+    this.repo.writeTask(doc);
+    this.changed([taskId], `${taskId} updated by the planner`);
+    return doc;
+  }
+
   /**
    * R5-10: record one clarification round — confidence, a log line, conflicts, assumptions
    * (deduped by text). Refuses a confidence at or above the threshold while questions are open.
@@ -1215,6 +1324,7 @@ export class ProjectService {
       doc.frontmatter.review_rounds = Math.max(doc.frontmatter.review_rounds, 1);
     }
     if (input.acceptance?.trim()) doc.sections = setSection(doc.sections, 'Acceptance criteria', normalizeEmbeddedMarkdown(input.acceptance, 'Acceptance criteria'));
+    applyContract(doc, input);
     this.repo.writeTask(doc);
     req.frontmatter.tasks = [...req.frontmatter.tasks, id];
     const renumbered: string[] = [];
@@ -1570,10 +1680,15 @@ export class ProjectService {
       .filter((t): t is TaskDoc => t?.frontmatter.status === 'draft')
       .map((t) => {
         const f = t.frontmatter;
-        return [f.id, f.order, f.title, f.depends_on, f.spec_refs, getSection(t.sections, 'Description') ?? '', getSection(t.sections, 'Acceptance criteria') ?? ''];
+        const base: unknown[] = [f.id, f.order, f.title, f.depends_on, f.spec_refs, getSection(t.sections, 'Description') ?? '', getSection(t.sections, 'Acceptance criteria') ?? ''];
+        // M15 (R15-7): the contract fields count too — only when set, so an M14 plan keeps its hash
+        if (f.files !== undefined || f.interfaces !== undefined || f.no_tests !== undefined || f.steps !== undefined) base.push(f.files ?? null, f.interfaces ?? null, f.no_tests ?? null, f.steps ?? null);
+        return base;
       });
     const fl = [...files].map((f) => [f.path.toLowerCase(), f.content === null ? null : f.content.replace(/\r\n/g, '\n')]).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
-    return createHash('sha256').update(JSON.stringify([sec('Acceptance criteria'), sec('Plan'), sec('Spec impact'), drafts, fl])).digest('hex');
+    const parts: unknown[] = [sec('Acceptance criteria'), sec('Plan'), sec('Spec impact'), drafts, fl];
+    if (req.frontmatter.review_focus !== undefined) parts.push(req.frontmatter.review_focus);
+    return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
   }
 
   /** M12 (R12-6, R12-7, R12-11): the plan review attached to a planning proposal (null: drift / none). */
@@ -1951,9 +2066,11 @@ export class ProjectService {
             const st = await git.read(this.root, ['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', 'spec/']);
             if (st.code !== 0) throw new ServiceError(`git status failed: ${st.stderr.trim()}`, 'git_failed', 500);
             const dirty = dirtySpecPaths(st.stdout, prefix);
-            if (dirty.length) {
+            // M15 fix: an init that never committed its scaffold left pristine spec/*.md untracked;
+            // commit those first ("specboard: add the spec scaffold") instead of refusing
+            if (dirty.length && !(await this.healSpecScaffold(dirty, st.stdout, prefix))) {
               throw new ServiceError(
-                `spec/ has uncommitted changes (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}). Commit or discard them first.`,
+                `spec/ has uncommitted changes: ${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}. Commit them in your repo (they look like your own edits), or discard them, then accept again.`,
                 'spec_dirty',
                 409,
                 { paths: dirty },
@@ -1994,6 +2111,37 @@ export class ProjectService {
   }
 
   /**
+   * M15 fix (self-heal): when EVERY offending spec path is untracked and byte-identical to its init
+   * template, commit them as "specboard: add the spec scaffold" (bookkeeping: hooks off, identity
+   * fallback, only those paths) and report true. Anything else (an edited or tracked file) → false.
+   * Runs inside git.serial (the accept unit).
+   */
+  private async healSpecScaffold(dirty: string[], statusZ: string, prefix: string): Promise<boolean> {
+    const untracked = untrackedPaths(statusZ, prefix);
+    const cfg = this.config();
+    const ctx = { name: cfg.name, baseBranch: cfg.base_branch };
+    for (const rel of dirty) {
+      if (!untracked.has(rel)) return false;
+      let content: string;
+      try {
+        content = fs.readFileSync(path.join(this.root, ...rel.split('/')), 'utf8');
+      } catch {
+        return false;
+      }
+      if (!isPristineScaffold(rel, content, ctx)) return false;
+    }
+    if (this.repoState().state !== 'ok') return false;
+    const add = await git.read(this.root, ['--literal-pathspecs', 'add', '--', ...dirty]);
+    if (add.code !== 0) return false;
+    const c = await git.read(this.root, [...(await bookkeepingArgs(this.root)), '-c', 'commit.gpgsign=false', '--literal-pathspecs', 'commit', '--no-verify', '-q', '-m', SCAFFOLD_COMMIT_MESSAGE, '--only', '--', ...dirty]);
+    if (c.code !== 0) {
+      await git.read(this.root, ['--literal-pathspecs', 'reset', '-q', '--', ...dirty]);
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * git add + commit of an applied accept (R3-2, R8, R10). Rolls back and throws on any
    * failure unless the commit demonstrably landed. Returns the commit sha.
    */
@@ -2011,7 +2159,7 @@ export class ProjectService {
       this.store.deletePendingOp(opId);
       throw new ServiceError(`Committing ${snapshot.proposal} failed; nothing was changed. ${message}`, 'git_failed', 500);
     };
-    const ident = await identityArgs(this.root); // R13-10: same fallback as merges (looked up before add)
+    const ident = await bookkeepingArgs(this.root); // R13-10 identity fallback; M15: hooks off (bookkeeping commit)
     try {
       const add = await git.run(this.root, ['--literal-pathspecs', 'add', '-A', '--', ...snapshot.paths], timeoutMs);
       if (add.code !== 0) await fail(add.stderr.trim() || add.stdout.trim() || 'git add failed', add.timedOut);
@@ -2390,6 +2538,33 @@ export function dirtySpecPaths(z: string, prefix: string): string[] {
     }
   }
   return [...new Set(out)];
+}
+
+/** M15: statuses whose Plan tab shows the plan lint. */
+const PLAN_LINT_STATUSES: readonly TaskStatus[] = ['planning', 'awaiting_plan_confirm', 'ai_review_plan', 'in_progress'];
+const TASK_SECTION_ORDER = ['Description', 'Acceptance criteria', 'Steps', 'Plan', 'Completion summary'] as const;
+
+/** M15: write the planner's contract fields onto a task (paths normalised; empty no_tests clears). */
+function applyContract(doc: TaskDoc, c: { files?: PlanFile[]; interfaces?: TaskInterfaces; steps?: PlanStep[]; no_tests?: string }): void {
+  const fm = doc.frontmatter;
+  if (c.files !== undefined) {
+    if (c.files.length) fm.files = c.files.map((f) => ({ path: normalizePlanPath(f.path), action: f.action, role: f.role.replace(/\s+/g, ' ').trim() }));
+    else delete fm.files;
+  }
+  if (c.interfaces !== undefined) {
+    if (c.interfaces.consumes.length || c.interfaces.produces.length) fm.interfaces = { consumes: c.interfaces.consumes.map((x) => ({ ...x })), produces: c.interfaces.produces.map((x) => ({ ...x })) };
+    else delete fm.interfaces;
+  }
+  if (c.steps !== undefined) {
+    if (c.steps.length) fm.steps = c.steps.map((x) => ({ ...x }));
+    else delete fm.steps;
+  }
+  if (c.no_tests !== undefined) {
+    if (c.no_tests.trim()) fm.no_tests = c.no_tests.replace(/\s+/g, ' ').trim();
+    else delete fm.no_tests;
+  }
+  // no steps and no no-tests reason left: the regenerated `## Steps` section goes too
+  if ((c.steps !== undefined || c.no_tests !== undefined) && !fm.steps && fm.no_tests === undefined) doc.sections = doc.sections.filter((s) => s.heading !== 'Steps');
 }
 
 function questionView(q: QuestionRow): QuestionView {

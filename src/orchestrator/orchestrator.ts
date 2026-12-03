@@ -11,7 +11,9 @@ import { messageUuid } from '../agent/types.js';
 import type { WorktreeManager, CommitResult } from '../git/worktree.js';
 import { SetupError, branchName } from '../git/worktree.js';
 import { clarifierPrompt, plannerPrompt, planReviewerPrompt, reviewerPrompt, rolePrompt } from '../agent/roles.js';
-import { createToolset, specIndexText, type LeadOps } from '../mcp/tools.js';
+import { contractText, createToolset, specIndexText, type LeadOps } from '../mcp/tools.js';
+import { checkLine, planChecks } from '../core/plan-checks.js';
+import { hasPlanHeader, parsePlanHeader, renderSteps } from '../model/plan.js';
 import type { SessionCaller } from '../mcp/types.js';
 import type { Store, SessionRow, QueueKind, QueueEntry, ReviewRow, NeedsYouReason } from '../db/store.js';
 import type { TaskEvent } from '../model/types.js';
@@ -499,7 +501,9 @@ export class Orchestrator {
     const dropTurn = resumeAt ? (prev?.dropTurnUuid ?? null) : null;
     const isFirst = !resumeId;
     const userTexts = queued.map((m) => (m.content as { text?: string }).text ?? '').filter(Boolean);
-    const head = isFirst ? [fresh ? recapPrompt(task, mode, this.lastSummary(projectId, entityId)) : taskPrompt(task, mode)] : adoption ? [adoptedTaskPrompt(task, cwd)] : [];
+    // M15 (R15-12): executors see the parent request's context
+    const parentReq = svc.repo.readRequest(task.frontmatter.parent);
+    const head = isFirst ? [fresh ? recapPrompt(task, mode, this.lastSummary(projectId, entityId), parentReq) : taskPrompt(task, mode, parentReq)] : adoption ? [adoptedTaskPrompt(task, cwd)] : [];
     if (noteText) head.push(noteText);
     let prompt = [...head, ...userTexts].join('\n\n');
     if (!prompt) prompt = entry.recovery ? RESTART_PROMPT : 'Continue.';
@@ -529,8 +533,10 @@ export class Orchestrator {
       cwd,
       projectRoot: svc.root,
       prompt,
-      appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title, lead: task.frontmatter.lead, parentTask: task.frontmatter.parent_task, style: this.agentStyle() }),
+      appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title, lead: task.frontmatter.lead, parentTask: task.frontmatter.parent_task, style: this.agentStyle(), mode }),
       mode,
+      // M15 (R15-3): the task plan lint (structured plans on; lead tasks skip it)
+      planLint: mode === 'plan' && svc.config().plans.structured && !task.frontmatter.lead,
       tools,
       resumeSessionId: resumeId ?? undefined,
       resumeAtMessageId: resumeAt ?? undefined,
@@ -765,7 +771,8 @@ export class Orchestrator {
           const plan = ev.plan;
           svc.defer(`${l.entityId} plan`, () => svc.setTaskPlan(l.entityId, plan));
         }
-        svc.appendMessage({ ...base, role: 'assistant', kind: 'plan', content: { text: ev.plan } });
+        // M15 (§3): a plan accepted after two lint denials carries its lint
+        svc.appendMessage({ ...base, role: 'assistant', kind: 'plan', content: { text: ev.plan, ...(ev.lint?.length ? { lint: ev.lint } : {}) } });
         break;
       case 'user_delivered': {
         const queued = this.o.store.queuedMessages(l.projectId, l.entityId);
@@ -1903,8 +1910,20 @@ export class Orchestrator {
         acceptance: getSection(t.sections, 'Acceptance criteria')?.trim() ?? '',
         model: t.frontmatter.model ?? null,
         model_reason: t.frontmatter.model_reason ?? null,
+        // M15 (R15-8): Files and Interfaces compact; Steps through read_staged_plan
+        contract: contractText(t.frontmatter, { steps: false }),
       }));
-    const { staged, checks } = this.stagedSummary(svc, rid, rr.round);
+    const { staged, checks: adrChecks } = this.stagedSummary(svc, rid, rr.round);
+    // M15 (§4, D15-4): Specboard's plan checks go to the reviewer (errors were refused by finish_planning)
+    let checks = adrChecks;
+    if (svc.config().plans.structured) {
+      try {
+        const all = req.frontmatter.tasks.map((t) => svc.repo.readTask(t)).filter((t): t is TaskDoc => t?.frontmatter.status === 'draft');
+        checks = [...adrChecks, ...planChecks({ req, drafts: all, staged: svc.stagedForChecks(req) }).map(checkLine)];
+      } catch {
+        /* the checks are advisory */
+      }
+    }
     const prev = store.currentPlanReviews(projectId, rid).at(-1) ?? null;
     const prompt = planReviewerPrompt({
       req,
@@ -2331,6 +2350,9 @@ export class Orchestrator {
       implementerSummary: this.lastSummary(projectId, entityId),
       previous: prevReview ? { round: prevReview.round, verdict: prevReview.verdict, summary: prevReview.summary } : null,
       minConfidence: svc.config().plan_review.min_confidence,
+      // M15 (§5.2): the task's contract and the ExitPlanMode lint
+      contract: stage === 'plan' ? contractText(task.frontmatter) : undefined,
+      lint: stage === 'plan' ? svc.planLint(entityId) : null,
     });
     // R14-9: the task plan reviewer keeps the reviewer role's model
     const rm = this.launchModel(svc, entityId, 'reviewer', { resume: false });
@@ -2986,6 +3008,8 @@ export class Orchestrator {
       if (t.frontmatter.created_via === 'todo' || t.frontmatter.created_via === 'adopted') return false;
       const req = svc.repo.readRequest(t.frontmatter.parent);
       if (!req || req.frontmatter.created_via === 'terminal') return false;
+      // M15 (R15-3): a plan with lint (template incomplete) never auto-confirms
+      if (svc.planLint(taskId)) return false;
       const bar = cfg.plan_review.min_confidence;
       if (review) {
         if (review.verdict !== 'approve' || review.belowBar) return false;
@@ -3783,15 +3807,80 @@ function firstLine(s: string): string {
   return (s.split(/\r?\n/).find((x) => x.trim()) ?? '').trim().slice(0, 140);
 }
 
-function toolLine(name: string, input: unknown): string {
+/** Specboard's own MCP tools, as the card's status line says them. */
+const SPECBOARD_TOOL_LINES: Record<string, string> = {
+  set_plan: 'Writing the plan',
+  create_task: 'Drafting a task',
+  update_task: 'Revising a task',
+  delete_task: 'Removing a draft task',
+  set_task_model: 'Choosing a model for a task',
+  finish_planning: 'Finishing the plan',
+  read_staged_plan: 'Reading the plan',
+  record_clarification: 'Recording what it understood',
+  ask_user: 'Asking you questions',
+  submit_plan_review: 'Submitting the plan review',
+  submit_review: 'Submitting the review',
+  propose_spec_change: 'Proposing a spec change',
+  complete_task: 'Wrapping up',
+};
+
+/** A short, readable path: the last two segments, forward slashes. */
+function shortPath(p: string): string {
+  const parts = p.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : parts.join('/');
+}
+
+/**
+ * The card's status line while a tool runs, in plain words ("Reading …/src/app.ts", "Writing the
+ * plan") — never a raw tool id such as mcp__specboard__set_plan.
+ */
+export function toolLine(name: string, input: unknown): string {
   const i = (input ?? {}) as Record<string, unknown>;
-  const target = (i.file_path ?? i.path ?? i.command ?? i.pattern ?? '') as string;
-  return `${name}${target ? ' ' + String(target).slice(0, 100) : ''}`;
+  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const file = str(i.file_path) || str(i.notebook_path) || str(i.path);
+  const mcp = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(name);
+  if (mcp) {
+    const tool = mcp[2]!;
+    if (mcp[1] === 'specboard' && SPECBOARD_TOOL_LINES[tool]) return SPECBOARD_TOOL_LINES[tool]!;
+    const words = tool.replace(/_/g, ' ');
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+  switch (name) {
+    case 'Read':
+      return file ? `Reading ${shortPath(file)}` : 'Reading files';
+    case 'Write':
+      return file ? `Writing ${shortPath(file)}` : 'Writing a file';
+    case 'Edit':
+    case 'MultiEdit':
+    case 'NotebookEdit':
+      return file ? `Editing ${shortPath(file)}` : 'Editing files';
+    case 'Glob':
+    case 'Grep':
+    case 'LS':
+      return 'Searching the code';
+    case 'Bash':
+    case 'PowerShell': {
+      const cmd = str(i.command).replace(/\s+/g, ' ').trim();
+      return cmd ? `Running ${cmd.length > 60 ? `${cmd.slice(0, 60)}…` : cmd}` : 'Running a command';
+    }
+    case 'WebFetch':
+    case 'WebSearch':
+      return 'Reading the web';
+    case 'Task':
+    case 'Agent':
+      return 'Working with a helper agent';
+    case 'TodoWrite':
+      return 'Updating its to-do list';
+    case 'ExitPlanMode':
+      return 'Handing in the plan';
+    default:
+      return name;
+  }
 }
 
 /** §5: a fresh session's first prompt after a non-resumable session or an undo without rewind. */
-function recapPrompt(task: TaskDoc, mode: AgentMode, lastSummary: string | null): string {
-  const base = taskPrompt(task, mode);
+function recapPrompt(task: TaskDoc, mode: AgentMode, lastSummary: string | null, req: RequestDoc | null = null): string {
+  const base = taskPrompt(task, mode, req);
   const parts = [base];
   if (lastSummary) parts.push(`## Last completed turn\n${lastSummary}`);
   parts.push('This continues earlier work on this task in this worktree; check `git log` and the current files before you change anything.');
@@ -3812,14 +3901,44 @@ function adoptedTaskPrompt(task: TaskDoc, cwd: string): string {
 export const ADOPTED_PROMPT =
   'Specboard continued this session from its board. It runs read-only in the user\'s own folder: you can read files and answer, but you cannot edit files or run commands here. If the user wants changes made, tell them to use "Continue as task", which forks this conversation into its own git worktree.';
 
-function taskPrompt(task: TaskDoc, mode: AgentMode): string {
+/** M15 (§2, R15-12): the executor's view of the parent request (≤ 2 KB). */
+export const REQUEST_CONTEXT_MAX = 2000;
+export function requestContext(req: RequestDoc | null): string {
+  if (!req) return '';
+  const plan = getSection(req.sections, 'Plan')?.trim() ?? '';
+  let text: string;
+  const h = parsePlanHeader(plan);
+  if (h) {
+    const lines = [`Request ${req.frontmatter.id}: ${req.frontmatter.title}`, `Goal: ${h.goal}`, `Architecture: ${h.architecture}`];
+    if (h.constraints.length) lines.push(`Global constraints:\n${h.constraints.map((c) => `- ${c}`).join('\n')}`);
+    text = lines.join('\n');
+  } else if (plan && !hasPlanHeader(plan)) {
+    // R15-12: an old prose Plan goes in as the first 2 KB
+    text = `Request ${req.frontmatter.id}: ${req.frontmatter.title}\nPlan:\n${plan}`;
+  } else return '';
+  return text.length > REQUEST_CONTEXT_MAX ? `${text.slice(0, REQUEST_CONTEXT_MAX - 1)}…` : text;
+}
+
+function taskPrompt(task: TaskDoc, mode: AgentMode, req: RequestDoc | null = null): string {
   const fm = task.frontmatter;
   const desc = getSection(task.sections, 'Description') ?? '';
   const ac = getSection(task.sections, 'Acceptance criteria') ?? '';
   const plan = getSection(task.sections, 'Plan') ?? '';
   const parts = [`# ${fm.id}: ${fm.title}`];
+  // M15 (§2, D15-5): the request context and the task's own contract
+  const rc = fm.parent_task ? '' : requestContext(req);
+  if (rc) parts.push(`## Request context\n${rc}`);
   if (desc) parts.push(`## Description\n${desc}`);
   if (ac) parts.push(`## Acceptance criteria\n${ac}`);
+  if (fm.files?.length) parts.push(`## Files\n${fm.files.map((x) => `- ${x.action}: ${x.path} — ${x.role}`).join('\n')}`);
+  const i = fm.interfaces;
+  if (i && (i.consumes.length || i.produces.length)) {
+    const lines: string[] = [];
+    if (i.consumes.length) lines.push(`Consumes:\n${i.consumes.map((x) => `- ${x.name}: \`${x.signature}\` (from ${x.from})`).join('\n')}`);
+    if (i.produces.length) lines.push(`Produces (later tasks rely on these exact signatures):\n${i.produces.map((x) => `- ${x.name}: \`${x.signature}\``).join('\n')}`);
+    parts.push(`## Interfaces\n${lines.join('\n')}`);
+  }
+  if (fm.steps?.length || fm.no_tests) parts.push(`## Steps\n${renderSteps(fm.steps ?? [], fm.no_tests)}`);
   if (fm.spec_refs.length) parts.push(`## Spec references\n${fm.spec_refs.map((r) => `- spec/${r}`).join('\n')}`);
   if (mode === 'plan') parts.push('Write a plan for this task. Do not change any files yet.');
   else if (plan) parts.push(`## Confirmed plan\n${plan}\n\nImplement this plan.`);

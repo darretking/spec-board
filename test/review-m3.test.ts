@@ -239,16 +239,18 @@ describe('9: base_commit is never passed to git unless it is a commit id', () =>
 });
 
 describe('10: accept commit trailer and timeout', () => {
-  it('the commit carries Specboard-Proposal; a hung commit is killed and rolled back', async () => {
+  it('the commit carries Specboard-Proposal; a hung git is killed and rolled back', async () => {
     ctx = makeService();
     const { svc, root, store } = ctx;
     const { pid } = await proposedRequest(svc, [{ path: 'api.md', content: API_NEW }]);
     const api = read(root, 'spec/api.md');
     const head = gitIn(root, 'rev-parse', 'HEAD');
-    // prepare-commit-msg is not skipped by --no-verify: make the commit hang.
-    const hook = path.join(root, '.git', 'hooks', 'prepare-commit-msg');
-    fs.mkdirSync(path.dirname(hook), { recursive: true });
-    fs.writeFileSync(hook, '#!/bin/sh\nsleep 6\n', { mode: 0o755 });
+    // Accept commits run with hooks off (M15), so a hook cannot make git hang. A slow clean
+    // filter can: hooksPath does not disable filters, so `git add` of the spec file hangs.
+    const attrs = path.join(root, '.git', 'info', 'attributes');
+    fs.mkdirSync(path.dirname(attrs), { recursive: true });
+    fs.writeFileSync(attrs, '*.md filter=slow\n');
+    gitIn(root, 'config', 'filter.slow.clean', 'sleep 6; cat');
     store.patchSettings({ accept_commit_timeout_s: 1 });
     const t0 = Date.now();
     expect(await codeOf(svc.acceptProposal('user', pid))).toBe('git_failed');
@@ -257,7 +259,8 @@ describe('10: accept commit trailer and timeout', () => {
     expect(read(root, 'spec/api.md')).toBe(api);
     expect(fs.existsSync(path.join(root, '.git', 'index.lock'))).toBe(false);
     expect(store.pendingOps('p')).toEqual([]);
-    fs.rmSync(hook);
+    fs.rmSync(attrs);
+    gitIn(root, 'config', '--unset', 'filter.slow.clean');
     await sleep(100);
     store.patchSettings({ accept_commit_timeout_s: 60 });
     const r = await svc.acceptProposal('user', pid);

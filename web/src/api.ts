@@ -26,6 +26,8 @@ export interface QualityPatch {
   escalation?: { onError?: boolean; afterChangesRequested?: number };
   verify?: { enabled?: boolean; commands?: string[]; commandTimeoutS?: number };
   auto?: { confirmPlans?: boolean; confirmUnreviewedPlans?: boolean };
+  /** M15 (§8) */
+  plans?: { structured?: boolean };
 }
 
 /** M6 (A2): what the Review tab shows. */

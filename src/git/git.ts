@@ -2,6 +2,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 export interface GitResult {
   code: number;
@@ -240,6 +241,30 @@ export const git = {
  * R4-7 / R13-10: `-c user.name=… -c user.email=…` only for what git has no value for (a fresh
  * machine, the demo project). Nothing is written into the repository's config.
  */
+/**
+ * Specboard's own bookkeeping commits (board/, accepted proposals, init and scaffold, revert hunks,
+ * commit-after-turn, merges inside task worktrees) run with the repository's git hooks disabled:
+ * `-c core.hooksPath=<an empty directory under the Specboard home>`. `--no-verify` alone still
+ * runs post-commit (a user's deploy hook fired on every board commit). The user's Merge of a task
+ * into the base branch keeps the repository's hooks: that is real code landing at their click.
+ * The directory exists (git on Windows needs a real path) and stays empty; forward slashes.
+ */
+export function noHooksArgs(): string[] {
+  const home = process.env.SPECBOARD_HOME ?? path.join(os.homedir(), '.specboard');
+  const dir = path.join(home, 'no-hooks');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    /* fall through: git treats a missing hooks dir as "no hooks" too */
+  }
+  return ['-c', `core.hooksPath=${dir.replace(/\\/g, '/')}`];
+}
+
+/** identityArgs plus the hooks-off flag: the prefix of every bookkeeping commit. */
+export async function bookkeepingArgs(root: string): Promise<string[]> {
+  return [...noHooksArgs(), ...(await identityArgs(root))];
+}
+
 export async function identityArgs(root: string): Promise<string[]> {
   const ident: string[] = [];
   if ((await exec(root, ['config', 'user.name'])).code !== 0) ident.push('-c', 'user.name=Specboard');

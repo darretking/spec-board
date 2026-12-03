@@ -81,7 +81,7 @@ function setup(o: Opts = {}): { r: Runtime; runner: FakeAgentRunner } {
         if (isRevision(ctx)) {
           if (o.revision) return o.revision(ctx, r);
           return [
-            call('set_plan', { markdown: '1. Add the route\n2. Document it (JSON)\n3. Test it' }),
+            call('set_plan', { goal: '1. Add the route\n2. Document it (JSON)\n3. Test it', architecture: '1. Add the route\n2. Document it (JSON)\n3. Test it' }),
             call('propose_spec_change', {
               files: [{ path: 'api.md', content: '# API\n\n## GET /health\nReturns ok as JSON.\n', base: specBase(r.svc, 'api.md') }],
               title: 'Health endpoint (JSON)',
@@ -96,7 +96,7 @@ function setup(o: Opts = {}): { r: Runtime; runner: FakeAgentRunner } {
         const files = o.files ? o.files(r, n) : [{ path: 'api.md', content: '# API\n\n## GET /health\nReturns ok.\n', base: specBase(r.svc, 'api.md') }];
         return [
           call('set_acceptance_criteria', { markdown: '- GET /health returns 200 ok' }),
-          call('set_plan', { markdown: '1. Add the route\n2. Test it' }),
+          call('set_plan', { goal: '1. Add the route\n2. Test it', architecture: '1. Add the route\n2. Test it' }),
           call('create_task', { title: 'Add the health route', description: 'Route + handler', acceptance: '- returns ok', spec_refs: ['api.md'] }),
           call('create_task', { title: 'Test the health route', description: 'Integration test', spec_refs: ['api.md'] }),
           call('propose_spec_change', { files, title: 'Health endpoint', summary: 'Document GET /health', rationale: 'Monitoring needs it' }),
@@ -333,11 +333,11 @@ describe('M12 §0: independent means another agent', () => {
     await waitFor(() => runner.sessions.length === 1, 'planner');
     const tool = (i: number, name: string) => runner.sessions[i]!.opts.tools!.find((t) => t.name === name)!.handler;
     await tool(0, 'set_acceptance_criteria')({ markdown: '- ok' });
-    await tool(0, 'set_plan')({ markdown: '1. do it' });
+    await tool(0, 'set_plan')({ goal: '1. do it', architecture: '1. do it' });
     await tool(0, 'create_task')({ title: 'Do it', description: 'd', acceptance: '', spec_refs: [], depends_on: [] });
     expect((await tool(0, 'finish_planning')({ spec_impact: 'None — docs only' })).isError).toBeFalsy();
     // the planner's tools are closed while the plan is reviewed (R12-3)
-    expect((await tool(0, 'set_plan')({ markdown: 'again' })).text).toMatch(/being reviewed/);
+    expect((await tool(0, 'set_plan')({ goal: 'again', architecture: 'again' })).text).toMatch(/being reviewed/);
     runner.sessions[0]!.endTurn();
     await waitFor(() => runner.sessions.length === 2, 'reviewer');
     expect(runner.sessions[1]!.opts.role).toBe('reviewer');

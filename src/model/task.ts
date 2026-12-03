@@ -1,5 +1,6 @@
 import { withPath } from './errors.js';
-import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc } from './markdown.js';
+import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc, setSection } from './markdown.js';
+import { normalizeStep, readInterfaces, readPlanFiles, readSteps, renderSteps } from './plan.js';
 import { orderKeys } from './request.js';
 import { CREATED_VIA, MODEL_SET_BY, MODEL_TIERS, TASK_SECTIONS, TASK_STATUSES } from './types.js';
 import type { Actor, CreatedVia, EntityId, ModelSetBy, ModelTier, ProjectConfig, ReviewStage, TaskDoc, TaskFrontmatter } from './types.js';
@@ -24,9 +25,24 @@ export const TASK_KEYS = [
   'model',
   'model_reason',
   'model_set_by',
+  'files',
+  'interfaces',
+  'no_tests',
+  'steps',
   'created',
   'updated',
 ] as const satisfies readonly (keyof TaskFrontmatter)[];
+
+/**
+ * M15 (R15-4): new frontmatter keys whose value had the wrong shape. They are dropped from the
+ * typed view, kept here so a write preserves them, and reported by validate as warnings.
+ */
+/** The M15 keys of this frontmatter that were read with an invalid (non-null) value (R15-4). */
+export function invalidPlanKeys(fm: object): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(RAW_KEYS.get(fm) ?? {})) if (v.typed === undefined && v.raw !== null) out[k] = v.raw;
+  return out;
+}
 
 export const ACTORS: readonly Actor[] = ['user', 'agent', 'system'];
 export const REVIEW_STAGES: readonly ReviewStage[] = ['plan', 'changes'];
@@ -58,8 +74,32 @@ export function readTaskFrontmatter(data: unknown, path?: string): TaskFrontmatt
     created: f.string('created'),
     updated: f.string('updated'),
   };
-  return orderKeys({ ...fm, ...f.extras(TASK_KEYS) }, TASK_KEYS) as unknown as TaskFrontmatter;
+  // M15 (R15-4): the new keys are read leniently; the raw value is kept so an unchanged field is
+  // written back byte for byte (null and invalid values included)
+  const raw: Record<string, RawPlanValue> = {};
+  const lenient = <T>(key: PlanKey, read: (v: unknown) => T | undefined) => {
+    if (!f.has(key)) return;
+    const v = f.obj[key] === null ? undefined : read(f.obj[key]);
+    raw[key] = { raw: f.obj[key], typed: v };
+    if (v !== undefined) (fm as unknown as Record<string, unknown>)[key] = v;
+  };
+  lenient('files', readPlanFiles);
+  lenient('interfaces', readInterfaces);
+  lenient('no_tests', (v) => (typeof v === 'string' ? v : undefined));
+  lenient('steps', readSteps);
+  const out = orderKeys({ ...fm, ...f.extras(TASK_KEYS) }, TASK_KEYS) as unknown as TaskFrontmatter;
+  if (Object.keys(raw).length) RAW_KEYS.set(out, raw);
+  return out;
 }
+
+type PlanKey = 'files' | 'interfaces' | 'no_tests' | 'steps';
+const PLAN_KEYS: readonly PlanKey[] = ['files', 'interfaces', 'no_tests', 'steps'];
+interface RawPlanValue {
+  raw: unknown;
+  /** the typed value handed out when read (the same reference while the field is unchanged) */
+  typed: unknown;
+}
+const RAW_KEYS = new WeakMap<object, Record<string, RawPlanValue>>();
 
 /** Parse a board/tasks/TASK-*.md file. Throws ModelError (with `path`) on bad data. */
 export function parseTask(text: string, path?: string): TaskDoc {
@@ -87,7 +127,21 @@ export function serializeTask(doc: TaskDoc): string {
     fm.model_reason ??= null;
     fm.model_set_by ??= null;
   }
-  return serializeMarkdownDoc(orderKeys(fm, TASK_KEYS), doc.preamble, doc.sections);
+  // M15: written only when set (old files are not rewritten); invalid values survive (R15-4)
+  const f = doc.frontmatter;
+  if (f.interfaces) fm.interfaces = { consumes: f.interfaces.consumes.map((c) => ({ name: c.name, signature: c.signature, from: c.from })), produces: f.interfaces.produces.map((c) => ({ name: c.name, signature: c.signature })) };
+  if (f.steps) fm.steps = f.steps.map(normalizeStep);
+  if (f.files) fm.files = f.files.map((x) => ({ path: x.path, action: x.action, role: x.role }));
+  // R15-4: a field nobody changed since it was read is written back exactly as it was
+  const raw = RAW_KEYS.get(f) ?? {};
+  for (const k of PLAN_KEYS) {
+    const r = raw[k];
+    if (r && (f as unknown as Record<string, unknown>)[k] === r.typed) fm[k] = r.raw;
+  }
+  // R15-2: `## Steps` is regenerated from frontmatter on every write
+  let sections = doc.sections;
+  if (f.steps || f.no_tests !== undefined) sections = setSection(sections, 'Steps', renderSteps(f.steps ?? [], f.no_tests), TASK_SECTIONS);
+  return serializeMarkdownDoc(orderKeys(fm, TASK_KEYS), doc.preamble, sections);
 }
 
 export interface NewTaskInput {

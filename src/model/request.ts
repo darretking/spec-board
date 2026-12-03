@@ -1,6 +1,7 @@
 import { ModelError, withPath } from './errors.js';
 import { FieldReader, parseMarkdownDoc, serializeMarkdownDoc } from './markdown.js';
 import { REQUEST_SECTIONS, REQUEST_STATUSES } from './types.js';
+import { readReviewFocus } from './plan.js';
 import type { Actor, EntityId, RequestDoc, RequestFrontmatter, RequestVerification, ReviewStage, TaskDefaults } from './types.js';
 
 /** Frontmatter keys in interface order (write order). */
@@ -19,6 +20,7 @@ export const REQUEST_KEYS = [
   'terminal_label',
   'task_defaults',
   'verification',
+  'review_focus',
   'created',
   'updated',
 ] as const satisfies readonly (keyof RequestFrontmatter)[];
@@ -128,7 +130,24 @@ export function readRequestFrontmatter(data: unknown, path?: string): RequestFro
   if (f.has('terminal_label')) fm.terminal_label = f.string('terminal_label');
   if (f.has('task_defaults')) fm.task_defaults = readTaskDefaults(f.obj.task_defaults, path);
   if (f.has('verification')) fm.verification = readVerification(f.obj.verification, path);
-  return orderKeys({ ...fm, ...f.extras(REQUEST_KEYS) }, REQUEST_KEYS) as unknown as RequestFrontmatter;
+  // M15 (R15-4): read leniently — an invalid value is kept as an extra and reported by validate
+  // (the raw value is kept, null included, and written back while the field is unchanged)
+  let focus: { raw: unknown; typed: string[] | undefined } | undefined;
+  if (f.has('review_focus')) {
+    const rf = f.obj.review_focus === null ? undefined : readReviewFocus(f.obj.review_focus);
+    focus = { raw: f.obj.review_focus, typed: rf };
+    if (rf) fm.review_focus = rf;
+  }
+  const out = orderKeys({ ...fm, ...f.extras(REQUEST_KEYS) }, REQUEST_KEYS) as unknown as RequestFrontmatter;
+  if (focus) RAW_FOCUS.set(out, focus);
+  return out;
+}
+
+const RAW_FOCUS = new WeakMap<object, { raw: unknown; typed: string[] | undefined }>();
+/** M15 (R15-4): a review_focus value read with the wrong (non-null) shape (undefined when none). */
+export function invalidReviewFocus(fm: object): unknown {
+  const r = RAW_FOCUS.get(fm);
+  return r && r.typed === undefined && r.raw !== null ? r.raw : undefined;
 }
 
 /** Parse a board/requests/REQ-*.md file. Throws ModelError (with `path`) on bad data. */
@@ -143,7 +162,10 @@ export function parseRequest(text: string, path?: string): RequestDoc {
 
 export function serializeRequest(doc: RequestDoc): string {
   const src = doc.frontmatter;
-  const fm = src.task_defaults ? { ...src, task_defaults: orderKeys(src.task_defaults, TASK_DEFAULTS_KEYS) } : src;
+  const fm: Record<string, unknown> = src.task_defaults ? { ...src, task_defaults: orderKeys(src.task_defaults, TASK_DEFAULTS_KEYS) } : { ...src };
+  // R15-4: an unchanged review_focus is written back exactly as it was read
+  const r = RAW_FOCUS.get(src);
+  if (r && src.review_focus === r.typed) fm.review_focus = r.raw;
   return serializeMarkdownDoc(orderKeys(fm, REQUEST_KEYS), doc.preamble, doc.sections);
 }
 

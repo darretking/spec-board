@@ -1,6 +1,6 @@
 // BoardCommitter (architecture.md "Checkout guard and board commits", D-27).
 // Batches board writes into `board: …` commits on the base branch that touch only managed paths.
-import { git, identityArgs, type GitResult } from '../git/git.js';
+import { git, bookkeepingArgs, type GitResult } from '../git/git.js';
 
 export const MANAGED_PATHS = ['board/', 'spec/_proposals/'] as const;
 
@@ -73,7 +73,8 @@ export class BoardCommitter {
     }
     // R13-10: same identity fallback as merges — looked up before the unit, so the add → commit
     // window (where another git process could take index.lock) stays as short as before
-    const ident = await identityArgs(root);
+    // M15: bookkeeping commits run without the repo's hooks (a post-commit deploy hook must not fire)
+    const ident = await bookkeepingArgs(root);
     await git.serial(root, async () => {
       const status = await git.read(root, ['status', '--porcelain', '--', ...MANAGED_PATHS]);
       if (!status.stdout.trim()) return;

@@ -45,6 +45,11 @@ export interface RequestFrontmatter {
   task_defaults?: TaskDefaults;
   /** M14 (§7): the latest verification verdict; absent until the first one */
   verification?: RequestVerification;
+  /**
+   * M15 (§1.1, R15-6): the plan's review focus, most likely first (≤ 6). The owner of item n is
+   * the task whose test step tags it (`steps[].focus` contains n). Absent before M15.
+   */
+  review_focus?: string[];
   created: string; // ISO 8601 with offset
   updated: string;
 }
@@ -130,13 +135,61 @@ export interface TaskFrontmatter {
   model_reason?: string | null;
   /** M14: who set the tier */
   model_set_by?: ModelSetBy | null;
+  /** M15 (§1.1): every file the task creates, modifies, tests or deletes (planner contract) */
+  files?: PlanFile[];
+  /** M15 (§1.1): what the task consumes from earlier tasks / existing code and produces for later tasks */
+  interfaces?: TaskInterfaces;
+  /** M15 (§4): the "no tests: <reason>" escape */
+  no_tests?: string;
+  /** M15 (R15-2): the task's steps — the source of truth; `## Steps` is regenerated from it */
+  steps?: PlanStep[];
   created: string;
   updated: string;
+}
+
+// ---------- Structured plans (M15) ----------
+
+export const PLAN_FILE_ACTIONS = ['create', 'modify', 'test', 'delete'] as const;
+export type PlanFileAction = (typeof PLAN_FILE_ACTIONS)[number];
+export interface PlanFile {
+  /** repo-relative, forward slashes */
+  path: string;
+  action: PlanFileAction;
+  /** its single responsibility */
+  role: string;
+}
+export interface InterfaceConsumed {
+  name: string;
+  signature: string;
+  /** "TASK-n" or "existing" */
+  from: string;
+}
+export interface InterfaceProduced {
+  name: string;
+  signature: string;
+}
+export interface TaskInterfaces {
+  consumes: InterfaceConsumed[];
+  produces: InterfaceProduced[];
+}
+export const PLAN_STEP_KINDS = ['test', 'run', 'implement', 'other'] as const;
+export type PlanStepKind = (typeof PLAN_STEP_KINDS)[number];
+export interface PlanStep {
+  kind: PlanStepKind;
+  text: string;
+  /** required for kind "run" (structured plans on) */
+  command?: string;
+  expect?: 'fail' | 'pass';
+  /** review-focus item numbers (1-based) this test covers */
+  focus?: number[];
+  /** only exact copy or an otherwise undetermined algorithm */
+  code?: string;
 }
 
 export const TASK_SECTIONS = [
   'Description',
   'Acceptance criteria',
+  'Steps',
   'Plan',
   'Completion summary',
 ] as const;
@@ -242,6 +295,8 @@ export interface ProjectConfig {
   verify: { enabled: boolean; commands: string[]; command_timeout_s: number };
   /** M14 Addendum B: with Auto on, confirm task plans the AI plan review approved (and, opt-in, unreviewed ones) */
   auto: { confirm_plans: boolean; confirm_unreviewed_plans: boolean };
+  /** M15 (D15-9, R15-9): structured plans (a missing key means on) */
+  plans: { structured: boolean };
 }
 
 // ---------- Validation ----------

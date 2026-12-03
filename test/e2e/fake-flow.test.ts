@@ -71,7 +71,7 @@ describe('fake flow over HTTP', () => {
     }
     const b1 = await board();
     expect(b1.needsYou.map((n: { entityId: string; reason: string }) => [n.entityId, n.reason])).toEqual([[tid, 'plan']]);
-    expect((await taskView()).sections.find((x: { heading: string }) => x.heading === 'Plan')?.content).toMatch(/Read the relevant spec/);
+    expect((await taskView()).sections.find((x: { heading: string }) => x.heading === 'Plan')?.content).toMatch(/### Steps/);
 
     await waitFor(async () => !(await taskView()).running, 'plan session released', 20_000);
     const conf = await call('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event: { type: 'confirm_plan' } });

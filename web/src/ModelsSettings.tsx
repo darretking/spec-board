@@ -270,6 +270,9 @@ export function QualitySection({ projects, toast }: { projects: ProjectSummary[]
               <label class="toggle" title="With Auto on: also confirm task plans no AI review checked">
                 <input type="checkbox" checked={c.auto.confirm_unreviewed_plans} onChange={(e) => void save(p.id, { auto: { confirmUnreviewedPlans: (e.target as HTMLInputElement).checked } })} /> …and unreviewed task plans
               </label>
+              <label class="toggle" title="Plans get a header, a file map and test-first tasks with Files, Interfaces and Steps; Specboard checks the contract before review">
+                <input type="checkbox" checked={c.plans?.structured !== false} onChange={(e) => void save(p.id, { plans: { structured: (e.target as HTMLInputElement).checked } })} /> Structured plans
+              </label>
               <label class="toggle">
                 <input type="checkbox" checked={c.verify.enabled} onChange={(e) => void save(p.id, { verify: { enabled: (e.target as HTMLInputElement).checked } })} /> Verify requests on the base branch
               </label>

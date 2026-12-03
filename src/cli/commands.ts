@@ -91,7 +91,7 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
       }
       // M4: the Claude Code runner by default; --fake keeps the scripted stand-in (tests, demos).
       const runner = opts.fake
-        ? new FakeAgentRunner()
+        ? new FakeAgentRunner({ requestFlow: true })
         : ({ store, home: h }: { store: Store; home: string }) => {
             const s = store.getSettings();
             const exe = resolveClaudeExecutable(s.claude_path);

@@ -5,7 +5,7 @@ import { ModelError } from '../src/model/errors.js';
 describe('config', () => {
   it('serializes the documented layout', () => {
     expect(serializeConfig(DEFAULT_CONFIG('Dream App'))).toBe(
-      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n  min_confidence: 90\nmodels:\n  per_task: true\n  default: null\n  max_tier: opus\nescalation:\n  on_error: true\n  after_changes_requested: 1\nverify:\n  enabled: true\n  commands: []\n  command_timeout_s: 900\nauto:\n  confirm_plans: true\n  confirm_unreviewed_plans: false\n',
+      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n  min_confidence: 90\nmodels:\n  per_task: true\n  default: null\n  max_tier: opus\nescalation:\n  on_error: true\n  after_changes_requested: 1\nverify:\n  enabled: true\n  commands: []\n  command_timeout_s: 900\nauto:\n  confirm_plans: true\n  confirm_unreviewed_plans: false\nplans:\n  structured: true\n',
     );
   });
 

@@ -2,6 +2,7 @@
 // streaming-input mode per AgentSessionHandle. The SDK `query` function is injectable for tests.
 // API details verified against the installed SDK: docs/design/m4-sdk-notes.md.
 import fs from 'node:fs';
+import { PlanLintGate } from './plan-lint.js';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
@@ -304,6 +305,8 @@ class ClaudeSession implements AgentSessionHandle {
   private done: Promise<void> = Promise.resolve();
   private readonly ctx: PolicyContext;
   private readonly role: AgentRole;
+  /** M15 (R15-3): the task plan lint of this launch */
+  private readonly lintGate: PlanLintGate;
 
   constructor(
     private readonly opts: StartSessionOptions,
@@ -311,6 +314,7 @@ class ClaudeSession implements AgentSessionHandle {
   ) {
     this.mode = opts.mode;
     this.role = opts.role;
+    this.lintGate = new PlanLintGate(opts.planLint === true && opts.role === 'implementer');
     const settings = cfg.settings?.() ?? {};
     // §1: never run in the user's checkout.
     const win = process.platform === 'win32';
@@ -436,10 +440,14 @@ class ClaudeSession implements AgentSessionHandle {
       if (this.mode !== 'plan') return 'You are not in plan mode.';
       const plan = this.readPlan(toolInput);
       if (!plan) return `No plan found. Write your plan as a Markdown file in ${this.opts.planDir ?? 'the plans directory'}, then call ExitPlanMode again.`;
+      // M15 (R15-3): a lint denial does not emit the plan
+      const d = this.lintGate.submit(plan);
+      if (d.kind === 'deny') return d.message;
       if (!this.planEmitted.has(plan)) {
         this.planEmitted.add(plan);
-        this.events.push({ type: 'plan', plan });
+        this.events.push({ type: 'plan', plan, ...(d.lint ? { lint: d.lint } : {}) });
       }
+      this.lintGate.emitted();
       return PLAN_DENY_MESSAGE;
     }
     if (this.mode === 'plan' && (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit')) {
@@ -736,6 +744,14 @@ class ClaudeSession implements AgentSessionHandle {
     // Review #1: more user turns are already queued in the CLI → the session keeps running.
     const continues = typeof m.queued_turn_count === 'number' && m.queued_turn_count > 0 && !isError;
     const lastMessageId = this.lastAssistantUuid;
+    // M15 (R15-3): the turn ended with no plan emitted → the last lint-denied plan, with its lint
+    if (!this.planEmitted.size) {
+      const pending = this.lintGate.takePending();
+      if (pending) {
+        this.planEmitted.add(pending.plan);
+        this.events.push({ type: 'plan', plan: pending.plan, lint: pending.lint });
+      }
+    }
     if (continues) {
       this.turn++;
       this.lastAssistantUuid = undefined;

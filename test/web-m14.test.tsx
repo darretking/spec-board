@@ -57,6 +57,7 @@ const cfg = (o: Record<string, unknown> = {}) => ({
   escalation: { on_error: true, after_changes_requested: 1 },
   verify: { enabled: true, commands: [], command_timeout_s: 900 },
   auto: { confirm_plans: true, confirm_unreviewed_plans: false },
+  plans: { structured: true },
   ...o,
 });
 const em = { tier: 'sonnet', id: 'sonnet', source: 'task', level: 0, pending: false, clamped: false, requestedTier: null };
@@ -521,7 +522,7 @@ describe('the next-step card survives opening the item (its flag is cleared on o
     const a = render(<TaskNextStep pid="p" task={t} snap={snap} run={async () => undefined} ev={async () => undefined} onTab={() => undefined} onRevise={() => undefined} retryFor={() => undefined} gitActions={null} toast={() => undefined} />);
     expect(a.getByRole('button', { name: 'Confirm plan' })).toBeTruthy();
     a.unmount();
-    const req = { id: 'REQ-001', status: 'proposed', proposal: 'PROP-002', needsYou: null, planConfidence: null, limitWaiting: false, running: false, queuePosition: null, statusLine: null, updated: 'u' } as unknown as RequestView;
+    const req = { id: 'REQ-001', status: 'proposed', proposal: 'PROP-002', needsYou: null, sections: [], planConfidence: null, limitWaiting: false, running: false, queuePosition: null, statusLine: null, updated: 'u' } as unknown as RequestView;
     render(<RequestNextStep pid="p" request={req} snap={snap} run={async () => undefined} retry={() => undefined} onOpenProposal={() => undefined} toast={() => undefined} />);
     expect(screen.getByRole('button', { name: /Review & accept PROP-002/ })).toBeTruthy();
     // the muted line never repeats the status line shown above it

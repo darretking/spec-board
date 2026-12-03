@@ -236,6 +236,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       escalation?: { onError?: unknown; afterChangesRequested?: unknown };
       verify?: { enabled?: unknown; commands?: unknown; commandTimeoutS?: unknown };
       auto?: { confirmPlans?: unknown; confirmUnreviewedPlans?: unknown };
+      plans?: { structured?: unknown };
     };
   }>('/api/projects/:pid', async (req) => {
     const p = svc(req.params.pid);
@@ -278,6 +279,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       if (au.confirmPlans !== undefined) entries.push([['auto', 'confirm_plans'], au.confirmPlans]);
       if (au.confirmUnreviewedPlans !== undefined) entries.push([['auto', 'confirm_unreviewed_plans'], au.confirmUnreviewedPlans]);
     }
+    // M15 (§8): Settings → Models & quality → Structured plans
+    const pl = obj(req.body?.plans, 'plans');
+    if (pl && pl.structured !== undefined) entries.push([['plans', 'structured'], pl.structured]);
     if (entries.length) {
       await p.setConfigKeys(entries);
       bus.emit({ type: 'board_changed', projectId: p.id, entityIds: [] });

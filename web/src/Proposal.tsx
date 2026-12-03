@@ -7,6 +7,19 @@ import { Banner } from './Banner';
 import { Check, X } from 'lucide-preact';
 import { BusyLabel, Icon } from './Icon';
 import { Skeleton } from './Skeleton';
+import { MdFormatted, MdViewToggle, defaultMdView, isMarkdownPath, rememberMdView, type MdView } from './MdDiff';
+import { planSummaryLine } from './PlanViews';
+import type { BoardSnapshot } from './api';
+
+/** M15 (R15-11): the proposal dock's one-line plan summary (the plan itself is in the request panel). */
+export function proposalPlanLine(snap: BoardSnapshot | null | undefined, proposalId: string): { request: string; line: string } | null {
+  const prop = snap?.proposals.find((p) => p.id === proposalId);
+  if (!snap || !prop || prop.originTask) return null;
+  const req = snap.requests.find((r) => r.id === prop.request);
+  if (!req) return null;
+  const line = planSummaryLine(req, snap.tasks);
+  return line ? { request: req.id, line } : null;
+}
 
 type Toast = (msg: string, error?: boolean) => void;
 type FileDiff = ProposalDetail['files'][number];
@@ -28,6 +41,7 @@ export function ProposalDock({
   onClose,
   onResolved,
   onOpenTask,
+  planLine,
   toast,
 }: {
   pid: string;
@@ -41,6 +55,8 @@ export function ProposalDock({
   onResolved?: (r: { id: string; request: string; status: 'accepted' | 'rejected' }) => void;
   /** M12: a plan review finding's target opens its draft task */
   onOpenTask?: (id: string) => void;
+  /** M15 (R15-11): one line about the structured plan; its link opens the request panel */
+  planLine?: { request: string; line: string } | null;
   toast: Toast;
 }) {
   const [detail, setDetail] = useState<ProposalDetail | null>(null);
@@ -204,6 +220,19 @@ export function ProposalDock({
         </p>
       )}
       {fm.status === 'rejected' && fm.rejection_reason && <p class="note-ok">Rejected: {fm.rejection_reason}</p>}
+      {planning && planLine && (
+        <p class="plan-line">
+          {planLine.line}
+          {onOpenTask && (
+            <>
+              {' · '}
+              <button class="link-btn" onClick={() => onOpenTask(planLine.request)}>
+                Open the plan in {planLine.request}
+              </button>
+            </>
+          )}
+        </p>
+      )}
 
       {planning && detail.planReview && (
         <PlanReviewSection
@@ -242,7 +271,7 @@ export function ProposalDock({
             : 'Diff unavailable (no base recorded).'}
         </div>
       ) : (
-        file && <DiffBox file={file} />
+        file && <FileView key={file.path} file={file} />
       )}
 
       {pending && rejecting === null && (
@@ -290,7 +319,7 @@ export function ProposalDock({
 
 type PlanReview = NonNullable<ProposalDetail['planReview']>;
 type Finding = PlanReview['reviews'][number]['findings'][number];
-const AREA_ORDER = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk'] as const;
+const AREA_ORDER = ['criteria', 'tasks', 'dependencies', 'interfaces', 'files', 'tests', 'placeholders', 'proportion', 'spec', 'scope', 'risk'] as const;
 const AREA_LABEL: Record<string, string> = {
   criteria: 'Acceptance criteria',
   tasks: 'Tasks',
@@ -299,6 +328,11 @@ const AREA_LABEL: Record<string, string> = {
   scope: 'Scope',
   risk: 'Risks',
   models: 'Model tiers',
+  interfaces: 'Interfaces',
+  files: 'Files',
+  tests: 'Tests',
+  placeholders: 'Placeholders',
+  proportion: 'Proportion',
   other: 'Other',
 };
 
@@ -412,6 +446,36 @@ function PlanReviewSection({ pr, files, onFile, onTask }: { pr: PlanReview; file
         </details>
       )}
     </section>
+  );
+}
+
+/**
+ * M15 addition: one proposed file with its Formatted / Changes toggle. Formatted needs the full
+ * texts (absent when the diff is unavailable); Changes is the line diff, unchanged.
+ */
+export function FileView({ file }: { file: FileDiff }) {
+  const canFormat = file.change !== 'unknown' && (file.newText != null || file.oldText != null);
+  const size = (file.newText ?? file.oldText ?? '').length;
+  const [view, setView] = useState<MdView>(() => (canFormat ? defaultMdView(file.path, size) : 'changes'));
+  if (!canFormat) return <DiffBox file={file} />;
+  const choose = (v: MdView) => {
+    setView(v);
+    if (isMarkdownPath(file.path)) rememberMdView(v);
+  };
+  return (
+    <div class="file-view">
+      <div class="file-view-bar">
+        <MdViewToggle view={view} onChange={choose} />
+      </div>
+      {view === 'changes' ? (
+        <DiffBox file={file} />
+      ) : (
+        <div class="diff formatted" role="region" aria-label={`Formatted spec/${file.path}`}>
+          <div class="diff-head">spec/{file.path}</div>
+          <MdFormatted change={file.change} oldText={file.oldText ?? null} newText={file.newText ?? null} />
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import { initProject } from '../init/init.js';
+import { commitInitScaffold, INIT_COMMIT_MESSAGE } from '../init/scaffold.js';
+import { parseConfig } from '../model/config.js';
 import { validateProject } from '../validate/validate.js';
 import { registerServerCommands } from './commands.js';
 
@@ -54,6 +56,9 @@ export function buildProgram(io: Partial<CliIO> = {}): Command {
       const res = initProject(root, { name: opts.name, baseBranch: opts.baseBranch });
       for (const p of res.created) line(`created  ${p}`);
       for (const p of res.skipped) line(`skipped  ${p} (already exists)`);
+      // in a git repo on its base branch: one commit with exactly the created files
+      const commit = commitInitScaffold(root, res.created, parseConfig(fs.readFileSync(path.join(root, 'board', 'config.yml'), 'utf8')).base_branch);
+      if (commit) line(`committed ${commit.slice(0, 7)} "${INIT_COMMIT_MESSAGE}"`);
       line(`${res.created.length} created, ${res.skipped.length} skipped in ${root}`);
     });
 

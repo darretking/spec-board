@@ -7,6 +7,7 @@ import { ChevronRight } from 'lucide-preact';
 import { api, type BoardSnapshot, type MessageView, type RequestView, type TaskView, type VerificationRow } from './api';
 import { Icon } from './Icon';
 import { QuestionCards, type RetryOpts } from './Dock';
+import { planSummaryLine, taskPlanSummary } from './PlanViews';
 
 type Run = (fn: () => Promise<unknown>, ok?: string) => Promise<void>;
 
@@ -28,7 +29,7 @@ function rememberSection(kind: string, open: boolean): void {
 }
 
 /** E-6 defaults: fields, banners, usage and earlier review rounds closed; the rest open. */
-export const SECTION_DEFAULTS: Record<string, boolean> = { fields: false, banner: false, usage: false, earlier_reviews: false, plan: true, summary: true };
+export const SECTION_DEFAULTS: Record<string, boolean> = { fields: false, banner: false, usage: false, earlier_reviews: false, plan: true, summary: true, plan_header: true, plan_checks: true, file_map: false, task_structure: false };
 
 export function Section({ kind, summary, children, open }: { kind: string; summary: ComponentChildren; children: ComponentChildren; open?: boolean }) {
   const dflt = SECTION_DEFAULTS[kind] ?? true;
@@ -176,9 +177,12 @@ export function TaskNextStep({
       );
     case 'plan': {
       const plan = task.sections.find((s) => s.heading === 'Plan')?.content ?? '';
+      // M15 (§6, R15-11): counts from the planner's contract; otherwise the plan's first lines
+      const contract = taskPlanSummary(task);
       return (
         <Card title="Confirm plan">
-          {plan && <div class="plan-summary">{firstLines(plan, 5)}</div>}
+          {contract ? <p class="plan-summary">{contract}</p> : plan && <div class="plan-summary">{firstLines(plan, 5)}</div>}
+          {task.planLint?.length ? <p class="hint">Plan template incomplete: {task.planLint.join('; ')}</p> : null}
           <p class="hint">{flag.detail}</p>
           <div class="actions">
             <button class="btn primary" disabled={busy} onClick={() => void ev('confirm_plan', {}, 'Plan confirmed')}>
@@ -316,8 +320,13 @@ export function RequestNextStep({
     case 'approve': {
       const prop = snap.proposals.find((p) => p.id === request.proposal);
       const c = request.planConfidence;
+      const line = planSummaryLine(request, snap.tasks);
       return (
         <Card title="Accept plan">
+          {line ? <p class="plan-summary">{line}</p> : (() => {
+            const plan = request.sections.find((x) => x.heading === 'Plan')?.content ?? '';
+            return plan ? <div class="plan-summary">{firstLines(plan, 3)}</div> : null;
+          })()}
           {prop && <p>{prop.summary}</p>}
           {c && <p class="hint">Plan review: {c.value}%{c.bar ? ` — bar ${c.bar}%${c.belowBar ? ' (below the bar)' : ''}` : ''}</p>}
           <div class="actions">

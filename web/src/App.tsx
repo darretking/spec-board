@@ -3,7 +3,7 @@ import type { DemoStage } from '../../src/server/events';
 import { api, ApiError, connectEvents, type AdoptedView, type BoardSnapshot, type MessageView, type OutsideView, type ProjectSummary, type RepeatInput, type Settings, type TaskDefaultsInput } from './api';
 import { Board, type Filter, type Selection } from './Board';
 import { RequestDetail, TaskDetail } from './Dock';
-import { ProposalDock } from './Proposal';
+import { ProposalDock, proposalPlanLine } from './Proposal';
 import { dialogDefaults, planReviewHint } from './defaults';
 import { ChangelogView, ProposalsView, SpecView } from './SpecViews';
 import { maybeAskNotificationPermission, needsYouKeyAction, nextProjectWithFlags, notify, oldestFlag, setNeedsYouCount } from './needs-you';
@@ -21,12 +21,13 @@ import { Banner } from './Banner';
 import { ToastStack, useToasts } from './Toasts';
 import { ProjectSwitcher } from './ProjectSwitcher';
 import { Skeleton } from './Skeleton';
+import { RequestsView } from './RequestsView';
 import { getDensity, getRail, getTheme, RAIL_KEY, setDensity, setTheme, writePref, type DensityPref, type RailPref, type ThemePref } from './prefs';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
-const NAV: { id: View; label: string; icon: LucideIcon; milestone?: number }[] = [
+const NAV: { id: View; label: string; icon: LucideIcon }[] = [
   { id: 'board', label: 'Board', icon: SquareKanban },
-  { id: 'requests', label: 'Requests', icon: Inbox, milestone: 5 },
+  { id: 'requests', label: 'Requests', icon: Inbox },
   { id: 'proposals', label: 'Proposals', icon: FilePenLine },
   { id: 'spec', label: 'Spec', icon: BookOpen },
   { id: 'usage', label: 'Usage', icon: ChartColumn },
@@ -711,16 +712,19 @@ export function App() {
           <SchedulesView pid={pid} refreshKey={refreshKey} toast={toast} />
         ) : view === 'changelog' && pid ? (
           <ChangelogView pid={pid} refreshKey={refreshKey} toast={toast} />
+        ) : view === 'requests' && snap && pid ? (
+          <RequestsView
+            snap={snap}
+            selected={selected?.kind === 'request' ? selected.id : null}
+            onOpen={(id) => {
+              setProposalId(null);
+              setOutsideSel(null);
+              setSelected({ kind: 'request', id });
+            }}
+            onNew={() => setDialog('new')}
+          />
         ) : (
-          <>
-            <div class="header">
-              <h1>{NAV.find((n) => n.id === view)?.label}</h1>
-            </div>
-            <div class="placeholder empty">
-              <Icon icon={NAV.find((n) => n.id === view)?.icon ?? Inbox} size={20} />
-              <span>Coming in milestone {NAV.find((n) => n.id === view)?.milestone}.</span>
-            </div>
-          </>
+          <Skeleton lines={5} />
         )}
       </main>
 
@@ -736,7 +740,7 @@ export function App() {
           toast={toast}
         />
       )}
-      {view === 'board' && snap && pid && selReq && (
+      {(view === 'board' || view === 'requests') && snap && pid && selReq && (
         <RequestDetail
           pid={pid}
           request={selReq}
@@ -746,6 +750,7 @@ export function App() {
           onClose={() => setSelected(null)}
           onSelectTask={(id) => openEntity(id)}
           onOpenProposal={openProposal}
+          onOpenSpec={openSpec}
           toast={toast}
         />
       )}
@@ -776,6 +781,7 @@ export function App() {
       {pid && proposalId && view !== 'settings' && (
         <ProposalDock
           onOpenTask={openEntity}
+          planLine={proposalPlanLine(snap, proposalId)}
           pid={pid}
           id={proposalId}
           status={snap?.proposals.find((p) => p.id === proposalId)?.status ?? null}

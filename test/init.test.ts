@@ -71,7 +71,7 @@ describe('initProject', () => {
     const root = tmp();
     initProject(root, { name: 'Dream App', baseBranch: 'develop' });
     expect(read(root, 'board/config.yml')).toBe(
-      'name: Dream App\nbase_branch: develop\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n  min_confidence: 90\nmodels:\n  per_task: true\n  default: null\n  max_tier: opus\nescalation:\n  on_error: true\n  after_changes_requested: 1\nverify:\n  enabled: true\n  commands: []\n  command_timeout_s: 900\nauto:\n  confirm_plans: true\n  confirm_unreviewed_plans: false\n',
+      'name: Dream App\nbase_branch: develop\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n  min_confidence: 90\nmodels:\n  per_task: true\n  default: null\n  max_tier: opus\nescalation:\n  on_error: true\n  after_changes_requested: 1\nverify:\n  enabled: true\n  commands: []\n  command_timeout_s: 900\nauto:\n  confirm_plans: true\n  confirm_unreviewed_plans: false\nplans:\n  structured: true\n',
     );
     // M12 (§4, R12-9): the init template writes plan review explicitly (on)
     expect(read(root, 'board/config.yml')).toContain('plan_review:\n  rounds: 2\n  tasks: true\n');

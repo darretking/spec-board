@@ -55,7 +55,7 @@ function script(rtRef: () => Runtime, plan: Plan = {}) {
       const files = plan.files ? plan.files(rtRef().svc) : [{ path: 'api.md', content: '# API\n\n## GET /health\nReturns ok.\n', base: specBase(rtRef().svc, 'api.md') }];
       const steps: FakeStep[] = [
         call('set_acceptance_criteria', { markdown: '- GET /health returns 200 ok' }),
-        call('set_plan', { markdown: '1. Add the route\n2. Test it' }),
+        call('set_plan', { goal: '1. Add the route\n2. Test it', architecture: '1. Add the route\n2. Test it' }),
         call('create_task', { title: 'Add the health route', description: 'Route + handler', acceptance: '- returns ok', spec_refs: ['api.md'] }),
         call('create_task', { title: 'Test the health route', description: 'Integration test', spec_refs: ['api.md#get-health'] }),
       ];
@@ -265,7 +265,7 @@ describe('M5 request flow (fake runner + real tools)', () => {
           ? [call('create_task', { title: 'Half a plan', description: 'x' }), { type: 'text', text: 'Oops, done.' }]
           : [
               call('set_acceptance_criteria', { markdown: '- ok' }),
-              call('set_plan', { markdown: '1. do it' }),
+              call('set_plan', { goal: '1. do it', architecture: '1. do it' }),
               call('create_task', { title: 'Whole plan', description: 'y' }),
               call('finish_planning', { spec_impact: 'None — internal' }),
             ],
@@ -297,7 +297,7 @@ describe('M5 request flow (fake runner + real tools)', () => {
         answered(ctx)
           ? [
               call('set_acceptance_criteria', { markdown: '- ok' }),
-              call('set_plan', { markdown: '1. do it' }),
+              call('set_plan', { goal: '1. do it', architecture: '1. do it' }),
               call('create_task', { title: 'T', description: 'y' }),
               call('finish_planning', { spec_impact: 'None — internal' }),
             ]
