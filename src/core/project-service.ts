@@ -9,6 +9,7 @@ import {
   isBaseMarker,
   newProposal,
   oneLine,
+  planOnlyCommitMessage,
   PROPOSAL_TITLE_MAX,
   proposalCommitMessage,
   proposalPathProblem,
@@ -33,7 +34,7 @@ import {
 } from './spec-files.js';
 import { newRequest } from '../model/request.js';
 import { newTask } from '../model/task.js';
-import { setSection, getSection } from '../model/markdown.js';
+import { setSection, getSection, closeOpenFence } from '../model/markdown.js';
 import type {
   Actor,
   Column,
@@ -58,7 +59,8 @@ import type {
 import { REQUEST_SECTIONS } from '../model/types.js';
 import { requestColumn, taskColumn, transitionProposal, transitionRequest, transitionTask, OPEN_TASK_STATUSES } from '../state/machine.js';
 import { git, type RepoState } from '../git/git.js';
-import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole } from '../db/store.js';
+import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole, QuestionRow } from '../db/store.js';
+import { listSpecPaths } from './spec-files.js';
 import type { EventBus } from './bus.js';
 import { BoardCommitter } from './committer.js';
 
@@ -81,7 +83,14 @@ export function normalizeEmbeddedMarkdown(text: string, sectionName: string): st
     if (fence === null && /^#{1,2}\s/.test(l)) return l.replace(/^#{1,2}/, '###');
     return l;
   });
-  return out.join('\n').trim();
+  // an unclosed fence would swallow every later "## " section of the document
+  return closeOpenFence(out.join('\n').trim());
+}
+
+/** Review M5 #1: a task title is one line (no newlines, no "#"), at most 120 characters. */
+export const TASK_TITLE_MAX = 120;
+export function safeTaskTitle(t: string): string {
+  return oneLine(t).slice(0, TASK_TITLE_MAX).trim();
 }
 
 export class RepoStateError extends Error {
@@ -138,6 +147,14 @@ export interface CreateProposalInput {
   files: { path: string; content: string | null; base?: string }[];
   /** resolved by the caller (the planner passes its worktree HEAD); createProposal runs no git */
   baseCommit?: string | null;
+  /** M5 (R5-6): finish_planning's "Spec impact" text, written to the request in the same unit */
+  specImpact?: string;
+}
+
+/** R5-14: "decisions/ADR-012-foo.md" → 12 (else null). */
+export function adrNumber(p: string): number | null {
+  const m = /^decisions\/ADR-(\d+)(?:-[^/]*)?\.md$/i.exec(p);
+  return m ? Number(m[1]) : null;
 }
 
 /** A file in the snapshot taken before an accept writes anything (R3-2). */
@@ -193,7 +210,24 @@ export type RequestView = RequestDoc['frontmatter'] & {
   progress: { done: number; total: number };
   statusLine: string | null;
   needsYou: NeedsYouReason | null;
+  /** M5: a clarifier/planner session is running for this request */
+  running: boolean;
+  queuePosition: number | null;
+  /** M5 (R5-15): the latest agent session of the request (role, round, status) */
+  session: { role: string; round: number; status: string } | null;
+  /** M5: the request's planning round (bumped on reject, R5-4) */
+  round: number;
 };
+
+/** M5 (R5-5): an open ask_user question as the UI shows it. */
+export interface QuestionView {
+  id: number;
+  entityId: string;
+  round: number;
+  idx: number;
+  text: string;
+  options: string[] | null;
+}
 
 export type TaskView = TaskDoc['frontmatter'] & {
   sections: Section[];
@@ -212,6 +246,8 @@ export interface BoardSnapshot {
   tasks: TaskView[];
   proposals: { id: string; request: string; originTask: string | null; status: string; summary: string; files: number }[];
   needsYou: { entityId: string; reason: NeedsYouReason; detail: string; raisedAt: string }[];
+  /** M5: open ask_user questions (all entities) */
+  questions: QuestionView[];
   agents: { running: number; max: number };
   generatedAt: string;
 }
@@ -228,6 +264,8 @@ export interface RuntimeHooks {
   stopProject?(projectId: string): void;
   /** the project's checkout returned to its base branch (retry queued work) */
   onBackOnBase?(projectId: string): void;
+  /** M5: a request event was applied (the orchestrator starts/stops clarifier and planner sessions) */
+  onRequestEvent?(projectId: string, requestId: string, event: RequestEvent, actor: Actor): void;
 }
 
 const NO_HOOKS: RuntimeHooks = {
@@ -250,6 +288,10 @@ export interface CreateTaskInput {
   depends_on?: EntityId[];
   parent_task?: EntityId | null;
   spec_refs?: string[];
+  /** M5: the task's Acceptance criteria section (planner) */
+  acceptance?: string;
+  /** M5 (R5-12): position among the request's tasks (1-based); default last */
+  order?: number;
 }
 
 export class ProjectService {
@@ -419,13 +461,19 @@ export class ProjectService {
     const requestViews: RequestView[] = requests.map((r) => {
       const ts = r.frontmatter.tasks.map((id) => byId.get(id)).filter((t): t is TaskDoc => !!t);
       const live = ts.filter((t) => t.frontmatter.status !== 'abandoned');
+      const rid = r.frontmatter.id;
+      const sess = this.store.latestSessionFor(this.id, rid);
       return {
         ...r.frontmatter,
         sections: r.sections,
         column: requestColumn(r.frontmatter.status),
         progress: { done: live.filter((t) => t.frontmatter.status === 'done').length, total: live.length },
-        statusLine: lines.get(r.frontmatter.id) ?? null,
-        needsYou: flag(r.frontmatter.id),
+        statusLine: lines.get(rid) ?? null,
+        needsYou: flag(rid),
+        running: this.hooks.isRunning(this.id, rid),
+        queuePosition: this.hooks.queuePosition(this.id, rid),
+        session: sess ? { role: sess.role, round: sess.round, status: sess.status } : null,
+        round: this.store.requestRound(this.id, rid).round,
       };
     });
     const summary = this.summary();
@@ -445,6 +493,7 @@ export class ProjectService {
         files: p.files.length,
       })),
       needsYou: open.map((n) => ({ entityId: n.entityId, reason: n.reason, detail: n.detail, raisedAt: n.raisedAt })),
+      questions: this.store.openQuestions(this.id).map(questionView),
       agents: { running: this.hooks.runningCount(), max: this.hooks.maxAgents() },
       generatedAt: new Date().toISOString(),
     };
@@ -538,7 +587,7 @@ export class ProjectService {
    * Fire a request event. R3-5: `accept_proposal` / `reject_proposal` happen only through
    * acceptProposal / rejectProposal (`internal`), never from a route or another caller.
    */
-  requestEvent(actor: Actor, requestId: EntityId, event: RequestEvent, opts: { internal?: boolean } = {}): TransitionResult<RequestStatus> {
+  requestEvent(actor: Actor, requestId: EntityId, event: RequestEvent, opts: { internal?: boolean; callerEntityId?: EntityId | null } = {}): TransitionResult<RequestStatus> {
     this.assertWritable();
     const doc = this.getRequest(requestId);
     if ((event.type === 'accept_proposal' || event.type === 'reject_proposal') && !opts.internal) {
@@ -552,8 +601,20 @@ export class ProjectService {
     const taskStatuses = doc.frontmatter.tasks
       .map((t) => this.repo.readTask(t)?.frontmatter.status)
       .filter((s): s is TaskStatus => !!s);
-    const res = transitionRequest({ actor, request: doc.frontmatter, taskStatuses }, event);
+    const res = transitionRequest({ actor, request: doc.frontmatter, taskStatuses, threshold: this.config().confidence_threshold, callerEntityId: opts.callerEntityId ?? null }, event);
     if (!res.ok) return res;
+    if (event.type === 'skip_clarification') {
+      // review #10: skipping makes sense only while clarification is still open
+      const f = doc.frontmatter;
+      const why = f.clarification_skipped
+        ? 'Clarification was already skipped.'
+        : f.status === 'clarifying' && f.confidence !== null && f.confidence >= this.config().confidence_threshold
+          ? 'Clarification is already complete; the planner takes over.'
+          : this.plannerBusy(requestId)
+            ? 'A planner is already working on this request.'
+            : null;
+      if (why) return { ok: false, from: res.from, code: 'guard_failed', reason: why };
+    }
     // R2-7 / D-8: a cancel cascade is evaluated in full before anything is written.
     const cascade: { tasks: TaskDoc[]; proposals: ReturnType<BoardRepo['listProposals']> } = { tasks: [], proposals: [] };
     if (event.type === 'cancel') {
@@ -607,6 +668,7 @@ export class ProjectService {
           t.frontmatter.status = 'abandoned';
           t.frontmatter.updated = ts;
           this.repo.writeTask(t);
+          this.store.closeQuestions(this.id, tid);
           this.store.clearNeedsYou(this.id, tid);
           this.store.clearStatusLine(this.id, tid);
           touched.push(tid);
@@ -642,16 +704,115 @@ export class ProjectService {
         }
       }
     }
+    // R5-11: these end the clarifier's questions; R5-12: and any staged planning proposal.
+    if (['cancel', 'activate_direct', 'skip_clarification', 'reject_proposal'].includes(event.type)) this.closeQuestions(requestId);
+    if (['cancel', 'activate_direct', 'reject_proposal'].includes(event.type)) this.store.deletePlanningDrafts(this.id, requestId);
+    // R5-4: a rejected plan starts a new round (the clarifier restarts fresh, the planner too).
+    if (event.type === 'reject_proposal') this.store.bumpRequestRound(this.id, requestId);
     this.changed(touched, `${requestId} ${event.type.replace(/_/g, ' ')}`);
+    this.hooks.onRequestEvent?.(this.id, requestId, event, actor);
     return res;
   }
 
+  /** A planner session of the request is starting/running, or a planner is queued (review #10). */
+  private plannerBusy(requestId: EntityId): boolean {
+    const s = this.store.latestSessionFor(this.id, requestId);
+    if (s?.role === 'planner' && (s.status === 'running' || s.status === 'starting')) return true;
+    return this.store.queue().some((q) => q.projectId === this.id && q.entityId === requestId && q.role === 'planner');
+  }
+
+  /** R5-11: close an entity's open questions and clear its question flag. */
+  closeQuestions(entityId: EntityId): number {
+    const n = this.store.closeQuestions(this.id, entityId);
+    this.clearNeedsYou(entityId, 'question');
+    if (n) this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [entityId] });
+    return n;
+  }
+
+  /** M5: open questions of an entity (D-29, R5-5). */
+  openQuestions(entityId: EntityId): QuestionRow[] {
+    return this.store.openQuestions(this.id, entityId);
+  }
+
+  /** Write one request section (agent text goes through normalizeEmbeddedMarkdown). */
+  setRequestSection(requestId: EntityId, heading: (typeof REQUEST_SECTIONS)[number], markdown: string): RequestDoc {
+    this.assertWritable();
+    const doc = this.getRequest(requestId);
+    doc.sections = setSection(doc.sections, heading, normalizeEmbeddedMarkdown(markdown, heading), REQUEST_SECTIONS);
+    doc.frontmatter.updated = new Date().toISOString();
+    this.repo.writeRequest(doc);
+    this.changed([requestId], `${requestId} ${heading.toLowerCase()}`);
+    return doc;
+  }
+
+  /**
+   * R5-10: record one clarification round — confidence, a log line, conflicts, assumptions
+   * (deduped by text). Refuses a confidence at or above the threshold while questions are open.
+   * Returns whether the threshold was reached (the caller then fires `clarified`).
+   */
+  recordClarification(
+    requestId: EntityId,
+    input: { confidence: number; summary: string; assumptions: string[]; conflicts: string[] },
+  ): { round: number; reached: boolean; threshold: number } {
+    this.assertWritable();
+    const doc = this.getRequest(requestId);
+    if (doc.frontmatter.status !== 'clarifying') throw new ServiceError(`${requestId} is ${doc.frontmatter.status}, not clarifying.`, 'invalid_state');
+    const c = input.confidence;
+    if (!Number.isInteger(c) || c < 0 || c > 100) throw new ServiceError('confidence must be an integer from 0 to 100.', 'invalid', 400);
+    const threshold = this.config().confidence_threshold;
+    if (c >= threshold && this.store.openQuestions(this.id, requestId).length) {
+      throw new ServiceError(`Questions are still open; you can't reach ${threshold}% before they are answered.`, 'questions_open');
+    }
+    const summary = input.summary.replace(/\s+/g, ' ').trim();
+    if (!summary) throw new ServiceError('round_summary is required.', 'invalid', 400);
+    const log = getSection(doc.sections, 'Clarification log') ?? '';
+    let round = 0;
+    for (const m of log.matchAll(/^- Round (\d+)\b/gm)) round = Math.max(round, Number(m[1]));
+    round++;
+    const lines = [`- Round ${round} (${new Date().toISOString().slice(0, 10)}): ${summary} — confidence ${c}%`];
+    for (const k of input.conflicts.map((x) => x.replace(/\s+/g, ' ').trim()).filter(Boolean)) lines.push(`  - Conflict: ${k}`);
+    doc.sections = setSection(doc.sections, 'Clarification log', normalizeEmbeddedMarkdown(`${log ? log + '\n' : ''}${lines.join('\n')}`, 'Clarification log'), REQUEST_SECTIONS);
+    const prev = getSection(doc.sections, 'Assumptions') ?? '';
+    const have = new Set(prev.split('\n').map((l) => l.replace(/^\s*[-*]\s+/, '').trim().toLowerCase()).filter(Boolean));
+    const add: string[] = [];
+    for (const a of input.assumptions.map((x) => x.replace(/\s+/g, ' ').trim()).filter(Boolean)) {
+      if (have.has(a.toLowerCase())) continue;
+      have.add(a.toLowerCase());
+      add.push(`- ${a}`);
+    }
+    if (add.length) doc.sections = setSection(doc.sections, 'Assumptions', normalizeEmbeddedMarkdown(`${prev ? prev + '\n' : ''}${add.join('\n')}`, 'Assumptions'), REQUEST_SECTIONS);
+    doc.frontmatter.confidence = c;
+    doc.frontmatter.updated = new Date().toISOString();
+    this.repo.writeRequest(doc);
+    this.changed([requestId], `${requestId} clarification round ${round}`);
+    return { round, reached: c >= threshold, threshold };
+  }
+
+  /**
+   * R5-12: a fresh planner launch starts from a clean slate — the request's draft tasks and its
+   * staged planning proposal are deleted.
+   */
+  resetPlanning(requestId: EntityId): string[] {
+    this.assertWritable();
+    const doc = this.getRequest(requestId);
+    this.store.deletePlanningDrafts(this.id, requestId);
+    this.store.setFinishedRound(this.id, requestId, null);
+    const removed = this.deleteDraftTasks(doc, 'planner');
+    if (removed.length) {
+      doc.frontmatter.updated = new Date().toISOString();
+      this.repo.writeRequest(doc);
+      this.changed([requestId, ...removed], `${requestId} reset planning drafts`);
+    }
+    return removed;
+  }
+
   /** Delete draft task files of a request and drop them from request.tasks (D-1). Caller writes the request. */
-  private deleteDraftTasks(doc: RequestDoc): string[] {
+  private deleteDraftTasks(doc: RequestDoc, onlyVia?: CreatedVia): string[] {
     const removed: string[] = [];
     doc.frontmatter.tasks = doc.frontmatter.tasks.filter((tid) => {
       const t = this.repo.readTask(tid);
       if (t?.frontmatter.status !== 'draft') return true;
+      if (onlyVia && t.frontmatter.created_via !== onlyVia) return true;
       const f = this.repo.findFile(tid);
       if (f) fs.rmSync(f.absPath, { force: true });
       removed.push(tid);
@@ -672,7 +833,11 @@ export class ProjectService {
     if (actor === 'user' && rs !== 'active') {
       throw new ServiceError(`Request ${input.request} is ${rs}; activate it before adding tasks directly.`, 'request_not_active');
     }
-    const title = input.title.trim();
+    // R5-2: planner tasks only while the request is being planned (before the proposal).
+    if (actor === 'agent' && input.createdVia === 'planner' && rs !== 'intake' && rs !== 'clarifying') {
+      throw new ServiceError(`Request ${input.request} is ${rs}; planner tasks can only be created before the plan is proposed.`, 'request_not_planning');
+    }
+    const title = safeTaskTitle(input.title);
     if (!title) throw new ServiceError('A task needs a title.', 'invalid', 400);
     const createdVia: CreatedVia = input.createdVia ?? (actor === 'user' ? 'user' : 'todo');
     const td = req.frontmatter.task_defaults;
@@ -681,8 +846,8 @@ export class ProjectService {
       id,
       parent: input.request,
       title,
-      description: input.description ?? '',
-      order: req.frontmatter.tasks.length + 1,
+      description: normalizeEmbeddedMarkdown(input.description ?? '', 'Description'),
+      order: input.order ?? req.frontmatter.tasks.length + 1,
       created_by: actor,
       created_via: createdVia,
       plan_first: input.plan_first ?? td?.plan_first,
@@ -695,11 +860,36 @@ export class ProjectService {
       defaults: this.config().defaults,
     });
     if (rs === 'intake' || rs === 'clarifying' || rs === 'proposed') doc.frontmatter.status = 'draft';
+    if (input.acceptance?.trim()) doc.sections = setSection(doc.sections, 'Acceptance criteria', normalizeEmbeddedMarkdown(input.acceptance, 'Acceptance criteria'));
     this.repo.writeTask(doc);
     req.frontmatter.tasks = [...req.frontmatter.tasks, id];
+    const renumbered: string[] = [];
+    if (input.order !== undefined && doc.frontmatter.status === 'draft') {
+      // R5-12 / review #8: an ordered insert renumbers the request's drafts 1..n
+      const drafts = req.frontmatter.tasks
+        .filter((t) => t !== id)
+        .map((t) => this.repo.readTask(t))
+        .filter((t): t is TaskDoc => t?.frontmatter.status === 'draft')
+        .sort((a, b) => a.frontmatter.order - b.frontmatter.order);
+      const at = Math.max(0, Math.min(input.order - 1, drafts.length));
+      const seq = [...drafts.slice(0, at), doc, ...drafts.slice(at)];
+      seq.forEach((t, i) => {
+        if (t === doc) {
+          doc.frontmatter.order = i + 1;
+          this.repo.writeTask(doc);
+        } else if (t.frontmatter.order !== i + 1) {
+          t.frontmatter.order = i + 1;
+          t.frontmatter.updated = doc.frontmatter.created;
+          this.repo.writeTask(t);
+          renumbered.push(t.frontmatter.id);
+        }
+      });
+      const rank = new Map(seq.map((t, i) => [t.frontmatter.id, i]));
+      req.frontmatter.tasks = [...req.frontmatter.tasks].sort((a, b) => (rank.get(a) ?? 1e9) - (rank.get(b) ?? 1e9));
+    }
     req.frontmatter.updated = doc.frontmatter.created;
     this.repo.writeRequest(req);
-    this.changed([id, input.request], `add ${id} ${title}`);
+    this.changed([id, input.request, ...renumbered], `add ${id} ${title}`);
     return doc;
   }
 
@@ -714,6 +904,8 @@ export class ProjectService {
     doc.frontmatter.status = res.to;
     doc.frontmatter.updated = ts;
     this.repo.writeTask(doc);
+    // review #5: a stopped, abandoned or finished task has nobody left to answer its questions
+    if (event.type === 'stop' || res.to === 'abandoned' || res.to === 'done') this.closeQuestions(taskId);
     const touched = [taskId, doc.frontmatter.parent];
     const closed = (s: TaskStatus) => s === 'done' || s === 'abandoned';
     if (closed(res.from) !== closed(res.to)) {
@@ -754,12 +946,12 @@ export class ProjectService {
       throw new ServiceError(`Task ${taskId} is ${fm.status}; only draft or planned tasks can be edited.`, 'not_editable');
     }
     if (patch.title !== undefined) {
-      const t = patch.title.trim();
+      const t = safeTaskTitle(patch.title);
       if (!t) throw new ServiceError('A task needs a title.', 'invalid', 400);
       fm.title = t;
       doc.preamble = `# ${t}`;
     }
-    if (patch.description !== undefined) doc.sections = setSection(doc.sections, 'Description', patch.description.trim());
+    if (patch.description !== undefined) doc.sections = setSection(doc.sections, 'Description', normalizeEmbeddedMarkdown(patch.description, 'Description'));
     if (patch.plan_first !== undefined) fm.plan_first = fm.created_via === 'todo' ? true : patch.plan_first;
     if (patch.lead !== undefined) fm.lead = patch.lead;
     if (patch.review_rounds !== undefined) {
@@ -871,6 +1063,80 @@ export class ProjectService {
   }
 
   /**
+   * Validate proposed files (D-15, R3-4, R3-8) without writing anything: paths, duplicates,
+   * deletions of existing files only, base markers (required for agents).
+   */
+  validateProposalFiles(actor: Actor, input: { path: string; content: string | null; base?: string }[]): ProposedFile[] {
+    const seen = new Set<string>();
+    const files: ProposedFile[] = [];
+    for (const f of input) {
+      if (typeof f?.path !== 'string') throw new ServiceError('Every proposed file needs a path.', 'invalid', 400);
+      const key = f.path.toLowerCase();
+      if (seen.has(key)) throw new ServiceError(`spec/${f.path} is proposed twice (paths are compared case-insensitively).`, 'invalid', 400);
+      seen.add(key);
+      const current = this.checkProposedPath(f.path);
+      if (f.content === null) {
+        if (current === null) throw new ServiceError(`spec/${f.path} does not exist, so it can't be deleted.`, 'invalid', 400);
+      } else if (typeof f.content !== 'string') {
+        throw new ServiceError(`spec/${f.path} needs content (or null to delete it).`, 'invalid', 400);
+      }
+      if (f.base !== undefined && !isBaseMarker(f.base)) throw new ServiceError(`Invalid base for spec/${f.path}.`, 'invalid', 400);
+      // R3-4: the base is what the author saw. Agents must send it (read_spec returns it);
+      // for user/system callers a missing base stays unknown (stale unless forced). It is
+      // never filled in from the checkout here — that would hide concurrent spec changes.
+      if (f.base === undefined && actor === 'agent') {
+        throw new ServiceError(`spec/${f.path} needs a base (the hash read_spec returned, or "absent").`, 'invalid', 400);
+      }
+      const pf: ProposedFile = { path: f.path, content: f.content };
+      if (f.base !== undefined) pf.base = f.base;
+      files.push(pf);
+    }
+    return files;
+  }
+
+  /**
+   * R5-14: a new `decisions/ADR-nnn-*.md` must not reuse a number held by an existing spec file
+   * or by a new ADR in another pending proposal or staged planning draft. Returns messages.
+   */
+  adrConflicts(files: readonly ProposedFile[], opts: { requestId?: string | null; proposalId?: string | null; pending?: boolean } = {}): string[] {
+    const fresh = files.filter((f) => f.content !== null && adrNumber(f.path) !== null);
+    if (!fresh.length) return [];
+    const existing = listSpecPaths(this.repo.paths.spec).filter((p) => adrNumber(p) !== null);
+    const out: string[] = [];
+    for (const f of fresh) {
+      const n = adrNumber(f.path)!;
+      const clash = existing.find((p) => adrNumber(p) === n && p.toLowerCase() !== f.path.toLowerCase());
+      if (clash) {
+        out.push(`ADR number ${n} in spec/${f.path} is already used by spec/${clash}; use the next free number.`);
+        continue;
+      }
+      if (opts.pending === false) continue;
+      for (const p of this.repo.listProposals()) {
+        if (p.frontmatter.status !== 'pending' || p.frontmatter.id === opts.proposalId) continue;
+        if (opts.requestId && p.frontmatter.request === opts.requestId && p.frontmatter.origin_task === null) continue;
+        const other = p.files.find((g) => g.content !== null && adrNumber(g.path) === n && !existing.includes(g.path));
+        if (other) out.push(`ADR number ${n} in spec/${f.path} is already taken by spec/${other.path} in pending ${p.frontmatter.id}; use the next free number.`);
+      }
+      for (const d of this.store.planningDrafts(this.id)) {
+        if (d.requestId === opts.requestId) continue;
+        const other = d.files.find((g) => g.content !== null && adrNumber(g.path) === n);
+        if (other) out.push(`ADR number ${n} in spec/${f.path} is already taken by spec/${other.path} in the plan being drafted for ${d.requestId}; use the next free number.`);
+      }
+    }
+    return out;
+  }
+
+  /** R5-14: the next ADR number free in the spec, pending proposals and staged drafts. */
+  nextAdrNumber(opts: { excludeRequestDraft?: string | null } = {}): number {
+    let max = 0;
+    for (const p of listSpecPaths(this.repo.paths.spec)) max = Math.max(max, adrNumber(p) ?? 0);
+    for (const p of this.repo.listProposals()) if (p.frontmatter.status === 'pending') for (const f of p.files) max = Math.max(max, adrNumber(f.path) ?? 0);
+    // review #9: a request's own staged draft does not push its own next number up
+    for (const d of this.store.planningDrafts(this.id)) if (d.requestId !== opts.excludeRequestDraft) for (const f of d.files) max = Math.max(max, adrNumber(f.path) ?? 0);
+    return max + 1;
+  }
+
+  /**
    * Create a proposal (m3-contracts §2, R3-3). Planning proposal (no origin task): fires request
    * `propose` and raises needs-you `approve`. Drift proposal: raises needs-you `proposal` on the
    * request; the request status is unchanged. Synchronous; runs no git.
@@ -905,39 +1171,18 @@ export class ProjectService {
     if (!title) throw new ServiceError('A proposal needs a short title.', 'invalid', 400);
     if (title.length > PROPOSAL_TITLE_MAX) throw new ServiceError(`A proposal title is at most ${PROPOSAL_TITLE_MAX} characters.`, 'invalid', 400);
     if (!input.summary?.trim()) throw new ServiceError('A proposal needs a summary.', 'invalid', 400);
-    if (!Array.isArray(input.files) || input.files.length === 0) throw new ServiceError('A proposal needs at least one file.', 'invalid', 400);
-
-    const seen = new Set<string>();
-    const files: ProposedFile[] = [];
-    for (const f of input.files) {
-      if (typeof f?.path !== 'string') throw new ServiceError('Every proposed file needs a path.', 'invalid', 400);
-      const key = f.path.toLowerCase();
-      if (seen.has(key)) throw new ServiceError(`spec/${f.path} is proposed twice (paths are compared case-insensitively).`, 'invalid', 400);
-      seen.add(key);
-      const current = this.checkProposedPath(f.path);
-      if (f.content === null) {
-        if (current === null) throw new ServiceError(`spec/${f.path} does not exist, so it can't be deleted.`, 'invalid', 400);
-      } else if (typeof f.content !== 'string') {
-        throw new ServiceError(`spec/${f.path} needs content (or null to delete it).`, 'invalid', 400);
-      }
-      if (f.base !== undefined && !isBaseMarker(f.base)) throw new ServiceError(`Invalid base for spec/${f.path}.`, 'invalid', 400);
-      // R3-4: the base is what the author saw. Agents must send it (read_spec returns it);
-      // for user/system callers a missing base stays unknown (stale unless forced). It is
-      // never filled in from the checkout here — that would hide concurrent spec changes.
-      if (f.base === undefined && actor === 'agent') {
-        throw new ServiceError(`spec/${f.path} needs a base (the hash read_spec returned, or "absent").`, 'invalid', 400);
-      }
-      const pf: ProposedFile = { path: f.path, content: f.content };
-      if (f.base !== undefined) pf.base = f.base;
-      files.push(pf);
-    }
+    // R5-6: a planning proposal may have no files ("No spec changes": it approves the plan only).
+    if (!Array.isArray(input.files) || (input.files.length === 0 && originTask !== null)) throw new ServiceError('A proposal needs at least one file.', 'invalid', 400);
+    const files = this.validateProposalFiles(actor, input.files);
+    const adr = this.adrConflicts(files, { requestId });
+    if (adr.length) throw new ServiceError(adr.join(' '), 'adr_conflict', 409);
 
     const id = this.repo.nextId('PROP');
     let next: TransitionResult<RequestStatus> | null = null;
     if (originTask === null) {
       const taskStatuses = req.frontmatter.tasks.map((t) => this.repo.readTask(t)?.frontmatter.status).filter((s): s is TaskStatus => !!s);
       next = transitionRequest(
-        { actor, request: req.frontmatter, taskStatuses, callerEntityId: caller.callerEntityId ?? null },
+        { actor, request: req.frontmatter, taskStatuses, callerEntityId: caller.callerEntityId ?? null, threshold: this.config().confidence_threshold },
         { type: 'propose', proposal: id },
       );
       if (!next.ok) throw new ServiceError(next.reason, next.code);
@@ -956,6 +1201,7 @@ export class ProjectService {
     }
     this.repo.writeProposal(doc);
     if (next?.ok) {
+      if (input.specImpact !== undefined) req.sections = setSection(req.sections, 'Spec impact', normalizeEmbeddedMarkdown(input.specImpact, 'Spec impact'), REQUEST_SECTIONS);
       req.frontmatter.status = next.to;
       req.frontmatter.proposal = id;
       req.frontmatter.updated = doc.frontmatter.created;
@@ -1071,6 +1317,9 @@ export class ProjectService {
       if (f.base === undefined || f.base !== baseMarker(current)) stale.push(f.path);
       files.push({ path: f.path, content: f.content, current });
     }
+    // R5-14: a new ADR whose number was taken meanwhile is stale (not forceable).
+    const adr = this.adrConflicts(p.files, { proposalId: id, pending: false });
+    if (adr.length) throw new ServiceError(`${adr.join(' ')} Reject ${id} with that reason so the plan is redone.`, 'adr_conflict', 409);
     const unconfirmed = stale.filter((s) => !force.includes(s));
     if (unconfirmed.length) {
       throw new ServiceError(
@@ -1128,7 +1377,8 @@ export class ProjectService {
           }
           // ---- the single synchronous apply (authoritative checks + every write) ----
           const applied = this.applyAcceptedProposal(actor, id, force, headBefore);
-          if (!isGit) {
+          if (!isGit || applied.snapshot.paths.length === 0) {
+            // non-git, or a plan-only accept with board autocommit off (R5-6): nothing to commit
             this.store.deletePendingOp(applied.opId);
             return { commit: null, proposal: applied.proposal };
           }
@@ -1269,10 +1519,12 @@ export class ProjectService {
         changes.push({ path: f.path, change: f.current === null ? 'added' : 'changed' });
       }
     }
+    // R5-6: a zero-file planning proposal approves the plan only (no spec/index/changelog writes).
+    const planOnly = p.files.length === 0;
     // R3: index.md and changelog.md go through the same realpath/symlink checks.
     const indexAbs = safe('index.md');
     const indexNow = readSpecFile(specDir, 'index.md');
-    if (indexNow !== null && (created.length || deleted.length)) {
+    if (!planOnly && indexNow !== null && (created.length || deleted.length)) {
       let text = indexNow;
       for (const c of created) text = addIndexEntry(text, c.path, specPurpose(c.content, p.summary));
       for (const d of deleted) {
@@ -1286,7 +1538,7 @@ export class ProjectService {
     }
     const changelogAbs = safe('changelog.md');
     const changelogNow = readSpecFile(specDir, 'changelog.md');
-    writes.push({
+    if (!planOnly) writes.push({
       abs: changelogAbs,
       rel: 'spec/changelog.md',
       content: insertChangelogEntry(changelogNow ?? '# Spec changelog\n', {
@@ -1342,7 +1594,7 @@ export class ProjectService {
       dirs,
       headBefore,
       proposal: id,
-      message: proposalCommitMessage(p.frontmatter),
+      message: planOnly ? planOnlyCommitMessage(p.frontmatter) : proposalCommitMessage(p.frontmatter),
       paths: [...writes.map((w) => w.rel), ...(commitBoard ? boardDocs.map((b) => b.rel) : [])],
     };
     const opId = this.store.addPendingOp(this.id, 'accept', id, snapshot);
@@ -1545,4 +1797,8 @@ export function dirtySpecPaths(z: string, prefix: string): string[] {
     }
   }
   return [...new Set(out)];
+}
+
+function questionView(q: QuestionRow): QuestionView {
+  return { id: q.id, entityId: q.entityId, round: q.round, idx: q.idx, text: q.text, options: q.options };
 }

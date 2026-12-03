@@ -404,6 +404,8 @@ export function App() {
           pid={pid}
           request={selReq}
           snap={snap}
+          liveMessages={liveMsgs}
+          reconnect={connGen}
           onClose={() => setSelected(null)}
           onSelectTask={(id) => openEntity(id)}
           onOpenProposal={openProposal}

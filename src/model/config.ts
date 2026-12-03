@@ -18,6 +18,8 @@ export function DEFAULT_CONFIG(name: string): ProjectConfig {
     },
     merge_strategy: 'squash',
     board_autocommit: true,
+    confidence_threshold: 90,
+    auto_clarify: true,
   };
 }
 
@@ -58,6 +60,12 @@ export function parseConfig(text: string, path?: string, defaultName = ''): Proj
   if (data.board_autocommit !== undefined && data.board_autocommit !== null) {
     cfg.board_autocommit = bool(data.board_autocommit, 'board_autocommit');
   }
+  if (data.confidence_threshold !== undefined && data.confidence_threshold !== null) {
+    const t = data.confidence_threshold;
+    if (typeof t !== 'number' || !Number.isInteger(t) || t < 1 || t > 100) fail('"confidence_threshold" must be an integer from 1 to 100');
+    cfg.confidence_threshold = t as number;
+  }
+  if (data.auto_clarify !== undefined && data.auto_clarify !== null) cfg.auto_clarify = bool(data.auto_clarify, 'auto_clarify');
   const d = data.defaults;
   if (d !== undefined && d !== null) {
     if (!isObj(d)) fail('"defaults" must be a mapping');
@@ -93,5 +101,7 @@ export function serializeConfig(cfg: ProjectConfig): string {
     },
     merge_strategy: cfg.merge_strategy,
     board_autocommit: cfg.board_autocommit,
+    confidence_threshold: cfg.confidence_threshold,
+    auto_clarify: cfg.auto_clarify,
   });
 }

@@ -278,3 +278,26 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.5; }
 .msg.setup-log { padding: 6px 10px; }
 .msg.setup-log summary { cursor: pointer; color: var(--grey); font-size: 12px; min-height: 24px; }
 .msg.setup-log pre { margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+/* M5: question cards, confidence meter, round boundaries, plan-only proposals */
+.questions { border: 1px solid var(--fire); background: var(--lane-wait); border-radius: 10px; padding: 12px 14px; }
+.questions h3 { margin: 0; }
+.question-card { display: flex; flex-direction: column; gap: 8px; background: var(--white); border: 1px solid var(--cloud); border-radius: 8px; padding: 10px 12px; }
+.question-text { margin: 0; font-size: 14px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.question-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn.option { min-height: 40px; }
+.btn.option.picked { background: var(--ink); color: var(--white); border-color: var(--ink); }
+.question-card input { min-height: 40px; }
+.confidence { display: flex; flex-direction: column; gap: 4px; }
+.meter { position: relative; height: 8px; background: var(--cloud); border-radius: 4px; }
+.meter-fill { height: 8px; background: var(--sauce); border-radius: 4px; }
+.meter-mark { position: absolute; top: -3px; width: 2px; height: 14px; background: var(--ink); transform: translateX(-1px); }
+.msg.boundary { display: flex; align-items: center; gap: 8px; color: var(--grey); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; padding: 4px 0; background: none; border: 0; }
+.msg.boundary::before, .msg.boundary::after { content: ''; flex: 1; border-top: 1px solid var(--cloud); }
+.msg.question { border-left: 3px solid var(--fire); }
+.msg.question ol { margin: 4px 0 0; padding-left: 20px; }
+.clarification-log { display: flex; flex-direction: column; gap: 6px; }
+.log-round { border-left: 2px solid var(--cloud); padding-left: 10px; }
+.log-round.rejected { border-left-color: var(--burgundy); }
+.no-spec { border: 1px dashed var(--line-strong); border-radius: 8px; padding: 10px 14px; }
+.no-spec h3 { margin: 0 0 4px; }
+.no-spec p { margin: 0; font-size: 14px; color: var(--body); }

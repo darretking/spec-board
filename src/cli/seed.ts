@@ -97,6 +97,8 @@ function at(date: string): () => Date {
 export interface SeedResult {
   root: string;
   needsYou: { entityId: string; reason: 'plan' | 'question' | 'proposal' | 'review' | 'approve' | 'error'; detail: string; key?: string }[];
+  /** M5: the open ask_user batch behind REQ-014's question flag (round 2) */
+  questions: { entityId: string; round: number; text: string; options: string[] | null }[];
   statusLines: { entityId: string; text: string }[];
 }
 
@@ -258,6 +260,11 @@ export function seedDemo(root: string): SeedResult {
       // R3-9: proposal flags carry the proposal id.
       { entityId: 'REQ-013', reason: 'approve', detail: 'PROP-007: add profile page', key: 'PROP-007' },
       { entityId: 'REQ-014', reason: 'question', detail: '3 questions waiting for you (round 2).' },
+    ],
+    questions: [
+      { entityId: 'REQ-014', round: 2, text: 'Should quiet hours silence every notification?', options: ['Yes, all of them', 'All except security alerts'] },
+      { entityId: 'REQ-014', round: 2, text: 'Is notification opt-in or opt-out by default?', options: ['Opt-in', 'Opt-out'] },
+      { entityId: 'REQ-014', round: 2, text: 'How should several notifications in a row be grouped?', options: null },
     ],
     statusLines: [
       { entityId: 'TASK-033', text: 'Claude working · 12 min' },

@@ -296,6 +296,10 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
         const pid = reg.add(root).id;
         for (const n of seed.needsYou) store.raiseNeedsYou(pid, n.entityId, n.reason, n.detail, n.key);
         for (const s of seed.statusLines) store.setStatusLine(pid, s.entityId, s.text);
+        // M5: an answered round 1 and the open round 2 behind the question flag
+        store.addQuestions(pid, 'REQ-014', null, null, [{ text: 'Which platforms first?', options: ['iOS and Android', 'Web'] }]);
+        for (const q of store.openQuestions(pid, 'REQ-014')) store.answerQuestion(q.id, 'iOS and Android');
+        store.addQuestions(pid, 'REQ-014', null, null, seed.questions.filter((q) => q.entityId === 'REQ-014').map((q) => ({ text: q.text, options: q.options })));
         out(`Registered as project "${pid}".`);
       });
     });

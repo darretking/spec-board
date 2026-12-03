@@ -1,12 +1,12 @@
 // API client. Same-origin; the auth cookie is sent automatically.
-import type { BoardSnapshot, ProjectSummary, RequestView, TaskView } from '../../src/core/project-service';
+import type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView } from '../../src/core/project-service';
 import type { MessageView, Settings, TurnRow } from '../../src/db/store';
 import type { SeqEvent } from '../../src/server/events';
 import type { ReviewStage } from '../../src/model/types';
 import type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView } from '../../src/core/spec-reads';
 import type { ChangelogEntry } from '../../src/core/spec-files';
 
-export type { BoardSnapshot, ProjectSummary, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
+export type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
 export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
 export type ProposalStatusFilter = 'pending' | 'accepted' | 'rejected' | 'superseded' | 'all';
 
@@ -66,6 +66,14 @@ export const api = {
     call<{ ok: true; turnId: number; resetTo: string; rewind: 'resume_at' | 'recap' }>('POST', `/api/projects/${pid}/tasks/${tid}/undo-turn`, {}),
   retrySetup: (pid: string, tid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/retry-setup`, {}),
   restartSession: (pid: string, tid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/restart`, {}),
+  /** M5: request sessions — reply box, Stop, Retry */
+  requestMessage: (pid: string, rid: string, text: string) =>
+    call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/requests/${rid}/messages`, { text }),
+  stopRequest: (pid: string, rid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/stop`, {}),
+  retryRequest: (pid: string, rid: string) => call<{ ok: true; role: 'clarifier' | 'planner' }>('POST', `/api/projects/${pid}/requests/${rid}/retry`, {}),
+  /** M5 (R5-5): answer every open question of the round at once */
+  submitAnswers: (pid: string, eid: string, answers: { id: number; answer: string }[]) =>
+    call<{ ok: true; round: number }>('POST', `/api/projects/${pid}/entities/${eid}/answers`, { answers }),
   messages: (pid: string, eid: string) => call<MessageView[]>('GET', `/api/projects/${pid}/entities/${eid}/messages`),
   turns: (pid: string, eid: string) => call<TurnRow[]>('GET', `/api/projects/${pid}/entities/${eid}/turns`),
   clearNeedsYou: (pid: string, eid: string, key?: string) => call<{ count: number }>('POST', `/api/projects/${pid}/needs-you/${eid}/clear`, key ? { key } : {}),

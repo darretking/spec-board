@@ -130,9 +130,10 @@ export function ProposalDock({
   };
 
   const why = detail.rationale.trim();
+  const planOnly = planning && n === 0;
   const plan =
     planning && pending && detail.draftTasks > 0
-      ? `Accepting approves the plan and moves ${detail.draftTasks} task${detail.draftTasks === 1 ? '' : 's'} to Planned.`
+      ? `${planOnly ? 'Accept approves the plan' : 'Accepting approves the plan'} and moves ${detail.draftTasks} task${detail.draftTasks === 1 ? '' : 's'} to Planned.`
       : '';
 
   return (
@@ -166,6 +167,13 @@ export function ProposalDock({
         </div>
       )}
 
+      {planOnly && (
+        <div class="section no-spec" role="note">
+          <h3>No spec changes</h3>
+          <p>The planner found no spec impact. Accepting approves the plan only; nothing under spec/ changes.</p>
+        </div>
+      )}
+
       <div class="tabs" role="tablist" aria-label="Files">
         {detail.files.map((f, i) => (
           <button key={f.path} role="tab" aria-selected={i === tab} class={`tab${i === tab ? ' active' : ''}`} onClick={() => setTab(i)}>
@@ -183,7 +191,7 @@ export function ProposalDock({
       {pending && rejecting === null && (
         <div class="actions">
           <button class="btn primary big" disabled={busy} onClick={() => void accept()}>
-            {stale.length ? 'Accept anyway…' : 'Accept and commit'}
+            {stale.length ? 'Accept anyway…' : planOnly ? 'Accept plan' : 'Accept and commit'}
           </button>
           <button class="btn danger big" disabled={busy} onClick={() => setRejecting('')}>
             Reject with reason…

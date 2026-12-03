@@ -283,6 +283,13 @@ export function proposalCommitMessage(fm: Pick<ProposalFrontmatter, 'id' | 'titl
   return `spec: ${fm.id} ${t} (${fm.request})`;
 }
 
+/** R5-6: commit subject of a plan-only (zero-file) planning proposal accept: board/ changes only. */
+export function planOnlyCommitMessage(fm: Pick<ProposalFrontmatter, 'id' | 'title' | 'request'>): string {
+  let t = oneLine(fm.title);
+  if (t.length > 60) t = `${t.slice(0, 59).trimEnd()}…`;
+  return `board: ${fm.id} ${t} (${fm.request}) — plan approved, no spec changes`;
+}
+
 /** A git object id as stored in base_commit (7–64 lowercase hex), or null. Never passes options to git. */
 export function asCommitId(v: unknown): string | null {
   return typeof v === 'string' && COMMIT_ID_RE.test(v) ? v : null;

@@ -159,6 +159,8 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   }
   // D-31: recover before serving (the first request sees the rebuilt queue).
   orchestrator.recover();
+  // review #13: intake requests filed while no server ran start clarifying (auto_clarify)
+  orchestrator.autoClarifyPending();
   await app.listen({ host: '127.0.0.1', port: wanted });
   const addr = app.server.address();
   bound = typeof addr === 'object' && addr ? addr.port : wanted;

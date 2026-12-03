@@ -1,12 +1,14 @@
 // Opt-in live check of the real Claude Code runner (m4-contracts §9): SPECBOARD_LIVE=1 npx vitest run test/live
 // One plan-mode turn (plan via the plans directory), confirm → one edit turn that creates a file
 // (commit "TASK-xxx: …"), then a resumed turn that must remember the earlier work.
+// M5: a second test clarifies and plans a trivial request end to end over HTTP.
 // Uses the user's own Claude login and a cheap model (SPECBOARD_LIVE_MODEL, default "haiku").
 import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ClaudeAgentRunner } from '../../src/agent/claude.js';
-import { activeRequest, cleanupDirs, gitIn, makeGitRepo, makeRuntime, waitFor, type Runtime } from '../helpers.js';
+import { startServer } from '../../src/server/start.js';
+import { activeRequest, cleanupDirs, gitIn, makeGitRepo, makeRuntime, tmpHome, waitFor, type Runtime } from '../helpers.js';
 
 const LIVE = process.env.SPECBOARD_LIVE === '1';
 /** key output: to SPECBOARD_LIVE_LOG when set (vitest hides console output of passing tests) */
@@ -100,6 +102,75 @@ describe.skipIf(!LIVE)('live Claude Code session', () => {
         .join('\n');
       log(`[live] resumed session ${resumed.resumeSessionId} → ${r.store.latestSessionFor(r.pid, tid)!.claudeSessionId}; reply: ${reply}`);
       expect(reply).toMatch(/hello\.txt/i);
+    },
+    15 * 60_000,
+  );
+});
+
+describe.skipIf(!LIVE)('live clarifier + planner (M5)', () => {
+  it(
+    'clarifies a trivial request (questions answered via the answers route), plans it and ends in proposed with draft tasks',
+    async () => {
+      const home = tmpHome();
+      const root = makeGitRepo({ init: true });
+      const srv = await startServer({
+        home,
+        port: 0,
+        runner: ({ home: h }) => new ClaudeAgentRunner({ home: h, settings: () => ({ model: MODEL }) }),
+        commitDelayMs: 0,
+        webRoot: path.join(home, 'no-web'),
+      });
+      try {
+        const http = async <T = any>(method: string, url: string, body?: unknown): Promise<{ status: number; data: T }> => {
+          const res = await fetch(`${srv.url}${url}`, {
+            method,
+            headers: { authorization: `Bearer ${srv.token}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+          });
+          return { status: res.status, data: (res.status === 204 ? undefined : await res.json()) as T };
+        };
+        const pid = (await http('POST', '/api/projects', { path: root })).data.id as string;
+        const created = await http('POST', `/api/projects/${pid}/requests`, {
+          text: 'Add a short "Health check" section to spec/api.md describing a GET /health endpoint that returns the plain text "ok". Nothing else.',
+        });
+        expect(created.data.status).toBe('clarifying'); // auto_clarify
+        const rid = created.data.id as string;
+        const dumpReq = async () =>
+          ((await http('GET', `/api/projects/${pid}/entities/${rid}/messages`)).data as { role: string; kind: string; content: unknown }[])
+            .map((m) => `[${m.role}/${m.kind}] ${JSON.stringify(m.content).slice(0, 400)}`)
+            .join('\n');
+        const t0 = Date.now();
+        let rounds = 0;
+        for (;;) {
+          if (Date.now() - t0 > 12 * 60_000) throw new Error(`timed out\n${await dumpReq()}`);
+          const b = (await http('GET', `/api/projects/${pid}/board`)).data;
+          const r = b.requests.find((x: { id: string }) => x.id === rid);
+          if (r.status === 'proposed' && !r.running) break;
+          const err = b.needsYou.find((n: { entityId: string; reason: string }) => n.entityId === rid && n.reason === 'error');
+          if (err) throw new Error(`request error: ${err.detail}\n${await dumpReq()}`);
+          const qs = (b.questions as { id: number; entityId: string; text: string; options: string[] | null }[]).filter((q) => q.entityId === rid);
+          if (qs.length && !r.running && r.queuePosition === null) {
+            rounds++;
+            if (rounds > 4) throw new Error(`too many question rounds\n${await dumpReq()}`);
+            const answers = qs.map((q) => ({ id: q.id, answer: q.options?.[0] ?? 'Keep it minimal: exactly what the request says, nothing else. Use your best judgement.' }));
+            log(`[live] round ${rounds}: ${qs.map((q) => `${q.text} → ${answers.find((a) => a.id === q.id)!.answer}`).join(' | ')}`);
+            const res = await http('POST', `/api/projects/${pid}/entities/${rid}/answers`, { answers });
+            expect(res.status).toBe(200);
+          }
+          await new Promise((res) => setTimeout(res, 1000));
+        }
+        const b = (await http('GET', `/api/projects/${pid}/board`)).data;
+        const r = b.requests.find((x: { id: string }) => x.id === rid);
+        const drafts = b.tasks.filter((t: { parent: string; status: string }) => t.parent === rid && t.status === 'draft');
+        log(`[live] ${rid} proposed after ${rounds} question round(s); confidence ${r.confidence}; skipped ${r.clarification_skipped}; ${drafts.length} draft task(s): ${drafts.map((t: { title: string }) => t.title).join(' / ')}`);
+        expect(drafts.length).toBeGreaterThanOrEqual(1);
+        expect(r.proposal).toMatch(/^PROP-\d+$/);
+        const prop = (await http('GET', `/api/projects/${pid}/proposals/${r.proposal}`)).data;
+        log(`[live] ${r.proposal}: ${prop.frontmatter.title} · files: ${prop.files.map((f: { path: string; change: string }) => `${f.path} (${f.change})`).join(', ') || 'none'}`);
+        expect(b.needsYou.some((n: { entityId: string; reason: string }) => n.entityId === rid && n.reason === 'approve')).toBe(true);
+      } finally {
+        await srv.close();
+      }
     },
     15 * 60_000,
   );

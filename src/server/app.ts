@@ -29,7 +29,8 @@ export interface AppDeps {
 }
 
 const USER_TASK_EVENTS = new Set(['start', 'stop', 'abandon', 'confirm_plan', 'revise_plan']);
-const USER_REQUEST_EVENTS = new Set(['activate_direct', 'cancel']);
+// M5: start_clarifying and skip_clarification (reason required) are user-routable (§3, R5-11).
+const USER_REQUEST_EVENTS = new Set(['activate_direct', 'cancel', 'start_clarifying', 'skip_clarification']);
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -172,6 +173,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       const b = req.body ?? {};
       if (typeof b.text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
       const doc = p.createRequest('user', { text: b.text, title: b.title, taskDefaults: toTaskDefaults(b.taskDefaults) });
+      // §3 / R5-13: clarification starts automatically for user-created requests (auto_clarify)
+      orchestrator.requestCreated(p.id, doc.frontmatter.id);
       return p.snapshot().requests.find((r) => r.id === doc.frontmatter.id);
     },
   );
@@ -186,6 +189,37 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (!r.ok) return reply.code(409).send({ error: r.reason, code: r.code });
     p.clearNeedsYouUnkeyed(req.params.rid);
     return { ok: true, request: p.snapshot().requests.find((x) => x.id === req.params.rid) };
+  });
+
+  // M5 (R5-15): request sessions — reply box, Stop, Retry (clarifier resume / fresh planner)
+  app.post<{ Params: PR; Body: { text?: string } }>('/api/projects/:pid/requests/:rid/messages', async (req) => {
+    const text = req.body?.text;
+    if (typeof text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
+    svc(req.params.pid).getRequest(req.params.rid);
+    const delivery = await orchestrator.sendMessage(req.params.pid, req.params.rid, text);
+    return { delivery };
+  });
+  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/stop', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    await orchestrator.stop(req.params.pid, req.params.rid);
+    return { ok: true };
+  });
+  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/retry', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    const role = orchestrator.retryRequest(req.params.pid, req.params.rid);
+    return { ok: true, role };
+  });
+
+  // M5 (R5-5): answer every open question of the current round at once
+  app.post<{ Params: { pid: string; eid: string }; Body: { answers?: unknown } }>('/api/projects/:pid/entities/:eid/answers', async (req) => {
+    const p = svc(req.params.pid);
+    const eid = req.params.eid;
+    if (eid.startsWith('REQ-')) p.getRequest(eid);
+    else p.getTask(eid);
+    const answers = req.body?.answers;
+    if (!Array.isArray(answers)) throw new ServiceError('answers must be a list of {id, answer}.', 'invalid', 400);
+    const r = orchestrator.submitAnswers(p.id, eid, answers as { id: number; answer: string }[]);
+    return { ok: true, round: r.round };
   });
 
   app.post<{

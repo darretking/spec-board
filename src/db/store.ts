@@ -37,6 +37,10 @@ export interface SessionRow {
   dropTurnUuid: string | null;
   /** R4-8: a note prepended to the next prompt (undo via the recap / plain-resume path) */
   rewindNote: string | null;
+  /** M5 (R5-4): the request round the session belongs to (bumped on reject); 0 for task sessions */
+  round: number;
+  /** M5 (R5-13): create_todo calls made by this session */
+  todoCount: number;
 }
 
 export type TurnStatus = 'running' | 'done' | 'error' | 'interrupted' | 'undone';
@@ -91,6 +95,50 @@ export interface MessageView {
   content: unknown;
   delivery: 'queued' | 'delivered' | null;
   createdAt: string;
+}
+
+export interface QuestionRow {
+  id: number;
+  projectId: string;
+  entityId: string;
+  sessionId: string | null;
+  round: number;
+  idx: number;
+  text: string;
+  options: string[] | null;
+  status: 'open' | 'answered' | 'cancelled';
+  answer: string | null;
+  createdAt: string;
+}
+
+export interface PlanningDraftRow {
+  round: number;
+  title: string;
+  summary: string;
+  rationale: string;
+  files: { path: string; content: string | null; base: string }[];
+}
+
+function toQuestion(r: Record<string, unknown>): QuestionRow {
+  let options: string[] | null = null;
+  try {
+    options = r.options ? (JSON.parse(r.options as string) as string[]) : null;
+  } catch {
+    options = null;
+  }
+  return {
+    id: Number(r.id),
+    projectId: r.project_id as string,
+    entityId: r.entity_id as string,
+    sessionId: (r.session_id as string | null) ?? null,
+    round: Number(r.round ?? 1),
+    idx: Number(r.idx ?? 0),
+    text: r.question as string,
+    options,
+    status: r.status as QuestionRow['status'],
+    answer: (r.answer as string | null) ?? null,
+    createdAt: r.created_at as string,
+  };
 }
 
 export type NeedsYouReason = 'approve' | 'plan' | 'question' | 'proposal' | 'review' | 'error';
@@ -243,6 +291,8 @@ function toSession(r: Record<string, unknown>): SessionRow {
     resumeAt: (r.resume_at as string | null) ?? null,
     dropTurnUuid: (r.drop_turn_uuid as string | null) ?? null,
     rewindNote: (r.rewind_note as string | null) ?? null,
+    round: Number(r.round ?? 0),
+    todoCount: Number(r.todo_count ?? 0),
   };
 }
 function toTurn(r: Record<string, unknown>): TurnRow {
@@ -365,12 +415,13 @@ export class Store {
     mode: 'plan' | 'edit';
     origin?: 'board' | 'adopted';
     claudeSessionId?: string | null;
+    round?: number;
   }): SessionRow {
     const id = randomUUID();
     const t = nowIso();
     this.db.run(
-      `INSERT INTO sessions (id, project_id, entity_id, request_id, origin, role, claude_session_id, status, cwd, mode, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)`,
+      `INSERT INTO sessions (id, project_id, entity_id, request_id, origin, role, claude_session_id, status, cwd, mode, created_at, updated_at, round)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?)`,
       id,
       s.projectId,
       s.entityId,
@@ -382,6 +433,7 @@ export class Store {
       s.mode,
       t,
       t,
+      s.round ?? 0,
     );
     return this.getSession(id)!;
   }
@@ -389,13 +441,24 @@ export class Store {
     const r = this.db.get('SELECT * FROM sessions WHERE id = ?', id);
     return r ? toSession(r) : undefined;
   }
-  latestSessionFor(projectId: string, entityId: string): SessionRow | undefined {
-    const r = this.db.get(
-      'SELECT * FROM sessions WHERE project_id = ? AND entity_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
-      projectId,
-      entityId,
-    );
+  latestSessionFor(projectId: string, entityId: string, filter: { role?: string; round?: number } = {}): SessionRow | undefined {
+    const where = ['project_id = ?', 'entity_id = ?'];
+    const args: unknown[] = [projectId, entityId];
+    if (filter.role !== undefined) {
+      where.push('role = ?');
+      args.push(filter.role);
+    }
+    if (filter.round !== undefined) {
+      where.push('round = ?');
+      args.push(filter.round);
+    }
+    const r = this.db.get(`SELECT * FROM sessions WHERE ${where.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT 1`, ...args);
     return r ? toSession(r) : undefined;
+  }
+  /** R5-13: count one create_todo call; returns the new count. */
+  bumpTodoCount(sessionId: string): number {
+    this.db.run('UPDATE sessions SET todo_count = todo_count + 1 WHERE id = ?', sessionId);
+    return this.getSession(sessionId)?.todoCount ?? 0;
   }
   sessionsWithStatus(statuses: SessionStatus[]): SessionRow[] {
     const qs = statuses.map(() => '?').join(',');
@@ -734,7 +797,7 @@ export class Store {
    */
   clearNeedsYouUnkeyed(projectId: string, entityId: string): number {
     return this.db.run(
-      "UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND cleared_at IS NULL AND NOT (detail GLOB 'PROP-[0-9][0-9][0-9]*:*')",
+      "UPDATE needs_you SET cleared_at = ? WHERE project_id = ? AND entity_id = ? AND cleared_at IS NULL AND reason <> 'question' AND NOT (detail GLOB 'PROP-[0-9][0-9][0-9]*:*')",
       nowIso(),
       projectId,
       entityId,
@@ -763,6 +826,118 @@ export class Store {
       detail: r.detail as string,
       raisedAt: r.raised_at as string,
     }));
+  }
+
+  // questions (D-29, R5-5): one batch ("round") per ask_user call
+  addQuestions(projectId: string, entityId: string, sessionId: string | null, turnId: number | null, qs: { text: string; options: string[] | null }[]): QuestionRow[] {
+    return this.db.tx(() => {
+      const round = (this.db.get<{ r: number | null }>('SELECT MAX(round) AS r FROM questions WHERE project_id = ? AND entity_id = ?', projectId, entityId)?.r ?? 0) + 1;
+      const t = nowIso();
+      qs.forEach((q, i) =>
+        this.db.run(
+          'INSERT INTO questions (project_id, entity_id, session_id, turn_id, question, options, status, created_at, round, idx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          projectId,
+          entityId,
+          sessionId,
+          turnId,
+          q.text,
+          q.options && q.options.length ? JSON.stringify(q.options) : null,
+          'open',
+          t,
+          round,
+          i,
+        ),
+      );
+      return this.questionsFor(projectId, entityId).filter((q) => q.round === round);
+    });
+  }
+  questionsFor(projectId: string, entityId?: string, status?: QuestionRow['status']): QuestionRow[] {
+    const where = ['project_id = ?'];
+    const args: unknown[] = [projectId];
+    if (entityId !== undefined) {
+      where.push('entity_id = ?');
+      args.push(entityId);
+    }
+    if (status !== undefined) {
+      where.push('status = ?');
+      args.push(status);
+    }
+    return this.db.all(`SELECT * FROM questions WHERE ${where.join(' AND ')} ORDER BY round, idx, id`, ...args).map(toQuestion);
+  }
+  openQuestions(projectId: string, entityId?: string): QuestionRow[] {
+    return this.questionsFor(projectId, entityId, 'open');
+  }
+  answerQuestion(id: number, answer: string): void {
+    this.db.run("UPDATE questions SET status = 'answered', answer = ?, answered_at = ? WHERE id = ? AND status = 'open'", answer, nowIso(), id);
+  }
+  /** R5-11: close every open question of an entity (cancel, skip, handoff, reject…). */
+  closeQuestions(projectId: string, entityId: string): number {
+    return this.db.run("UPDATE questions SET status = 'cancelled', answered_at = ? WHERE project_id = ? AND entity_id = ? AND status = 'open'", nowIso(), projectId, entityId)
+      .changes;
+  }
+
+  // staged planning proposal (R5-1)
+  stagePlanningDraft(d: { projectId: string; requestId: string; round: number; title: string; summary: string; rationale: string; files: unknown }): void {
+    this.db.run(
+      `INSERT INTO planning_drafts (project_id, request_id, round, title, summary, rationale, files, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, request_id, round) DO UPDATE SET title = excluded.title, summary = excluded.summary, rationale = excluded.rationale, files = excluded.files, updated_at = excluded.updated_at`,
+      d.projectId,
+      d.requestId,
+      d.round,
+      d.title,
+      d.summary,
+      d.rationale,
+      JSON.stringify(d.files),
+      nowIso(),
+    );
+  }
+  planningDraft(projectId: string, requestId: string, round: number): PlanningDraftRow | undefined {
+    const r = this.db.get('SELECT * FROM planning_drafts WHERE project_id = ? AND request_id = ? AND round = ?', projectId, requestId, round);
+    return r
+      ? {
+          title: r.title as string,
+          summary: r.summary as string,
+          rationale: r.rationale as string,
+          files: JSON.parse(r.files as string) as PlanningDraftRow['files'],
+          round: Number(r.round),
+        }
+      : undefined;
+  }
+  /** Every staged draft of other requests (R5-14 ADR numbers). */
+  planningDrafts(projectId: string): (PlanningDraftRow & { requestId: string })[] {
+    return this.db.all('SELECT * FROM planning_drafts WHERE project_id = ?', projectId).map((r) => ({
+      requestId: r.request_id as string,
+      title: r.title as string,
+      summary: r.summary as string,
+      rationale: r.rationale as string,
+      files: JSON.parse(r.files as string) as PlanningDraftRow['files'],
+      round: Number(r.round),
+    }));
+  }
+  deletePlanningDrafts(projectId: string, requestId: string): void {
+    this.db.run('DELETE FROM planning_drafts WHERE project_id = ? AND request_id = ?', projectId, requestId);
+  }
+
+  // request rounds (R5-2, R5-4)
+  requestRound(projectId: string, requestId: string): { round: number; finishedRound: number | null } {
+    const r = this.db.get<{ round: number; finished_round: number | null }>('SELECT round, finished_round FROM request_rounds WHERE project_id = ? AND request_id = ?', projectId, requestId);
+    return { round: Number(r?.round ?? 0), finishedRound: r?.finished_round === null || r?.finished_round === undefined ? null : Number(r.finished_round) };
+  }
+  bumpRequestRound(projectId: string, requestId: string): number {
+    this.db.run(
+      'INSERT INTO request_rounds (project_id, request_id, round) VALUES (?, ?, 1) ON CONFLICT(project_id, request_id) DO UPDATE SET round = round + 1',
+      projectId,
+      requestId,
+    );
+    return this.requestRound(projectId, requestId).round;
+  }
+  setFinishedRound(projectId: string, requestId: string, round: number | null): void {
+    this.db.run(
+      'INSERT INTO request_rounds (project_id, request_id, round, finished_round) VALUES (?, ?, 0, ?) ON CONFLICT(project_id, request_id) DO UPDATE SET finished_round = excluded.finished_round',
+      projectId,
+      requestId,
+      round,
+    );
   }
 
   // status lines

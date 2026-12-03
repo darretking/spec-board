@@ -4,7 +4,7 @@ import { structuredPatch } from 'diff';
 import { ModelError } from '../model/errors.js';
 import { headings, splitSpecRef } from '../model/slug.js';
 import { normalizeSpecPath } from '../model/specpath.js';
-import { asCommitId, COMMIT_ID_RE, proposalCommitMessage } from '../model/proposal.js';
+import { asCommitId, COMMIT_ID_RE, planOnlyCommitMessage, proposalCommitMessage } from '../model/proposal.js';
 import type { ProposalDoc, ProposalFrontmatter, ProposalStatus, TaskStatus } from '../model/types.js';
 import { PROPOSAL_STATUSES } from '../model/types.js';
 import { git } from '../git/git.js';
@@ -248,7 +248,7 @@ export async function proposalDetail(svc: ProjectService, id: string): Promise<P
     requestTitle: req?.frontmatter.title ?? '',
     summary: p.summary,
     rationale: p.rationale,
-    commitMessage: proposalCommitMessage(p.frontmatter),
+    commitMessage: p.files.length ? proposalCommitMessage(p.frontmatter) : planOnlyCommitMessage(p.frontmatter),
     stale: pending ? svc.staleFiles(p) : [],
     draftTasks,
     diffUnavailable,

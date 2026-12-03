@@ -156,6 +156,33 @@ const MIGRATIONS: string[] = [
     created_at TEXT NOT NULL
   );
   `,
+  // 4: M5 request sessions (R5-4 role+round), batched questions (R5-5), staged planning (R5-1),
+  //    request rounds (R5-2/R5-4), create_todo limit (R5-13)
+  `
+  ALTER TABLE sessions ADD COLUMN round INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE sessions ADD COLUMN todo_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE questions ADD COLUMN round INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE questions ADD COLUMN idx INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX questions_open ON questions(project_id, entity_id, status);
+  CREATE TABLE planning_drafts (
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    files TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, request_id, round)
+  );
+  CREATE TABLE request_rounds (
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    round INTEGER NOT NULL DEFAULT 0,
+    finished_round INTEGER,
+    PRIMARY KEY (project_id, request_id)
+  );
+  `,
 ];
 
 export type Row = Record<string, unknown>;

@@ -5,7 +5,7 @@ import { ModelError } from '../src/model/errors.js';
 describe('config', () => {
   it('serializes the documented layout', () => {
     expect(serializeConfig(DEFAULT_CONFIG('Dream App'))).toBe(
-      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\n',
+      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\n',
     );
   });
 

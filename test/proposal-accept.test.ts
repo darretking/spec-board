@@ -337,7 +337,7 @@ describe('createProposal validation (R3-3, R3-8)', () => {
     expect(mk([{ path: 'Features/new.md', content: 'x' }])).toBe('case_collision');
     expect(mk([{ path: 'new.md', content: 'x' }, { path: 'NEW.md', content: 'y' }])).toBe('invalid');
     expect(mk([{ path: 'missing.md', content: null }])).toBe('invalid');
-    expect(mk([])).toBe('invalid');
+    // R5-6: an empty file list is only for planning proposals (checked in m5 tests); drift needs files
     expect(mk([{ path: 'new.md', content: 'x' }], { actor: 'agent', callerEntityId: 'REQ-999' })).toBe('forbidden');
     expect(mk([{ path: 'new.md', content: 'x' }], { actor: 'agent' })).toBe('forbidden');
     // R4: agents must send the base they read; user/system callers may omit it (stays unknown)

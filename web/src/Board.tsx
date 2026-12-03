@@ -91,20 +91,30 @@ function laneStatus(r: RequestView, snap: BoardSnapshot): { text: string; wait: 
   }
 }
 
-function requestCard(r: RequestView, snap: BoardSnapshot): { title: string; note: string; kind: 'live' | 'wait' | '' } {
+export function requestCard(r: RequestView, snap: BoardSnapshot): { title: string; note: string; kind: 'live' | 'wait' | '' } {
   const flag = snap.needsYou.find((n) => n.entityId === r.id);
   const drafts = snap.tasks.filter((t) => t.parent === r.id && t.status === 'draft').length;
+  // review #11: only a planner of the current round (a rejected round's planner is history)
+  const planning = r.session?.role === 'planner' && r.session.round === r.round && (r.status === 'clarifying' || r.status === 'intake');
+  if (planning && r.needsYou === 'error') return { title: 'Planning failed', note: 'Retry planning from the request', kind: 'wait' };
+  if (planning && r.needsYou !== 'question')
+    return { title: 'Planning the request', note: r.statusLine ?? 'Planner is drafting tasks', kind: r.running ? 'live' : '' };
   switch (r.status) {
     case 'intake':
       return { title: r.title, note: isToday(r.created) ? 'Added today' : `Added ${shortDate(r.created)}`, kind: r.needsYou ? 'wait' : '' };
     case 'clarifying':
+      if (r.needsYou === 'error') return { title: 'Clarifier needs you', note: r.statusLine ?? 'Retry from the request', kind: 'wait' };
       return r.needsYou === 'question'
         ? {
             title: (flag?.detail ?? '').replace(/\s*\(round \d+\)\.?$/i, '').replace(/\.$/, '') || 'Questions waiting for you',
             note: /\((round \d+)\)/i.exec(flag?.detail ?? '')?.[1]?.replace(/^r/, 'R') ?? 'Answer to continue',
             kind: 'wait',
           }
-        : { title: 'Clarifying the request', note: r.statusLine ?? 'Agent is asking questions', kind: r.needsYou ? 'wait' : 'live' };
+        : {
+            title: 'Clarifying the request',
+            note: r.confidence !== null ? `Clarifying · ${r.confidence}% sure` : (r.statusLine ?? (r.queuePosition ? `Queued #${r.queuePosition}` : 'Agent is reading the spec')),
+            kind: r.needsYou ? 'wait' : r.running ? 'live' : '',
+          };
     case 'proposed':
       return { title: `Plan + ${drafts} task${drafts === 1 ? '' : 's'} drafted`, note: 'Awaiting approval', kind: 'wait' };
     default:

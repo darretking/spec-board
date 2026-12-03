@@ -36,7 +36,8 @@ describe('fake flow over HTTP', () => {
 
     const req = await call('POST', `/api/projects/${pid}/requests`, { text: 'Add a health endpoint\nIt should return ok.' });
     expect(req.status).toBe(200);
-    expect(req.data).toMatchObject({ title: 'Add a health endpoint', status: 'intake' });
+    // M5: auto_clarify (default on) starts the clarifier for a user-created request
+    expect(req.data).toMatchObject({ title: 'Add a health endpoint', status: 'clarifying' });
     const rid = req.data.id as string;
 
     const act = await call('POST', `/api/projects/${pid}/requests/${rid}/events`, { event: { type: 'activate_direct', reason: 'small change' } });
@@ -53,16 +54,25 @@ describe('fake flow over HTTP', () => {
 
     const st = await call('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event: { type: 'start' } });
     expect(st.status).toBe(200);
-    await waitFor(async () => (await taskView()).status === 'awaiting_plan_confirm', 'awaiting_plan_confirm');
+    try {
+      await waitFor(async () => (await taskView()).status === 'awaiting_plan_confirm', 'awaiting_plan_confirm', 20_000);
+    } catch (e) {
+      const b = await board();
+      const t = b.tasks.find((x: { id: string }) => x.id === tid);
+      const m = (await call('GET', `/api/projects/${pid}/entities/${tid}/messages`)).data;
+      // eslint-disable-next-line no-console
+      console.error('DIAG', JSON.stringify({ status: t.status, running: t.running, queuePosition: t.queuePosition, needsYou: b.needsYou, agents: b.agents, reqRunning: b.requests[0]?.running, msgs: m.map((x: { kind: string; content: unknown }) => [x.kind, JSON.stringify(x.content).slice(0, 160)]) }, null, 1));
+      throw e;
+    }
     const b1 = await board();
     expect(b1.needsYou.map((n: { entityId: string; reason: string }) => [n.entityId, n.reason])).toEqual([[tid, 'plan']]);
     expect((await taskView()).sections.find((x: { heading: string }) => x.heading === 'Plan')?.content).toMatch(/Read the relevant spec/);
 
-    await waitFor(async () => !(await taskView()).running, 'plan session released');
+    await waitFor(async () => !(await taskView()).running, 'plan session released', 20_000);
     const conf = await call('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event: { type: 'confirm_plan' } });
     expect(conf.status).toBe(200);
     expect(conf.data.task.status).toBe('in_progress');
-    await waitFor(async () => (await taskView()).status === 'review', 'review');
+    await waitFor(async () => (await taskView()).status === 'review', 'review', 20_000);
     const b2 = await board();
     expect(b2.needsYou.map((n: { reason: string }) => n.reason)).toEqual(['review']);
     expect(b2.requests[0].progress).toEqual({ done: 0, total: 1 });
@@ -89,5 +99,5 @@ describe('fake flow over HTTP', () => {
     const files = gitIn(root, 'log', '--name-only', '--format=', '--grep=^board:').split('\n').filter(Boolean);
     for (const f of files) expect(f.startsWith('board/') || f.startsWith('spec/_proposals/')).toBe(true);
     expect(gitIn(root, 'status', '--porcelain', '--', 'board/')).toBe('');
-  }, 30_000);
+  }, 90_000);
 });

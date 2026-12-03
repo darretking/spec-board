@@ -10,14 +10,16 @@ import type { AgentEvent, AgentMode, AgentRole, AgentRunner, AgentSessionHandle,
 import { messageUuid } from '../agent/types.js';
 import type { WorktreeManager, CommitResult } from '../git/worktree.js';
 import { SetupError } from '../git/worktree.js';
-import { rolePrompt } from '../agent/roles.js';
+import { clarifierPrompt, plannerPrompt, rolePrompt } from '../agent/roles.js';
+import { createToolset, specIndexText } from '../mcp/tools.js';
+import type { SessionCaller } from '../mcp/types.js';
 import type { Store, SessionRow, QueueKind, QueueEntry } from '../db/store.js';
 export type { QueueKind };
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
 import type { ProjectService } from '../core/project-service.js';
 import { isDeferrable, RepoStateError, ServiceError } from '../core/project-service.js';
-import type { EntityId, TaskDoc, TaskStatus } from '../model/types.js';
+import type { Actor, EntityId, RequestDoc, RequestEvent, TaskDoc, TaskStatus } from '../model/types.js';
 import { getSection } from '../model/markdown.js';
 import { entityWorkdir } from '../config/paths.js';
 
@@ -89,6 +91,10 @@ export class Orchestrator {
   /** entities stopped while their launch was still in progress (workdir pending) */
   private cancelled = new Set<string>();
   private pumping = false;
+  /** set by shutdown(): no new launches */
+  private closed = false;
+  /** launches in flight (shutdown waits for them) */
+  private launching = new Set<Promise<void>>();
 
   constructor(private readonly o: OrchestratorOptions) {
     o.registry.setHooks({
@@ -99,7 +105,34 @@ export class Orchestrator {
       stopEntity: (p, e) => void this.stop(p, e),
       stopProject: (p) => this.stopProject(p),
       onBackOnBase: () => void this.pump(),
+      onRequestEvent: (p, r, e, a) => this.onRequestEvent(p, r, e, a),
     });
+  }
+
+  /** The Specboard toolset of one session (R5-7): the caller identity lives in the closure. */
+  private toolsFor(caller: SessionCaller) {
+    return createToolset(
+      {
+        registry: this.o.registry,
+        store: this.o.store,
+        // review #4: only the entity's live, non-stale handle may act
+        isLive: (p, e, sid) => {
+          const l = this.live.get(key(p, e));
+          if (l) return !l.stale && l.sessionId === sid;
+          return this.starting.has(key(p, e));
+        },
+        head: async (cwd) => {
+          try {
+            if (this.o.head) return await this.o.head(cwd);
+            if (this.o.worktrees) return await this.o.worktrees.head(cwd);
+          } catch {
+            /* not a repo */
+          }
+          return null;
+        },
+      },
+      caller,
+    );
   }
 
   // ------------------------------------------------------------------ queue & slots
@@ -149,7 +182,7 @@ export class Orchestrator {
   }
 
   async pump(): Promise<void> {
-    if (this.pumping) return;
+    if (this.pumping || this.closed) return;
     this.pumping = true;
     try {
       const blocked = new Map<string, boolean>();
@@ -167,17 +200,25 @@ export class Orchestrator {
         const k = key(next.projectId, next.entityId);
         this.starting.add(k);
         this.emitAgents();
-        void this.launch(next)
+        const run: Promise<void> = this.launch(next)
           .catch((e) => {
+            if (this.closed) return;
             if (isDeferrable(e)) this.o.store.requeue(next); // wait for the checkout (HEAD watch re-pumps)
             else this.failLaunch(next.projectId, next.entityId, e);
           })
           .finally(() => {
+            this.launching.delete(run);
             this.starting.delete(k);
             this.cancelled.delete(k);
-            this.emitAgents();
+            if (this.closed) return;
+            try {
+              this.emitAgents();
+            } catch {
+              /* DB closed during shutdown */
+            }
             void this.pump();
           });
+        this.launching.add(run);
       }
     } catch (e) {
       process.stderr.write(`specboard: queue pump failed: ${e instanceof Error ? e.message : String(e)}\n`);
@@ -189,6 +230,10 @@ export class Orchestrator {
   private failLaunch(projectId: string, entityId: string, e: unknown): void {
     try {
       const svc = this.o.registry.get(projectId);
+      // stopped while launching (cancel, activate_direct, stop): nobody waits for this launch
+      if (this.cancelled.has(key(projectId, entityId))) return;
+      // a request that moved on (no clarifier/planner can run) has nothing to retry
+      if (entityId.startsWith('REQ-') && !this.requestRoleFor(svc, svc.getRequest(entityId))) return;
       const msg = e instanceof Error ? e.message : String(e);
       if (e instanceof SetupError) {
         // §3: the session does not start; the entry is dropped; the task keeps its status.
@@ -197,8 +242,8 @@ export class Orchestrator {
         svc.raiseNeedsYou(entityId, 'error', `${msg}${e.tail ? ` — ${e.tail.split('\n').slice(-3).join(' / ')}` : ''}`.slice(0, 500));
         return;
       }
-      const status = svc.repo.readTask(entityId)?.frontmatter.status;
-      const retry = status && OPEN_RUNNING.includes(status) ? 'session' : undefined;
+      const status = entityId.startsWith('TASK-') ? svc.repo.readTask(entityId)?.frontmatter.status : undefined;
+      const retry = entityId.startsWith('REQ-') ? 'request' : status && OPEN_RUNNING.includes(status) ? 'session' : undefined;
       svc.appendMessage({ entityId, role: 'system', kind: 'error', content: { text: `Could not start the agent: ${msg}`, ...(retry ? { retry } : {}) } });
       svc.raiseNeedsYou(entityId, 'error', msg);
     } catch {
@@ -246,6 +291,7 @@ export class Orchestrator {
 
   private async launch(entry: QueueEntry): Promise<void> {
     const { projectId, entityId, kind } = entry;
+    if (entityId.startsWith('REQ-')) return this.launchRequest(entry);
     const role = entry.role as AgentRole;
     const k = key(projectId, entityId);
     const svc = this.o.registry.get(projectId);
@@ -272,7 +318,7 @@ export class Orchestrator {
       this.o.worktrees && (commits || entityId.startsWith('REQ-')) && !this.o.workdir
         ? await this.o.worktrees.ensurePlanDir(cwd)
         : path.join(this.o.home, 'plans', projectId, entityId);
-    if (this.cancelled.has(k)) return;
+    if (this.cancelled.has(k) || this.closed) return;
     const after = svc.repo.readTask(entityId)?.frontmatter.status;
     if (after !== status) return;
 
@@ -307,6 +353,7 @@ export class Orchestrator {
     // carry the rewind target until the SDK reports the session (cleared on the `session` event)
     if (resumeAt) this.o.store.updateSession(session.id, { resumeAt, dropTurnUuid: dropTurn });
     const promptMessageId = queued.length ? queued[queued.length - 1]!.id : undefined;
+    const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId, role, taskId: entityId, requestId: task.frontmatter.parent, round: 0, cwd });
     const handle = this.o.runner.start({
       role,
       cwd,
@@ -314,6 +361,7 @@ export class Orchestrator {
       prompt,
       appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title }),
       mode,
+      tools,
       resumeSessionId: resumeId ?? undefined,
       resumeAtMessageId: resumeAt ?? undefined,
       resumeDropsTurn: dropTurn ?? undefined,
@@ -392,7 +440,7 @@ export class Orchestrator {
           if (t) this.o.store.endTurn(t.id, { status: 'error', summary: 'The agent session ended unexpectedly.' });
           this.release(l, 'error');
           const svc = this.o.registry.get(l.projectId);
-          svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'error', content: { text: 'The agent session ended unexpectedly.', retry: 'session' } });
+          svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'error', content: { text: 'The agent session ended unexpectedly.', retry: l.entityId.startsWith('REQ-') ? 'request' : 'session' } });
           svc.raiseNeedsYou(l.entityId, 'error', 'The agent session ended unexpectedly.');
           if (t) await this.commitAfterStop(l, t.id, ' (error)');
         }
@@ -484,8 +532,8 @@ export class Orchestrator {
     if (!ev.isError) this.markPromptDelivered(l);
 
     // R2-10: commit the work first (implementer turns), then decide the exit.
-    const task = svc.getTask(l.entityId);
-    const statusNow = task.frontmatter.status;
+    const isReq = l.entityId.startsWith('REQ-');
+    const statusNow: TaskStatus | null = isReq ? null : svc.getTask(l.entityId).frontmatter.status;
     // R4-7: every turn end in a task worktree is committed (errors too, with a suffix).
     try {
       if (l.commits) commitAfter = await this.commitTurnOf(l, ev.summary, ev.isError ? ' (error)' : '');
@@ -548,21 +596,27 @@ export class Orchestrator {
     }
 
     if (ev.isError) {
-      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: ev.summary, retry: 'session' } });
+      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: ev.summary, retry: isReq ? 'request' : 'session' } });
       svc.raiseNeedsYou(l.entityId, 'error', ev.summary || 'The agent turn failed.');
       this.release(l, 'error');
       return;
     }
 
     // R2-1: an open question means the agent is waiting for the user.
-    const openQ = store.db.get<{ id: number }>(
-      "SELECT id FROM questions WHERE project_id = ? AND entity_id = ? AND status = 'open'",
-      l.projectId,
-      l.entityId,
-    );
-    if (openQ) {
-      svc.raiseNeedsYou(l.entityId, 'question', 'The agent asked you a question.');
+    const openQ = store.openQuestions(l.projectId, l.entityId);
+    if (openQ.length) {
+      const round = openQ[0]!.round;
+      const n = openQ.filter((q) => q.round === round).length;
+      const text = `${n} question${n === 1 ? '' : 's'} waiting for you`;
+      svc.raiseNeedsYou(l.entityId, 'question', `${text} (round ${round}).`);
+      svc.setStatusLine(l.entityId, `${text} · Round ${round}`);
       this.release(l, 'idle');
+      return;
+    }
+
+    // R5-3: request sessions stop at a decision (handoff, proposal) or report an error.
+    if (isReq) {
+      this.requestExit(l, svc);
       return;
     }
 
@@ -662,6 +716,8 @@ export class Orchestrator {
     const t = text.trim();
     if (!t) throw new ServiceError('Message is empty.', 'invalid', 400);
     const svc = this.o.registry.get(projectId);
+    // review #5: a reply to a task supersedes its open round of questions
+    if (entityId.startsWith('TASK-') && this.o.store.openQuestions(projectId, entityId).length) svc.closeQuestions(entityId);
     const l = this.live.get(key(projectId, entityId));
     if (l && this.current(l)) {
       const msg = svc.appendMessage({ entityId, sessionId: l.sessionId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
@@ -677,6 +733,14 @@ export class Orchestrator {
       // if the session was released meanwhile, the message is routed like any other below.
       if (delivery === 'queued' && !l.handle.holdsQueued && !this.current(l)) await this.routeQueued(projectId, entityId);
       return delivery;
+    }
+    if (entityId.startsWith('REQ-')) {
+      const role = this.requestRoleFor(svc, svc.getRequest(entityId));
+      if (!role) throw new ServiceError(`${entityId} is ${svc.getRequest(entityId).frontmatter.status}; it can't take messages.`, 'not_messageable');
+      svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
+      svc.clearNeedsYou(entityId, 'error');
+      this.enqueue(projectId, entityId, role, 'resume');
+      return 'queued';
     }
     const task: TaskDoc = svc.getTask(entityId);
     const status = task.frontmatter.status;
@@ -710,6 +774,11 @@ export class Orchestrator {
   private async routeQueued(projectId: string, entityId: string): Promise<void> {
     const svc = this.o.registry.get(projectId);
     if (!this.o.store.queuedMessages(projectId, entityId).length) return;
+    if (entityId.startsWith('REQ-')) {
+      const role = this.requestRoleFor(svc, svc.getRequest(entityId));
+      if (role) this.enqueue(projectId, entityId, role, 'resume');
+      return;
+    }
     const status = svc.getTask(entityId).frontmatter.status;
     if (status === 'review') {
       const r = svc.taskEvent('user', entityId, { type: 'reply' });
@@ -865,10 +934,298 @@ export class Orchestrator {
     }
   }
 
+  // ------------------------------------------------------------------ request sessions (M5, R5-3)
+
+  /** Which request role should run now (null: none — not being clarified or planned). */
+  requestRoleFor(svc: ProjectService, req: RequestDoc): 'clarifier' | 'planner' | null {
+    const f = req.frontmatter;
+    if (f.status === 'clarifying') return f.clarification_skipped || (f.confidence ?? -1) >= svc.config().confidence_threshold ? 'planner' : 'clarifier';
+    if (f.status === 'intake' && f.clarification_skipped) return 'planner';
+    return null;
+  }
+
+  /** Request events start and stop clarifier/planner sessions (R5-3, R5-11). */
+  private onRequestEvent(projectId: string, requestId: string, event: RequestEvent, actor: Actor): void {
+    queueMicrotask(() => {
+      if (this.closed) return;
+      try {
+        switch (event.type) {
+          case 'start_clarifying':
+            this.enqueue(projectId, requestId, 'clarifier', 'request');
+            break;
+          case 'skip_clarification':
+            // the clarifier's own skip hands over at its turn end; a user skip ends it now
+            if (actor === 'agent') break;
+            void this.stop(projectId, requestId).catch(() => undefined);
+            this.enqueue(projectId, requestId, 'planner', 'request');
+            break;
+          case 'reject_proposal':
+            // R5-4: a new round — the clarifier restarts fresh with the reason
+            this.enqueue(projectId, requestId, 'clarifier', 'request');
+            break;
+          case 'cancel':
+          case 'activate_direct':
+            void this.stop(projectId, requestId).catch(() => undefined);
+            break;
+        }
+      } catch (e) {
+        process.stderr.write(`specboard: request event follow-up failed: ${e instanceof Error ? e.message : String(e)}\n`);
+      }
+    });
+  }
+
+  /** §3 / R5-13: a user-created request starts clarifying automatically when auto_clarify is on. */
+  requestCreated(projectId: string, requestId: string): boolean {
+    const svc = this.o.registry.get(projectId);
+    const req = svc.getRequest(requestId);
+    if (!svc.config().auto_clarify || req.frontmatter.created_by || req.frontmatter.status !== 'intake') return false;
+    return svc.requestEvent('system', requestId, { type: 'start_clarifying' }).ok;
+  }
+
+  /** "Retry" on a request (clarifier: resume; planner: fresh, R5-12 "Retry planning"). */
+  retryRequest(projectId: string, requestId: string): 'clarifier' | 'planner' {
+    const svc = this.o.registry.get(projectId);
+    const k = key(projectId, requestId);
+    if (this.live.has(k) || this.starting.has(k)) throw new ServiceError('The agent is already running.', 'busy', 409);
+    const role = this.requestRoleFor(svc, svc.getRequest(requestId));
+    if (!role) throw new ServiceError(`${requestId} is ${svc.getRequest(requestId).frontmatter.status}; there is nothing to retry.`, 'invalid_state', 409);
+    svc.clearNeedsYou(requestId, 'error');
+    this.enqueue(projectId, requestId, role, role === 'planner' ? 'request' : 'resume');
+    return role;
+  }
+
+  /**
+   * R5-5: answer every open question of the current round at once. One user message
+   * ("Answers: …"), needs-you cleared, and the session continues (queue kind `answer`).
+   */
+  submitAnswers(projectId: string, entityId: string, answers: { id: number; answer: string }[]): { round: number } {
+    const svc = this.o.registry.get(projectId);
+    const { store } = this.o;
+    const open = store.openQuestions(projectId, entityId);
+    if (!open.length) throw new ServiceError('There are no open questions.', 'no_questions', 409);
+    const k = key(projectId, entityId);
+    if (this.live.has(k) || this.starting.has(k)) throw new ServiceError("The agent is still working; send the answers when its turn ends.", 'busy', 409);
+    const round = open[0]!.round;
+    const batch = open.filter((q) => q.round === round);
+    const byId = new Map<number, string>();
+    for (const a of answers) {
+      if (!a || typeof a.id !== 'number' || typeof a.answer !== 'string') throw new ServiceError('answers must be {id, answer} items.', 'invalid', 400);
+      if (!batch.some((q) => q.id === a.id)) throw new ServiceError(`Question ${a.id} is not open in round ${round}.`, 'invalid', 400);
+      byId.set(a.id, a.answer.trim().slice(0, 4000));
+    }
+    if (entityId.startsWith('REQ-') && !this.requestRoleFor(svc, svc.getRequest(entityId))) {
+      throw new ServiceError(`${entityId} is ${svc.getRequest(entityId).frontmatter.status}; nobody is waiting for these answers.`, 'invalid_state', 409);
+    }
+    const missing = batch.filter((q) => !byId.get(q.id));
+    if (missing.length) throw new ServiceError(`Answer every question of round ${round} first (${missing.length} missing).`, 'incomplete', 400);
+    for (const q of batch) store.answerQuestion(q.id, byId.get(q.id)!);
+    const text = ['Answers:', ...batch.map((q, i) => `${i + 1}. ${q.text}\n   → ${byId.get(q.id)}`)].join('\n');
+    svc.appendMessage({
+      entityId,
+      role: 'user',
+      kind: 'answer',
+      content: { text, round, answers: batch.map((q) => ({ id: q.id, question: q.text, answer: byId.get(q.id) })) },
+      delivery: 'queued',
+    });
+    svc.clearNeedsYou(entityId, 'question');
+    svc.setStatusLine(entityId, 'Answers sent');
+    // review #6: a request continues with the role it needs now; a task with the session that asked
+    let role: AgentRole;
+    if (entityId.startsWith('REQ-')) role = this.requestRoleFor(svc, svc.getRequest(entityId)) ?? 'clarifier';
+    else {
+      const asker = batch[0]!.sessionId ? store.getSession(batch[0]!.sessionId) : undefined;
+      role = (asker?.role as AgentRole | undefined) ?? 'implementer';
+    }
+    this.enqueue(projectId, entityId, role, 'answer');
+    return { round };
+  }
+
+  /** R5-3: launch (or resume) a clarifier/planner session of a request. */
+  private async launchRequest(entry: QueueEntry): Promise<void> {
+    const { projectId, entityId: rid, kind } = entry;
+    const role = entry.role as AgentRole;
+    const k = key(projectId, rid);
+    const svc = this.o.registry.get(projectId);
+    const { store } = this.o;
+    if (this.requestRoleFor(svc, svc.getRequest(rid)) !== role) return this.rerouteRequest(svc, rid, role);
+    const { cwd } = await this.workdirFor(svc, rid);
+    if (this.cancelled.has(k) || this.closed) return;
+    let req = svc.getRequest(rid);
+    if (this.requestRoleFor(svc, req) !== role) return this.rerouteRequest(svc, rid, role);
+    const { round } = store.requestRound(projectId, rid);
+    // R5-4: resume only the latest session with the same role and round.
+    const prev = store.latestSessionFor(projectId, rid, { role, round });
+    const note = prev?.rewindNote ?? null;
+    const fresh = note?.startsWith(NOTE_FRESH) ?? false;
+    const noteText = note ? note.replace(/^(fresh|plain):/, '') : '';
+    // The planner starts fresh on every new launch (new round, Retry planning); answers,
+    // messages and recovery resume it. The clarifier resumes its round's session.
+    const resumeId = fresh || (role === 'planner' && kind === 'request') ? null : (prev?.claudeSessionId ?? null);
+    if (role === 'planner' && !resumeId) {
+      svc.resetPlanning(rid); // R5-12
+      req = svc.getRequest(rid);
+    }
+    const threshold = svc.config().confidence_threshold;
+    const queued = store.queuedMessages(projectId, rid);
+    const userTexts = queued.map((m) => (m.content as { text?: string }).text ?? '').filter(Boolean);
+    const head: string[] = [];
+    if (!resumeId) {
+      head.push(
+        role === 'planner'
+          ? plannerPrompt(req, { specIndex: specIndexText(svc, rid), taskDefaults: req.frontmatter.task_defaults ?? null })
+          : clarifierPrompt(req, { threshold, rejection: round > 0 ? lastRejection(svc, rid) : null }),
+      );
+    }
+    if (noteText) head.push(noteText);
+    let prompt = [...head, ...userTexts].join('\n\n');
+    if (!prompt) prompt = entry.recovery ? RESTART_PROMPT : 'Continue.';
+    if (!resumeId) {
+      // round boundary in the conversation (R5-15)
+      svc.appendMessage({
+        entityId: rid,
+        role: 'system',
+        kind: 'status',
+        content: { text: `${role === 'planner' ? 'Planner' : 'Clarifier'} started · round ${round + 1}`, boundary: { role, round } },
+      });
+    }
+    const session = store.createSession({ projectId, entityId: rid, requestId: rid, role, cwd, mode: 'edit', claudeSessionId: resumeId, round });
+    const promptMessageId = queued.length ? queued[queued.length - 1]!.id : undefined;
+    const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId: rid, role, taskId: null, requestId: rid, round, cwd });
+    const handle = this.o.runner.start({
+      role,
+      cwd,
+      projectRoot: svc.root,
+      prompt,
+      appendSystemPrompt: rolePrompt(role, { threshold }),
+      // R5-3: never plan mode; the read-only role policy applies
+      mode: 'edit',
+      resumeSessionId: resumeId ?? undefined,
+      tools,
+      promptMessageId,
+      priorCostUsd: resumeId ? store.priorCostFor(resumeId) : undefined,
+    });
+    const turn = store.startTurn(session.id, resumeId, null, promptMessageId !== undefined ? messageUuid(promptMessageId) : null);
+    store.updateSession(session.id, { status: 'running' });
+    const l: Live = {
+      projectId,
+      entityId: rid,
+      role,
+      sessionId: session.id,
+      handle,
+      mode: 'edit',
+      turnId: turn.id,
+      statusAtTurnStart: null,
+      planSeen: false,
+      stale: false,
+      busy: true,
+      held: new Set(),
+      cwd,
+      commitBefore: null,
+      promptMsgIds: queued.map((m) => m.id),
+      promptPending: new Set(queued.map((m) => m.id)),
+      commits: false,
+    };
+    this.live.set(k, l);
+    this.starting.delete(k);
+    svc.clearNeedsYou(rid, 'error');
+    svc.setStatusLine(rid, role === 'planner' ? 'Planning…' : 'Clarifying…');
+    this.emitBoard(projectId, [rid]);
+    void this.consume(l);
+  }
+
+  /**
+   * Review #3: a queued request launch whose role no longer fits (the request moved on while it
+   * waited) is never dropped silently: the role needed now gets the entry (its pending messages
+   * are folded into that launch), or, when no role can run, pending messages raise needs-you.
+   */
+  private rerouteRequest(svc: ProjectService, rid: string, was: AgentRole): void {
+    const req = svc.getRequest(rid);
+    const now = this.requestRoleFor(svc, req);
+    const pending = this.o.store.queuedMessages(svc.id, rid);
+    if (now) {
+      // started by the finally of this launch's pump cycle (the entity is still 'starting')
+      this.o.store.enqueue(svc.id, rid, now, now === 'planner' && was !== 'planner' ? 'request' : 'resume');
+      return;
+    }
+    const st = req.frontmatter.status;
+    if (pending.length && st !== 'cancelled' && st !== 'done') {
+      const msg = `${pending.length} message${pending.length === 1 ? '' : 's'} could not be delivered: ${rid} is ${st} and no clarifier or planner can run.`;
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: msg, retry: 'request' } });
+      svc.raiseNeedsYou(rid, 'error', msg);
+    }
+  }
+
+  /**
+   * §3 / review #13: at server start, user-created intake requests that never had a clarifier
+   * start clarifying when auto_clarify is on (e.g. requests filed while no server was running).
+   */
+  autoClarifyPending(): string[] {
+    const started: string[] = [];
+    for (const p of this.o.registry.list()) {
+      try {
+        const svc = this.o.registry.get(p.id);
+        if (!svc.config().auto_clarify) continue;
+        for (const r of svc.repo.listRequests()) {
+          const f = r.frontmatter;
+          if (f.status !== 'intake' || f.created_by || f.clarification_skipped) continue;
+          if (this.o.store.latestSessionFor(p.id, f.id)) continue;
+          if (this.requestCreated(p.id, f.id)) started.push(f.id);
+        }
+      } catch {
+        /* unreadable or off-base project: skipped */
+      }
+    }
+    return started;
+  }
+
+  /** R5-3 stop points of a request session's turn (no error, no open question). */
+  private requestExit(l: Live, svc: ProjectService): void {
+    const rid = l.entityId;
+    const req = svc.getRequest(rid);
+    const st = req.frontmatter.status;
+    const next = this.requestRoleFor(svc, req);
+    if (l.role === 'clarifier') {
+      if (next === 'planner') {
+        // clarified or skipped: hand over to the planner
+        this.release(l, 'ended');
+        svc.closeQuestions(rid);
+        svc.setStatusLine(rid, req.frontmatter.clarification_skipped ? 'Clarification skipped — planning next' : `Clarified · ${req.frontmatter.confidence}% sure — planning next`);
+        this.enqueue(l.projectId, rid, 'planner', 'request');
+        return;
+      }
+      if (next === 'clarifier') {
+        const msg = 'Clarifier ended without a question or a decision';
+        svc.appendMessage({ entityId: rid, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `${msg}.`, retry: 'request' } });
+        svc.raiseNeedsYou(rid, 'error', msg);
+        svc.setStatusLine(rid, msg);
+      }
+      this.release(l, 'idle');
+      return;
+    }
+    if (l.role === 'planner') {
+      if (st === 'proposed') {
+        const n = svc.repo.listTasks().filter((t) => t.frontmatter.parent === rid && t.frontmatter.status === 'draft').length;
+        this.release(l, 'ended');
+        svc.setStatusLine(rid, `Plan + ${n} task${n === 1 ? '' : 's'} drafted`);
+        return;
+      }
+      if (next === 'planner') {
+        const msg = 'Planning failed: the planner ended without finish_planning';
+        svc.appendMessage({ entityId: rid, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `${msg}.`, retry: 'planning' } });
+        svc.raiseNeedsYou(rid, 'error', msg);
+        svc.setStatusLine(rid, 'Planning failed');
+      }
+      this.release(l, 'idle');
+      return;
+    }
+    this.release(l, 'idle');
+  }
+
   // ------------------------------------------------------------------ recovery
 
   /** D-31: called once at startup before serving. */
   recover(): { interrupted: number; resumed: string[] } {
+    this.closed = false; // (re)starting: launches are allowed again
     const { store } = this.o;
     store.markRunningTurnsInterrupted();
     const stuck = store.sessionsWithStatus(['starting', 'running']);
@@ -879,6 +1236,16 @@ export class Orchestrator {
       if (!s.entityId || s.origin !== 'board') continue;
       try {
         const svc = this.o.registry.get(s.projectId);
+        if (s.entityId.startsWith('REQ-')) {
+          // R5-3: request sessions resume while the request is still being clarified/planned.
+          const r = svc.repo.readRequest(s.entityId);
+          const role = r ? this.requestRoleFor(svc, r) : null;
+          if (!role) continue;
+          svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted; resuming this session.' } });
+          store.enqueue(s.projectId, s.entityId, role, role === s.role ? 'resume' : 'request', true);
+          resumed.push(s.entityId);
+          continue;
+        }
         const t = svc.repo.readTask(s.entityId);
         if (!t || !OPEN_RUNNING.includes(t.frontmatter.status)) continue;
         svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted; resuming this session.' } });
@@ -943,7 +1310,9 @@ export class Orchestrator {
   }
 
   async shutdown(): Promise<void> {
+    this.closed = true;
     await this.recovering.catch(() => undefined);
+    await Promise.allSettled([...this.launching]);
     for (const l of [...this.live.values()]) {
       l.stale = true;
       try {
@@ -1002,3 +1371,12 @@ function taskPrompt(task: TaskDoc, mode: AgentMode): string {
 }
 
 export type { Usage };
+
+/** R5-4: the reason the request's latest planning proposal was rejected (for the clarifier's recap). */
+function lastRejection(svc: ProjectService, requestId: string): string | null {
+  const rejected = svc.repo
+    .listProposals()
+    .filter((p) => p.frontmatter.request === requestId && p.frontmatter.origin_task === null && p.frontmatter.status === 'rejected')
+    .sort((a, b) => (a.frontmatter.updated < b.frontmatter.updated ? 1 : -1));
+  return rejected[0]?.frontmatter.rejection_reason ?? null;
+}

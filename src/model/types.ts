@@ -192,6 +192,10 @@ export interface ProjectConfig {
   };
   merge_strategy: MergeStrategy; // default "squash"
   board_autocommit: boolean; // default true
+  /** M5 (R5-10): clarifier confidence needed for "clarified", 1..100 (default 90) */
+  confidence_threshold: number;
+  /** M5 (§3, R5-13): user-created requests start clarifying automatically (default true) */
+  auto_clarify: boolean;
 }
 
 // ---------- Validation ----------

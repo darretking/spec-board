@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { api, ApiError, type BoardSnapshot, type MessageView, type RequestView, type TaskView, type TurnRow } from './api';
+import { api, ApiError, type BoardSnapshot, type MessageView, type QuestionView, type RequestView, type TaskView, type TurnRow } from './api';
 import { Markdown } from './Markdown';
 import { allowedTaskEvents } from '../../src/state/machine';
 import { taskContextFor } from './Board';
@@ -59,31 +59,19 @@ export function TaskDetail({
   const [tab, setTab] = useState<'conversation' | 'plan' | 'changes' | 'review' | 'usage'>(
     task.status === 'awaiting_plan_confirm' ? 'plan' : 'conversation',
   );
-  const [history, setHistory] = useState<MessageView[]>([]);
   const [turns, setTurns] = useState<TurnRow[]>([]);
-  const [reply, setReply] = useState('');
   const [revise, setRevise] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const endRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    let off = false;
-    api.messages(pid, task.id).then((m) => !off && setHistory(m)).catch(() => undefined);
-    return () => {
-      off = true;
-    };
-  }, [pid, task.id, reconnect]);
   // turns: usage tab and undone-turn styling (refetched when the task file or the convo changes)
   const liveForTask = liveMessages.filter((m) => m.entityId === task.id);
   useEffect(() => {
     api.turns(pid, task.id).then(setTurns).catch(() => undefined);
   }, [tab, pid, task.id, task.updated, reconnect, liveForTask.length]);
 
-  // merge live messages (by id) into history
-  const messages = mergeMessages(history, liveForTask);
   const undone = new Set(turns.filter((t) => t.status === 'undone').map((t) => t.id));
   const canUndo = task.status === 'review' && !task.running && turns.some((t) => t.status === 'done' && t.commitBefore);
-  useEffect(() => endRef.current?.scrollIntoView({ block: 'end' }), [messages.length]);
+  const questions = snap.questions.filter((q) => q.entityId === task.id);
 
   const ctx = taskContextFor(snap, task);
   const allowed = new Set(allowedTaskEvents(ctx));
@@ -184,60 +172,26 @@ export function TaskDetail({
         ))}
       </div>
 
+      {questions.length > 0 && <QuestionCards pid={pid} entityId={task.id} questions={questions} running={task.running || task.queuePosition !== null} toast={toast} />}
+
       {tab === 'conversation' && (
-        <>
-          <div class="convo" aria-live="polite">
-            {messages.length === 0 && <div class="placeholder">No conversation yet. Start the task to run its agent.</div>}
-            {groupSetupLogs(messages).map((g) =>
-              Array.isArray(g) ? (
-                <SetupLog key={`setup-${g[0]!.id}`} items={g} />
-              ) : (
-                <Message
-                  key={g.id}
-                  m={g}
-                  undone={g.turnId !== null && undone.has(g.turnId)}
-                  onRetry={retryAction(g, task.status, (kind) =>
-                    run(() => (kind === 'setup' ? api.retrySetup(pid, task.id) : api.restartSession(pid, task.id)), kind === 'setup' ? 'Setup restarted' : 'Session restarted'),
-                  )}
-                />
-              ),
-            )}
-            <div ref={endRef} />
-          </div>
-          {canReply && (
-            <form
-              class="reply"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const text = reply.trim();
-                if (!text) return;
-                void run(async () => {
-                  const r = await api.sendMessage(pid, task.id, text);
-                  setReply('');
-                  toast(r.delivery === 'delivered' ? 'Delivered to the agent' : 'Queued for the agent');
-                });
-              }}
-            >
-              <label class="sr-only" for="reply-box">
-                Reply to the agent
-              </label>
-              <textarea
-                id="reply-box"
-                placeholder={task.running ? 'Type to the agent while it works…' : 'Reply or ask for more…'}
-                value={reply}
-                onInput={(e) => setReply((e.target as HTMLTextAreaElement).value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) (e.currentTarget.form as HTMLFormElement | null)?.requestSubmit();
-                }}
-              />
-              <div class="actions">
-                <button class="btn primary" type="submit" disabled={busy || !reply.trim()}>
-                  Send
-                </button>
-              </div>
-            </form>
-          )}
-        </>
+        <Conversation
+          pid={pid}
+          entityId={task.id}
+          liveMessages={liveMessages}
+          reconnect={reconnect}
+          running={task.running}
+          canReply={canReply}
+          empty="No conversation yet. Start the task to run its agent."
+          undone={undone}
+          retryFor={(g) =>
+            retryAction(g, task.status, (kind) =>
+              run(() => (kind === 'setup' ? api.retrySetup(pid, task.id) : api.restartSession(pid, task.id)), kind === 'setup' ? 'Setup restarted' : 'Session restarted'),
+            )
+          }
+          send={(text) => api.sendMessage(pid, task.id, text)}
+          toast={toast}
+        />
       )}
 
       {tab === 'plan' && (
@@ -328,6 +282,212 @@ function mergeMessages(a: MessageView[], b: MessageView[]): MessageView[] {
   return [...m.values()].sort((x, y) => x.id - y.id);
 }
 
+// ------------------------------------------------------------------ shared: conversation (R5-15)
+
+/** The conversation of a task or request: history + live messages, round boundaries, reply box. */
+export function Conversation({
+  pid,
+  entityId,
+  liveMessages,
+  reconnect = 0,
+  running,
+  canReply,
+  empty,
+  undone,
+  retryFor,
+  send,
+  toast,
+}: {
+  pid: string;
+  entityId: string;
+  liveMessages: MessageView[];
+  reconnect?: number;
+  running: boolean;
+  canReply: boolean;
+  empty: string;
+  undone?: Set<number>;
+  retryFor?: (m: MessageView) => (() => void) | undefined;
+  send: (text: string) => Promise<{ delivery: 'queued' | 'delivered' }>;
+  toast: Toast;
+}) {
+  const [history, setHistory] = useState<MessageView[]>([]);
+  const [reply, setReply] = useState('');
+  const [busy, setBusy] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let off = false;
+    api.messages(pid, entityId).then((m) => !off && setHistory(m)).catch(() => undefined);
+    return () => {
+      off = true;
+    };
+  }, [pid, entityId, reconnect]);
+  const messages = mergeMessages(
+    history,
+    liveMessages.filter((m) => m.entityId === entityId),
+  );
+  useEffect(() => endRef.current?.scrollIntoView({ block: 'end' }), [messages.length]);
+  const id = `reply-${entityId}`;
+  return (
+    <>
+      <div class="convo" aria-live="polite">
+        {messages.length === 0 && <div class="placeholder">{empty}</div>}
+        {groupSetupLogs(messages).map((g) =>
+          Array.isArray(g) ? (
+            <SetupLog key={`setup-${g[0]!.id}`} items={g} />
+          ) : (
+            <Message key={g.id} m={g} undone={!!undone && g.turnId !== null && undone.has(g.turnId)} onRetry={retryFor?.(g)} />
+          ),
+        )}
+        <div ref={endRef} />
+      </div>
+      {canReply && (
+        <form
+          class="reply"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const text = reply.trim();
+            if (!text) return;
+            setBusy(true);
+            send(text)
+              .then((r) => {
+                setReply('');
+                toast(r.delivery === 'delivered' ? 'Delivered to the agent' : 'Queued for the agent');
+              })
+              .catch((err) => toast(errMsg(err), true))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <label class="sr-only" for={id}>
+            Reply to the agent
+          </label>
+          <textarea
+            id={id}
+            placeholder={running ? 'Type to the agent while it works…' : 'Reply or ask for more…'}
+            value={reply}
+            onInput={(e) => setReply((e.target as HTMLTextAreaElement).value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) (e.currentTarget.form as HTMLFormElement | null)?.requestSubmit();
+            }}
+          />
+          <div class="actions">
+            <button class="btn primary" type="submit" disabled={busy || !reply.trim()}>
+              Send
+            </button>
+          </div>
+        </form>
+      )}
+    </>
+  );
+}
+
+/**
+ * Question cards (brief §9, R5-5): the open round's questions with option buttons and a free-text
+ * answer; "Send answers" is enabled when every question is answered and the session is idle.
+ */
+export function QuestionCards({
+  pid,
+  entityId,
+  questions,
+  running,
+  toast,
+}: {
+  pid: string;
+  entityId: string;
+  questions: QuestionView[];
+  running: boolean;
+  toast: Toast;
+}) {
+  const round = Math.min(...questions.map((q) => q.round));
+  const batch = questions.filter((q) => q.round === round).sort((a, b) => a.idx - b.idx);
+  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setAnswers({}), [entityId, round]);
+  const complete = batch.every((q) => (answers[q.id] ?? '').trim());
+  const set = (id: number, v: string) => setAnswers((a) => ({ ...a, [id]: v }));
+  return (
+    <section class="section questions" aria-label={`Questions, round ${round}`}>
+      <h3>
+        {batch.length} question{batch.length === 1 ? '' : 's'} for you · Round {round}
+      </h3>
+      {batch.map((q, i) => {
+        const v = answers[q.id] ?? '';
+        const picked = q.options?.includes(v) ? v : null;
+        return (
+          <div class="question-card" key={q.id}>
+            <p class="question-text">
+              <span class="mono">{i + 1}.</span> {q.text}
+            </p>
+            {q.options && q.options.length > 0 && (
+              <div class="question-options" role="group" aria-label={`Options for question ${i + 1}`}>
+                {q.options.map((o) => (
+                  <button key={o} type="button" class={`btn option${picked === o ? ' picked' : ''}`} aria-pressed={picked === o} onClick={() => set(q.id, o)}>
+                    {o}
+                  </button>
+                ))}
+              </div>
+            )}
+            <label class="sr-only" for={`answer-${q.id}`}>
+              Answer to question {i + 1}
+            </label>
+            <input
+              id={`answer-${q.id}`}
+              placeholder={q.options?.length ? 'Or type your own answer…' : 'Your answer…'}
+              value={picked ? '' : v}
+              onInput={(e) => set(q.id, (e.target as HTMLInputElement).value)}
+            />
+          </div>
+        );
+      })}
+      <div class="actions">
+        <button
+          class="btn primary"
+          disabled={busy || !complete || running}
+          title={running ? 'The agent is still working; answer when its turn ends.' : complete ? '' : 'Answer every question first.'}
+          onClick={() => {
+            setBusy(true);
+            api
+              .submitAnswers(
+                pid,
+                entityId,
+                batch.map((q) => ({ id: q.id, answer: answers[q.id]!.trim() })),
+              )
+              .then(() => {
+                setAnswers({});
+                toast('Answers sent');
+              })
+              .catch((e) => toast(errMsg(e), true))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Send answers
+        </button>
+        {running && <span class="hint">The agent is still finishing its turn…</span>}
+      </div>
+    </section>
+  );
+}
+
+/** Confidence meter with the threshold marked (§5). */
+function ConfidenceMeter({ value, threshold }: { value: number | null; threshold: number }) {
+  const v = value ?? 0;
+  return (
+    <div class="confidence">
+      <div class="meter" role="meter" aria-label="Clarifier confidence" aria-valuemin={0} aria-valuemax={100} aria-valuenow={v}>
+        <div class="meter-fill" style={{ width: `${v}%` }} />
+        <div class="meter-mark" style={{ left: `${threshold}%` }} title={`Threshold ${threshold}%`} />
+      </div>
+      <span class="hint">{value === null ? `Not rated yet · needs ${threshold}%` : `${value}% sure · needs ${threshold}%`}</span>
+    </div>
+  );
+}
+
+/** Which request session should run now (mirrors Orchestrator.requestRoleFor). */
+export function requestRole(r: RequestView, threshold: number): 'clarifier' | 'planner' | null {
+  if (r.status === 'clarifying') return r.clarification_skipped || (r.confidence ?? -1) >= threshold ? 'planner' : 'clarifier';
+  if (r.status === 'intake' && r.clarification_skipped) return 'planner';
+  return null;
+}
+
 export const UNDO_WARNING =
   'Undo the last turn? The worktree is reset to before that turn and the agent continues from the end of the previous turn.\n\n' +
   'Anything the agent did outside its worktree (installed packages, files elsewhere, network calls) is not undone. ' +
@@ -383,12 +543,37 @@ function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: bool
         {c.summary ? ` — ${c.summary}` : ''} {chip}
       </div>
     );
+  if (m.kind === 'status' && (m.content as { boundary?: unknown } | null)?.boundary)
+    return (
+      <div class="msg boundary" role="separator">
+        <span>{c.text}</span>
+      </div>
+    );
   if (m.kind === 'status') return <div class={`msg status${c.warning ? ' warn' : ''}${dim}`}>{c.text}</div>;
+  if (m.kind === 'question') {
+    const q = m.content as { round?: number; questions?: { id: number; text: string; options: string[] | null }[] };
+    return (
+      <div class={`msg question${dim}`}>
+        <div class="msg-meta">
+          <span>Claude asks · round {q.round ?? '?'}</span>
+          <span>{time}</span>
+        </div>
+        <ol>
+          {(q.questions ?? []).map((x) => (
+            <li key={x.id}>
+              {x.text}
+              {x.options?.length ? <span class="hint"> ({x.options.join(' / ')})</span> : null}
+            </li>
+          ))}
+        </ol>
+      </div>
+    );
+  }
   const cls = m.kind === 'error' ? 'error' : m.kind === 'plan' ? 'plan' : m.role === 'user' ? 'user' : '';
   return (
     <div class={`msg ${cls}${dim}`}>
       <div class="msg-meta">
-        <span>{m.role === 'user' ? 'You' : m.kind === 'plan' ? 'Plan' : m.role === 'system' ? 'Specboard' : 'Claude'}</span>
+        <span>{m.kind === 'answer' ? 'Your answers' : m.role === 'user' ? 'You' : m.kind === 'plan' ? 'Plan' : m.role === 'system' ? 'Specboard' : 'Claude'}</span>
         <span>{time}</span>
         {m.delivery && <span class={`chip ${m.delivery}`}>{m.delivery}</span>}
         {chip}
@@ -397,7 +582,7 @@ function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: bool
       {onRetry && (
         <div class="actions">
           <button class="btn" onClick={onRetry}>
-            {c.retry === 'setup' ? 'Retry setup' : 'Restart session'}
+            {c.retry === 'setup' ? 'Retry setup' : c.retry === 'planning' ? 'Retry planning' : c.retry === 'request' ? 'Retry' : 'Restart session'}
           </button>
         </div>
       )}
@@ -434,6 +619,8 @@ export function RequestDetail({
   pid,
   request,
   snap,
+  liveMessages = [],
+  reconnect = 0,
   onClose,
   onSelectTask,
   onOpenProposal,
@@ -442,6 +629,8 @@ export function RequestDetail({
   pid: string;
   request: RequestView;
   snap: BoardSnapshot;
+  liveMessages?: MessageView[];
+  reconnect?: number;
   onClose: () => void;
   onSelectTask: (id: string) => void;
   onOpenProposal: (id: string) => void;
@@ -449,6 +638,11 @@ export function RequestDetail({
 }) {
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [skipping, setSkipping] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ id: string; title: string; description: string } | null>(null);
+  const questions = snap.questions.filter((q) => q.entityId === request.id);
+  const [tab, setTab] = useState<'overview' | 'conversation'>(request.session ? 'conversation' : 'overview');
+  useEffect(() => setTab(request.session ? 'conversation' : 'overview'), [request.id]);
   const tasks = snap.tasks.filter((t) => t.parent === request.id).sort((a, b) => a.order - b.order);
   const drafts = tasks.filter((t) => t.status === 'draft');
   const proposal = snap.proposals.find((p) => p.id === request.proposal);
@@ -467,13 +661,21 @@ export function RequestDetail({
       setBusy(false);
     }
   };
+  const threshold = snap.config.confidence_threshold ?? 90;
   const open = request.status !== 'done' && request.status !== 'cancelled';
   const canActivate = request.status === 'intake' || request.status === 'clarifying';
+  const role = requestRole(request, threshold);
+  const active = request.running || request.queuePosition !== null;
+  const errored = request.needsYou === 'error' || (!!request.session && ['interrupted', 'error'].includes(request.session.status));
+  const planningFailed = !active && role === 'planner' && request.session?.role === 'planner' && request.session.round === request.round && request.needsYou === 'error';
+  const canRetry = !active && role !== null && questions.length === 0 && errored;
+  const canSkip = canActivate && !request.clarification_skipped && role !== 'planner';
+  const retry = () => run(() => api.retryRequest(pid, request.id), role === 'planner' ? 'Planning restarted' : 'Clarifier restarted');
 
   return (
     <aside class="dock" aria-label={`Request ${request.id}`}>
       <div class="dock-top">
-        <span class={`tag${request.needsYou || request.status === 'proposed' ? ' wait' : ''}`}>
+        <span class={`tag${request.needsYou || request.status === 'proposed' ? ' wait' : request.running ? ' live' : ''}`}>
           {request.id} · {STATUS_LABEL[request.status]}
         </span>
         <div class="grow" />
@@ -483,38 +685,45 @@ export function RequestDetail({
       </div>
       <span class="dock-sub">
         {request.progress.total ? `${request.progress.done} of ${request.progress.total} tasks done` : 'No tasks yet'}
-        {request.confidence !== null ? ` · ${request.confidence}% confidence` : ''}
+        {request.session ? ` · ${request.session.role} · round ${request.session.round + 1}` : ''}
+        {request.queuePosition ? ` · queued #${request.queuePosition}` : ''}
       </span>
       <h2>{request.title}</h2>
+      {request.statusLine && <p>{request.statusLine}</p>}
+      {(request.status === 'clarifying' || request.confidence !== null) && open && <ConfidenceMeter value={request.confidence} threshold={threshold} />}
 
-      {request.status === 'proposed' && proposal && (
-        <div class="section">
-          <h3>Proposal {proposal.id}</h3>
-          <p>{proposal.summary}</p>
-          <div class="actions">
-            <button class="btn primary" onClick={() => onOpenProposal(proposal.id)}>
-              Review {proposal.id}…
-            </button>
-          </div>
-        </div>
-      )}
-      {otherProposals.length > 0 && (
-        <div class="section">
-          <h3>Spec proposals</h3>
-          {otherProposals.map((p) => (
-            <button key={p.id} class="card wait" onClick={() => onOpenProposal(p.id)}>
-              <span class="card-id">
-                {p.id} · {p.originTask ? `from ${p.originTask}` : 'pending'}
-              </span>
-              <span class="card-title">{p.summary}</span>
-            </button>
-          ))}
+      {planningFailed && (
+        <div class="banner" role="alert">
+          Planning failed: the planner ended without submitting a plan.{' '}
+          <button class="btn" disabled={busy} onClick={() => void retry()}>
+            Retry planning
+          </button>
         </div>
       )}
 
       <div class="actions">
+        {request.status === 'intake' && !request.clarification_skipped && (
+          <button class="btn primary" disabled={busy || active} onClick={() => run(() => api.requestEvent(pid, request.id, { type: 'start_clarifying' }), 'Clarifying started')}>
+            Start clarifying
+          </button>
+        )}
+        {canSkip && skipping === null && (
+          <button class="btn" disabled={busy} onClick={() => setSkipping('')}>
+            Skip clarification…
+          </button>
+        )}
+        {request.running && (
+          <button class="btn" disabled={busy} onClick={() => run(() => api.stopRequest(pid, request.id), `${request.id} stopped`)}>
+            Stop
+          </button>
+        )}
+        {canRetry && !planningFailed && (
+          <button class="btn" disabled={busy} onClick={() => void retry()}>
+            {role === 'planner' ? 'Retry planning' : 'Retry'}
+          </button>
+        )}
         {canActivate && (
-          <button class="btn primary" disabled={busy} onClick={() => setAdding(true)}>
+          <button class="btn" disabled={busy} onClick={() => setAdding(true)}>
             Add tasks directly…
           </button>
         )}
@@ -536,7 +745,27 @@ export function RequestDetail({
           </button>
         )}
       </div>
-      {canActivate && <span class="hint">Clarifying and planning with Claude arrive in milestone 5. Until then you can add tasks yourself.</span>}
+
+      {skipping !== null && (
+        <form
+          class="section"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(() => api.requestEvent(pid, request.id, { type: 'skip_clarification', reason: skipping.trim() }), 'Clarification skipped; planning next').then(() => setSkipping(null));
+          }}
+        >
+          <label for="skip-reason">Why can this request skip clarification?</label>
+          <textarea id="skip-reason" value={skipping} onInput={(e) => setSkipping((e.target as HTMLTextAreaElement).value)} />
+          <div class="actions">
+            <button class="btn primary" type="submit" disabled={busy || !skipping.trim()}>
+              Skip and plan
+            </button>
+            <button class="btn" type="button" onClick={() => setSkipping(null)}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
 
       {adding && (
         <AddTaskForm
@@ -552,41 +781,152 @@ export function RequestDetail({
         />
       )}
 
-      {tasks.length > 0 && (
-        <div class="section">
-          <h3>Tasks</h3>
-          {tasks.map((t) => (
-            <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <button class="card" style={{ flex: 1 }} onClick={() => onSelectTask(t.id)}>
-                <span class="card-id">
-                  {t.id} · {STATUS_LABEL[t.status]}
-                </span>
-                <span class="card-title">{t.title}</span>
-              </button>
-              {t.status === 'draft' && drafts.length > 0 && (
-                <button
-                  class="icon-btn"
-                  aria-label={`Delete draft ${t.id}`}
-                  disabled={busy}
-                  onClick={() => run(() => api.deleteTask(pid, t.id), `${t.id} deleted`)}
-                >
-                  🗑
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
+      {questions.length > 0 && <QuestionCards pid={pid} entityId={request.id} questions={questions} running={active} toast={toast} />}
+
+      <div class="tabs" role="tablist">
+        {(['overview', 'conversation'] as const).map((t) => (
+          <button key={t} role="tab" aria-selected={tab === t} class={`tab${tab === t ? ' active' : ''}`} onClick={() => setTab(t)}>
+            {t === 'overview' ? 'Overview' : 'Conversation'}
+            {t === 'conversation' && request.running ? ' •' : ''}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'conversation' && (
+        <Conversation
+          pid={pid}
+          entityId={request.id}
+          liveMessages={liveMessages}
+          reconnect={reconnect}
+          running={request.running}
+          canReply={role !== null}
+          empty={request.status === 'intake' ? 'No conversation yet. Start clarifying to run the clarifier.' : 'No agent conversation for this request.'}
+          retryFor={(m) => {
+            const kind = (m.content as { retry?: string } | null)?.retry;
+            if (m.kind !== 'error' || (kind !== 'request' && kind !== 'planning') || !canRetry) return undefined;
+            return () => void retry();
+          }}
+          send={(text) => api.requestMessage(pid, request.id, text)}
+          toast={toast}
+        />
       )}
 
-      {request.sections
-        .filter((s) => s.content.trim())
-        .map((s) => (
-          <div class="section" key={s.heading}>
-            <h3>{s.heading}</h3>
-            <Markdown text={s.content} />
-          </div>
-        ))}
+      {tab === 'overview' && (
+        <>
+          {request.status === 'proposed' && proposal && (
+            <div class="section">
+              <h3>Proposal {proposal.id}</h3>
+              <p>{proposal.files === 0 ? `No spec changes. ${proposal.summary}` : proposal.summary}</p>
+              <div class="actions">
+                <button class="btn primary" onClick={() => onOpenProposal(proposal.id)}>
+                  Review {proposal.id}…
+                </button>
+              </div>
+            </div>
+          )}
+          {otherProposals.length > 0 && (
+            <div class="section">
+              <h3>Spec proposals</h3>
+              {otherProposals.map((p) => (
+                <button key={p.id} class="card wait" onClick={() => onOpenProposal(p.id)}>
+                  <span class="card-id">
+                    {p.id} · {p.originTask ? `from ${p.originTask}` : 'pending'}
+                  </span>
+                  <span class="card-title">{p.summary}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {tasks.length > 0 && (
+            <div class="section">
+              <h3>{drafts.length === tasks.length ? `Draft tasks (${drafts.length})` : 'Tasks'}</h3>
+              {tasks.map((t) =>
+                editing?.id === t.id ? (
+                  <form
+                    key={t.id}
+                    class="section"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void run(() => api.patchTask(pid, t.id, { title: editing.title, description: editing.description }), `${t.id} saved`).then(() => setEditing(null));
+                    }}
+                  >
+                    <label class="sr-only" for="edit-title">
+                      Title
+                    </label>
+                    <input id="edit-title" value={editing.title} onInput={(e) => setEditing({ ...editing, title: (e.target as HTMLInputElement).value })} />
+                    <label class="sr-only" for="edit-desc">
+                      Description
+                    </label>
+                    <textarea id="edit-desc" value={editing.description} onInput={(e) => setEditing({ ...editing, description: (e.target as HTMLTextAreaElement).value })} />
+                    <div class="actions">
+                      <button class="btn primary" type="submit" disabled={busy || !editing.title.trim()}>
+                        Save
+                      </button>
+                      <button class="btn" type="button" onClick={() => setEditing(null)}>
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <button class="card" style={{ flex: 1 }} onClick={() => onSelectTask(t.id)}>
+                      <span class="card-id">
+                        {t.id} · {STATUS_LABEL[t.status]}
+                        {t.depends_on.length ? ` · after ${t.depends_on.join(', ')}` : ''}
+                      </span>
+                      <span class="card-title">{t.title}</span>
+                    </button>
+                    {t.status === 'draft' && (
+                      <>
+                        <button
+                          class="icon-btn"
+                          aria-label={`Edit draft ${t.id}`}
+                          disabled={busy}
+                          onClick={() => setEditing({ id: t.id, title: t.title, description: section(t.sections, 'Description') })}
+                        >
+                          ✎
+                        </button>
+                        <button class="icon-btn" aria-label={`Delete draft ${t.id}`} disabled={busy} onClick={() => run(() => api.deleteTask(pid, t.id), `${t.id} deleted`)}>
+                          🗑
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ),
+              )}
+            </div>
+          )}
+
+          {request.sections
+            .filter((s) => s.content.trim())
+            .map((s) => (
+              <div class="section" key={s.heading}>
+                <h3>{s.heading}</h3>
+                {s.heading === 'Clarification log' ? <ClarificationLog text={s.content} /> : <Markdown text={s.content} />}
+              </div>
+            ))}
+        </>
+      )}
     </aside>
+  );
+}
+
+/** The Clarification log with a visible boundary before every round and rejection (R5-15). */
+function ClarificationLog({ text }: { text: string }) {
+  const blocks: string[] = [];
+  for (const line of text.split('\n')) {
+    if (/^- (Round \d+|\d{4}-\d{2}-\d{2} — Rejected:)/.test(line) || !blocks.length) blocks.push(line);
+    else blocks[blocks.length - 1] += `\n${line}`;
+  }
+  return (
+    <div class="clarification-log">
+      {blocks.map((b, i) => (
+        <div key={i} class={`log-round${/Rejected:/.test(b.split('\n')[0]!) ? ' rejected' : ''}`}>
+          <Markdown text={b} />
+        </div>
+      ))}
+    </div>
   );
 }
 
