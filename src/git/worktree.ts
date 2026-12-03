@@ -28,8 +28,26 @@ async function gOk(cwd: string, args: string[]): Promise<string> {
 }
 
 const tmpFile = (prefix: string, ext: string) => path.join(os.tmpdir(), `${prefix}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
-const norm = (p: string) => {
-  const r = path.resolve(p).replace(/\\/g, '/');
+/**
+ * Canonical form for comparing worktree paths with `git worktree list` output. Resolves the
+ * nearest existing ancestor with realpath.native so Windows 8.3 short names (C:\Users\CHRIST~1)
+ * and symlinked homes compare equal to the long paths git reports.
+ */
+export const norm = (p: string) => {
+  let abs = path.resolve(p);
+  let rest = '';
+  for (;;) {
+    try {
+      abs = path.join(fs.realpathSync.native(abs), rest);
+      break;
+    } catch {
+      const parent = path.dirname(abs);
+      if (parent === abs) break;
+      rest = rest ? path.join(path.basename(abs), rest) : path.basename(abs);
+      abs = parent;
+    }
+  }
+  const r = abs.replace(/\\/g, '/');
   return process.platform === 'win32' ? r.toLowerCase() : r;
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
