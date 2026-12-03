@@ -3,6 +3,21 @@
 export type AgentRole = 'clarifier' | 'planner' | 'implementer' | 'reviewer';
 export type AgentMode = 'plan' | 'edit';
 
+/**
+ * One Specboard tool exposed to a session (m5-contracts §7, R5-7/R5-9). The runner serves the
+ * toolset as an in-process MCP server named `specboard` (tools appear as `mcp__specboard__<name>`).
+ * `inputSchema` is a Zod raw shape (e.g. `{ text: z.string() }`): that is what the installed SDK's
+ * `tool()` / `createSdkMcpServer()` accept (see docs/design/m4-sdk-notes.md).
+ */
+export interface SpecboardTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handler: (args: any) => Promise<{ text: string; isError?: boolean }>;
+}
+export type SpecboardToolset = SpecboardTool[];
+
 export interface StartSessionOptions {
   role: AgentRole;
   /** worktree (never the user's checkout) */
@@ -16,9 +31,22 @@ export interface StartSessionOptions {
   mode: AgentMode;
   model?: string;
   resumeSessionId?: string;
+  /** undo rewind (R4-8): SDK `resumeSessionAt` */
   resumeAtMessageId?: string;
-  mcp?: { url: string; token: string };
+  /** undo rewind (R4-8): SDK `resumeDropsTurn` (prompt uuid of the turn being discarded) */
+  resumeDropsTurn?: string;
+  /** Specboard tools served in-process as the `specboard` MCP server (M5) */
+  tools?: SpecboardToolset;
   env?: Record<string, string>;
+  /** R4-1: the session's plans directory (SDK settings.plansDirectory); writes allowed there in plan mode */
+  planDir?: string;
+  /** DB message id of the first prompt (its uuid lets the SDK echo delivery) */
+  promptMessageId?: number;
+  /**
+   * Cost already recorded for the resumed Claude session. A resumed SDK process continues the
+   * cumulative `total_cost_usd` from its transcript, so the first per-turn delta subtracts this.
+   */
+  priorCostUsd?: number;
 }
 
 export interface Usage {
@@ -34,16 +62,43 @@ export type AgentEvent =
   | { type: 'tool'; name: string; input: unknown; messageId?: string }
   | { type: 'tool_result'; name: string; ok: boolean; summary?: string }
   | { type: 'plan'; plan: string }
-  | { type: 'user_delivered'; text: string }
-  | { type: 'turn_end'; summary: string; usage: Usage; costUsd: number | null; isError: boolean; lastMessageId?: string }
+  | { type: 'user_delivered'; text: string; messageId?: number }
+  | {
+      type: 'turn_end';
+      summary: string;
+      usage: Usage;
+      costUsd: number | null;
+      isError: boolean;
+      lastMessageId?: string;
+      /** review #1: the SDK runs another queued user turn right away (result.queued_turn_count > 0) */
+      continues?: boolean;
+    }
   | { type: 'rate_limit'; info: unknown }
   | { type: 'error'; message: string }
+  /** the resume target could not be loaded (non-resumable, or a rewind the CLI refused) — §5, R4-8 */
+  | { type: 'resume_failed'; message: string; rewindRejected: boolean }
   | { type: 'exit' };
+
+export interface SendOptions {
+  /** DB message id; the runner maps it to the pushed SDK message uuid (R4-6) */
+  messageId?: number;
+  /**
+   * The orchestrator's D-30 continuation: push now even between a result and the release
+   * (R4-6), starting the next turn of the same session.
+   */
+  continueTurn?: boolean;
+}
 
 export interface AgentSessionHandle {
   readonly events: AsyncIterable<AgentEvent>;
+  /**
+   * true when a 'queued' answer from send() means the runner holds the message and delivers it
+   * itself after the turn; false/absent: 'queued' means not delivered — the orchestrator's D-30
+   * path delivers it at turn end (R4-6).
+   */
+  readonly holdsQueued?: boolean;
   /** Deliver a user message: 'delivered' if it reaches the current turn, 'queued' if it waits. */
-  send(text: string): Promise<'delivered' | 'queued'>;
+  send(text: string, opts?: SendOptions): Promise<'delivered' | 'queued'>;
   setMode(mode: AgentMode): Promise<void>;
   interrupt(): Promise<void>;
   close(): Promise<void>;
@@ -55,6 +110,17 @@ export interface AgentRunner {
 }
 
 export const ZERO_USAGE: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+/** Map a DB message id to a stable SDK message uuid (R4-6). */
+export function messageUuid(id: number): string {
+  return `5b0a2d00-0000-4000-8000-${id.toString(16).padStart(12, '0').slice(-12)}`;
+}
+
+/** Inverse of messageUuid (null for uuids Specboard did not mint). */
+export function messageIdFromUuid(uuid: string): number | null {
+  const m = /^5b0a2d00-0000-4000-8000-([0-9a-f]{12})$/i.exec(uuid);
+  return m ? parseInt(m[1]!, 16) : null;
+}
 
 /** Minimal async queue used by runners to expose `events`. */
 export class EventChannel<T> implements AsyncIterable<T> {

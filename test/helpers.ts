@@ -11,6 +11,7 @@ import { ProjectService as ProjectServiceCtor, type ProjectService } from '../sr
 import { Orchestrator } from '../src/orchestrator/orchestrator.js';
 import { EventChannel, type AgentEvent, type AgentRunner, type AgentSessionHandle, type StartSessionOptions } from '../src/agent/types.js';
 import { initProject } from '../src/init/init.js';
+import { WorktreeManager } from '../src/git/worktree.js';
 import { baseMarker } from '../src/core/spec-files.js';
 import type { SeqEvent } from '../src/server/events.js';
 
@@ -102,7 +103,14 @@ export interface Runtime {
 /** In-process runtime around one project (no HTTP). */
 export function makeRuntime(
   runner: AgentRunner,
-  opts: { root?: string; maxAgents?: number; workdir?: (svc: ProjectService, entityId: string) => Promise<string> } = {},
+  opts: {
+    root?: string;
+    maxAgents?: number;
+    workdir?: (svc: ProjectService, entityId: string) => Promise<string>;
+    /** M4: real git worktrees (needs a git root) */
+    worktrees?: boolean;
+    setupTimeoutS?: number;
+  } = {},
 ): Runtime {
   const home = tmpHome();
   const db = openDb(path.join(home, 'specboard.db'));
@@ -112,7 +120,8 @@ export function makeRuntime(
   const events: SeqEvent[] = [];
   bus.subscribe((e) => events.push(e));
   const registry = new ProjectRegistry(store, bus, { commitDelayMs: 0 });
-  const orch = new Orchestrator({ registry, store, runner, bus, home, workdir: opts.workdir });
+  const worktrees = opts.worktrees ? new WorktreeManager({ store, home, setupTimeoutS: () => opts.setupTimeoutS ?? 60 }) : undefined;
+  const orch = new Orchestrator({ registry, store, runner, bus, home, workdir: opts.workdir, worktrees });
   const root = opts.root ?? makePlainProject();
   const pid = registry.add(root).id;
   const svc = registry.get(pid);
@@ -168,7 +177,7 @@ export class GateRunner implements AgentRunner {
     });
     return {
       events: ch,
-      send: async () => 'delivered',
+        send: async () => 'delivered' as const,
       setMode: async () => undefined,
       interrupt: async () => undefined,
       close: async () => {

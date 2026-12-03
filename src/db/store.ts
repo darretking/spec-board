@@ -31,6 +31,12 @@ export interface SessionRow {
   mcpToken: string | null;
   createdAt: string;
   updatedAt: string;
+  /** R4-8: undo rewind target for the next launch (SDK resumeSessionAt) */
+  resumeAt: string | null;
+  /** R4-8: prompt uuid of the undone turn (SDK resumeDropsTurn) */
+  dropTurnUuid: string | null;
+  /** R4-8: a note prepended to the next prompt (undo via the recap / plain-resume path) */
+  rewindNote: string | null;
 }
 
 export type TurnStatus = 'running' | 'done' | 'error' | 'interrupted' | 'undone';
@@ -51,9 +57,20 @@ export interface TurnRow {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   costUsd: number | null;
+  /** uuid of the user message that opened the turn (R4-8 resumeDropsTurn) */
+  firstUserUuid: string | null;
 }
 
-export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
+export interface WorktreeRow {
+  projectId: string;
+  entityId: string;
+  path: string;
+  branch: string | null;
+  preparedAt: string | null;
+  setupStatus: 'ok' | 'failed' | 'pending';
+}
+
+export type MessageRole ='user' | 'assistant' | 'tool' | 'system';
 export type MessageKind =
   | 'text'
   | 'tool'
@@ -104,7 +121,21 @@ export interface Settings {
   notifications: boolean;
   /** R10: the proposal-accept git commit is killed and rolled back after this many seconds */
   accept_commit_timeout_s: number;
+  /** M4: Claude Code executable (claude.exe / cli.js); null = the SDK's bundled binary */
+  claude_path: string | null;
+  /** M4: model for every role (null = Claude Code's default) */
+  model: string | null;
+  model_clarifier: string | null;
+  model_planner: string | null;
+  model_implementer: string | null;
+  model_reviewer: string | null;
+  /** M4: worktree setup hook timeout */
+  setup_timeout_s: number;
+  /** M4 (§2): read-only commands the reviewer may run (token-exact prefixes) */
+  reviewer_bash_allow: string[];
 }
+
+export const MODEL_ROLE_KEYS = ['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer'] as const;
 
 export function defaultSettings(): Settings {
   return {
@@ -114,6 +145,14 @@ export function defaultSettings(): Settings {
     terminal_command: defaultTerminalArgv(),
     notifications: true,
     accept_commit_timeout_s: 60,
+    claude_path: null,
+    model: null,
+    model_clarifier: null,
+    model_planner: null,
+    model_implementer: null,
+    model_reviewer: null,
+    setup_timeout_s: 600,
+    reviewer_bash_allow: ['npm test', 'npm run test', 'npm run lint', 'pnpm test', 'yarn test', 'pytest', 'cargo test', 'go test'],
   };
 }
 
@@ -143,6 +182,27 @@ export function validateSettingsPatch(patch: Record<string, unknown>): Partial<S
       case 'accept_commit_timeout_s':
         if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 3600) throw new Error('accept_commit_timeout_s must be 1–3600');
         out.accept_commit_timeout_s = v as number;
+        break;
+      case 'claude_path':
+        if (v !== null && (typeof v !== 'string' || /[\r\n\0]/.test(v))) throw new Error('claude_path must be a path or null');
+        out.claude_path = v === null || !(v as string).trim() ? null : (v as string).trim();
+        break;
+      case 'model':
+      case 'model_clarifier':
+      case 'model_planner':
+      case 'model_implementer':
+      case 'model_reviewer':
+        if (v !== null && (typeof v !== 'string' || !/^[A-Za-z0-9._:\[\]@/-]*$/.test(v))) throw new Error(`${k} must be a model name or null`);
+        out[k] = v === null || !(v as string).trim() ? null : (v as string).trim();
+        break;
+      case 'setup_timeout_s':
+        if (!Number.isInteger(v) || (v as number) < 5 || (v as number) > 7200) throw new Error('setup_timeout_s must be 5–7200');
+        out.setup_timeout_s = v as number;
+        break;
+      case 'reviewer_bash_allow':
+        if (!Array.isArray(v) || !v.every((x) => typeof x === 'string' && x.trim() && !/[;|<>`&\r\n]|\$\(/.test(x)))
+          throw new Error('reviewer_bash_allow must be an array of plain commands (no shell operators)');
+        out.reviewer_bash_allow = (v as string[]).map((x) => x.trim());
         break;
       default:
         throw new Error(`unknown setting: ${k}`);
@@ -180,6 +240,9 @@ function toSession(r: Record<string, unknown>): SessionRow {
     mcpToken: (r.mcp_token as string | null) ?? null,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
+    resumeAt: (r.resume_at as string | null) ?? null,
+    dropTurnUuid: (r.drop_turn_uuid as string | null) ?? null,
+    rewindNote: (r.rewind_note as string | null) ?? null,
   };
 }
 function toTurn(r: Record<string, unknown>): TurnRow {
@@ -200,6 +263,7 @@ function toTurn(r: Record<string, unknown>): TurnRow {
     cacheReadTokens: Number(r.cache_read_tokens),
     cacheWriteTokens: Number(r.cache_write_tokens),
     costUsd: r.cost_usd === null || r.cost_usd === undefined ? null : Number(r.cost_usd),
+    firstUserUuid: (r.first_user_uuid as string | null) ?? null,
   };
 }
 function toMessage(r: Record<string, unknown>): MessageView {
@@ -337,10 +401,22 @@ export class Store {
     const qs = statuses.map(() => '?').join(',');
     return this.db.all(`SELECT * FROM sessions WHERE status IN (${qs}) ORDER BY created_at`, ...statuses).map(toSession);
   }
-  updateSession(id: string, patch: Partial<Pick<SessionRow, 'status' | 'claudeSessionId' | 'mode' | 'mcpToken' | 'cwd'>>): void {
+  updateSession(
+    id: string,
+    patch: Partial<Pick<SessionRow, 'status' | 'claudeSessionId' | 'mode' | 'mcpToken' | 'cwd' | 'resumeAt' | 'dropTurnUuid' | 'rewindNote'>>,
+  ): void {
     const cols: string[] = [];
     const vals: unknown[] = [];
-    const map: Record<string, string> = { status: 'status', claudeSessionId: 'claude_session_id', mode: 'mode', mcpToken: 'mcp_token', cwd: 'cwd' };
+    const map: Record<string, string> = {
+      status: 'status',
+      claudeSessionId: 'claude_session_id',
+      mode: 'mode',
+      mcpToken: 'mcp_token',
+      cwd: 'cwd',
+      resumeAt: 'resume_at',
+      dropTurnUuid: 'drop_turn_uuid',
+      rewindNote: 'rewind_note',
+    };
     for (const [k, v] of Object.entries(patch)) {
       cols.push(`${map[k]} = ?`);
       vals.push(v);
@@ -352,15 +428,16 @@ export class Store {
   }
 
   // turns
-  startTurn(sessionId: string, claudeSessionId: string | null, commitBefore: string | null = null): TurnRow {
+  startTurn(sessionId: string, claudeSessionId: string | null, commitBefore: string | null = null, firstUserUuid: string | null = null): TurnRow {
     const idx = (this.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM turns WHERE session_id = ?', sessionId)?.n ?? 0) + 1;
     const { lastInsertRowid } = this.db.run(
-      "INSERT INTO turns (session_id, claude_session_id, idx, status, started_at, commit_before) VALUES (?, ?, ?, 'running', ?, ?)",
+      "INSERT INTO turns (session_id, claude_session_id, idx, status, started_at, commit_before, first_user_uuid) VALUES (?, ?, ?, 'running', ?, ?, ?)",
       sessionId,
       claudeSessionId,
       idx,
       nowIso(),
       commitBefore,
+      firstUserUuid,
     );
     return this.getTurn(lastInsertRowid)!;
   }
@@ -416,6 +493,76 @@ export class Store {
         entityId,
       )
       .map(toTurn);
+  }
+
+  setTurnStatus(id: number, status: TurnStatus): void {
+    this.db.run('UPDATE turns SET status = ? WHERE id = ?', status, id);
+  }
+  /** Cost already recorded for a Claude session (the resumed process continues its total). */
+  priorCostFor(claudeSessionId: string): number {
+    return Number(this.db.get<{ c: number | null }>('SELECT SUM(cost_usd) AS c FROM turns WHERE claude_session_id = ?', claudeSessionId)?.c ?? 0);
+  }
+  turnsForSession(sessionId: string): TurnRow[] {
+    return this.db.all('SELECT * FROM turns WHERE session_id = ? ORDER BY id', sessionId).map(toTurn);
+  }
+
+  // worktrees (R4-10)
+  getWorktree(projectId: string, entityId: string): WorktreeRow | undefined {
+    const r = this.db.get('SELECT * FROM worktrees WHERE project_id = ? AND entity_id = ?', projectId, entityId);
+    return r
+      ? {
+          projectId: r.project_id as string,
+          entityId: r.entity_id as string,
+          path: r.path as string,
+          branch: (r.branch as string | null) ?? null,
+          preparedAt: (r.prepared_at as string | null) ?? null,
+          setupStatus: r.setup_status as WorktreeRow['setupStatus'],
+        }
+      : undefined;
+  }
+  upsertWorktree(w: { projectId: string; entityId: string; path: string; branch: string | null }): void {
+    this.db.run(
+      `INSERT INTO worktrees (project_id, entity_id, path, branch, setup_status) VALUES (?, ?, ?, ?, 'pending')
+       ON CONFLICT(project_id, entity_id) DO UPDATE SET path = excluded.path, branch = excluded.branch`,
+      w.projectId,
+      w.entityId,
+      w.path,
+      w.branch,
+    );
+  }
+  setWorktreeSetup(projectId: string, entityId: string, status: WorktreeRow['setupStatus']): void {
+    this.db.run(
+      'UPDATE worktrees SET setup_status = ?, prepared_at = ? WHERE project_id = ? AND entity_id = ?',
+      status,
+      status === 'ok' ? nowIso() : null,
+      projectId,
+      entityId,
+    );
+  }
+  deleteWorktree(projectId: string, entityId: string): void {
+    this.db.run('DELETE FROM worktrees WHERE project_id = ? AND entity_id = ?', projectId, entityId);
+    this.db.run('DELETE FROM worktree_copies WHERE project_id = ? AND task_id = ?', projectId, entityId);
+  }
+  setWorktreeCopies(projectId: string, taskId: string, paths: string[]): void {
+    this.db.tx(() => {
+      this.db.run('DELETE FROM worktree_copies WHERE project_id = ? AND task_id = ?', projectId, taskId);
+      for (const p of paths) this.db.run('INSERT OR IGNORE INTO worktree_copies (project_id, task_id, path) VALUES (?, ?, ?)', projectId, taskId, p);
+    });
+  }
+  worktreeCopies(projectId: string, taskId: string): string[] {
+    return this.db
+      .all<{ path: string }>('SELECT path FROM worktree_copies WHERE project_id = ? AND task_id = ? ORDER BY path', projectId, taskId)
+      .map((r) => r.path);
+  }
+
+  // rate limits (R4-15; M8 displays the latest)
+  addRateLimit(projectId: string | null, entityId: string | null, info: unknown): void {
+    this.db.run('INSERT INTO rate_limits (project_id, entity_id, info, created_at) VALUES (?, ?, ?, ?)', projectId, entityId, JSON.stringify(info), nowIso());
+    this.db.run('DELETE FROM rate_limits WHERE id NOT IN (SELECT id FROM rate_limits ORDER BY id DESC LIMIT 200)');
+  }
+  latestRateLimit(): { info: unknown; createdAt: string } | null {
+    const r = this.db.get<{ info: string; created_at: string }>('SELECT info, created_at FROM rate_limits ORDER BY id DESC LIMIT 1');
+    return r ? { info: JSON.parse(r.info) as unknown, createdAt: r.created_at } : null;
   }
 
   // messages

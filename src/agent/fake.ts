@@ -6,6 +6,7 @@ import {
   type AgentMode,
   type AgentRunner,
   type AgentSessionHandle,
+  type SendOptions,
   type StartSessionOptions,
 } from './types.js';
 
@@ -17,13 +18,19 @@ export interface FakeTurnContext {
   inputs: string[];
 }
 
+/**
+ * A script step: an event to emit, or `call_tool`, which invokes the matching handler from
+ * `opts.tools` directly and emits `tool` + `tool_result` events with its text (M5).
+ */
+export type FakeStep = AgentEvent | { type: 'call_tool'; name: string; args: unknown };
+
 export interface FakeRunnerOptions {
   stepDelayMs?: number;
   /**
    * Custom script: return the events of one turn (excluding the final turn_end, which the runner
    * adds unless the script includes one). Return a list with an {type:'error'} to simulate failure.
    */
-  script?: (ctx: FakeTurnContext) => AgentEvent[];
+  script?: (ctx: FakeTurnContext) => FakeStep[];
   /** If true, send() during a running turn returns 'queued' and delivers after turn_end. */
   queueMidTurn?: boolean;
 }
@@ -82,10 +89,15 @@ class FakeSession implements AgentSessionHandle {
     const script = this.cfg.script ?? defaultScript;
     const evs = script({ opts: this.opts, mode: this.mode, turn: this.turn, inputs: this.liveInputs });
     let ended = false;
-    for (const e of evs) {
+    for (const step of evs) {
       if (this.closed || this.interrupted) break;
       await sleep(this.cfg.stepDelayMs);
       if (this.closed || this.interrupted) break;
+      if (step.type === 'call_tool') {
+        await this.callTool(step.name, step.args);
+        continue;
+      }
+      const e = step;
       // Messages delivered mid-turn get acknowledged in the stream.
       if (e.type === 'turn_end') ended = true;
       this.events.push(e);
@@ -130,19 +142,40 @@ class FakeSession implements AgentSessionHandle {
     }
   }
 
-  async send(text: string): Promise<'delivered' | 'queued'> {
+  private async callTool(name: string, args: unknown): Promise<void> {
+    const full = `mcp__specboard__${name}`;
+    this.events.push({ type: 'tool', name: full, input: args });
+    const t = this.opts.tools?.find((x) => x.name === name);
+    let res: { text: string; isError?: boolean };
+    if (!t) res = { text: `No such tool: ${name}`, isError: true };
+    else {
+      try {
+        res = await t.handler(args);
+      } catch (e) {
+        res = { text: e instanceof Error ? e.message : String(e), isError: true };
+      }
+    }
+    if (this.closed) return;
+    this.events.push({ type: 'tool_result', name: full, ok: !res.isError, summary: res.text.slice(0, 200) });
+  }
+
+  get holdsQueued(): boolean {
+    return !!this.cfg.queueMidTurn;
+  }
+
+  async send(text: string, opts: SendOptions = {}): Promise<'delivered' | 'queued'> {
     if (this.closed) throw new Error('session closed');
-    if (this.running) {
+    if (this.running && !opts.continueTurn) {
       if (this.cfg.queueMidTurn) {
         this.pendingForNextTurn.push(text);
         return 'queued';
       }
       this.liveInputs.push(text);
-      this.events.push({ type: 'user_delivered', text });
+      this.events.push({ type: 'user_delivered', text, messageId: opts.messageId });
       queueMicrotask(() => this.events.push({ type: 'text', text: `Noted: ${text}` }));
       return 'delivered';
     }
-    this.events.push({ type: 'user_delivered', text });
+    this.events.push({ type: 'user_delivered', text, messageId: opts.messageId });
     void this.runTurn([text]);
     return 'delivered';
   }

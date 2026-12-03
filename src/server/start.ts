@@ -9,6 +9,7 @@ import { EventBus } from '../core/bus.js';
 import { ProjectRegistry } from '../core/registry.js';
 import { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { AgentRunner } from '../agent/types.js';
+import { WorktreeManager } from '../git/worktree.js';
 import { buildApp, VERSION } from './app.js';
 import type { FastifyInstance } from 'fastify';
 
@@ -108,11 +109,14 @@ export class AlreadyRunning extends Error {
 export interface StartOptions {
   home?: string;
   port?: number;
-  runner: AgentRunner;
+  /** the agent runner, or a factory that gets the runtime store and home (ClaudeAgentRunner reads settings) */
+  runner: AgentRunner | ((ctx: { store: Store; home: string }) => AgentRunner);
   commitDelayMs?: number;
   webRoot?: string;
   /** skip the server.json lock (tests that run several servers) */
   noLock?: boolean;
+  /** false: scratch dirs instead of git worktrees (tests) */
+  worktrees?: boolean;
 }
 
 export async function startServer(opts: StartOptions): Promise<RunningServer> {
@@ -130,7 +134,10 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   const store = new Store(db);
   const bus = new EventBus();
   const registry = new ProjectRegistry(store, bus, { commitDelayMs: opts.commitDelayMs });
-  const orchestrator = new Orchestrator({ registry, store, runner: opts.runner, bus, home });
+  // M4: real worktrees for git projects (scratch dirs for non-git projects, as in M2).
+  const worktrees = opts.worktrees === false ? undefined : new WorktreeManager({ store, home, setupTimeoutS: () => store.getSettings().setup_timeout_s });
+  const runner = typeof opts.runner === 'function' ? opts.runner({ store, home }) : opts.runner;
+  const orchestrator = new Orchestrator({ registry, store, runner, bus, home, worktrees });
   const instanceId = randomUUID();
 
   const wanted = opts.port ?? store.getSettings().port;

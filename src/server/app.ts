@@ -251,6 +251,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     }
     const p = svc(req.params.pid);
     const tid = req.params.tid;
+    if (ev.type === 'start') {
+      // R4-9: a subtask starts from its lead's branch, so the lead needs one first.
+      const t = p.getTask(tid).frontmatter;
+      if (t.parent_task && !p.repo.readTask(t.parent_task)?.frontmatter.branch && p.repoState().state !== 'not_repo') {
+        return reply.code(409).send({ error: `${t.parent_task} has no branch yet; start the lead task first.`, code: 'lead_has_no_branch' });
+      }
+    }
     const r = p.taskEvent('user', tid, ev);
     if (!r.ok) return reply.code(409).send({ error: r.reason, code: r.code });
     switch (ev.type) {
@@ -263,10 +270,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         p.clearNeedsYou(tid);
         break;
       case 'confirm_plan':
-        orchestrator.afterConfirmPlan(p.id, tid);
+        await orchestrator.afterConfirmPlan(p.id, tid);
         break;
       case 'revise_plan':
-        orchestrator.afterRevisePlan(p.id, tid, (ev as { feedback: string }).feedback);
+        await orchestrator.afterRevisePlan(p.id, tid, (ev as { feedback: string }).feedback);
         break;
     }
     return { ok: true, task: p.snapshot().tasks.find((t) => t.id === tid) };
@@ -277,6 +284,27 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (typeof text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
     const delivery = await orchestrator.sendMessage(req.params.pid, req.params.tid, text);
     return { delivery };
+  });
+
+  // §6: undo the last finished turn (review only; 409 busy / dirty_worktree / nothing_to_undo)
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/undo-turn', async (req) => {
+    svc(req.params.pid);
+    const r = await orchestrator.undoTurn(req.params.pid, req.params.tid);
+    return { ok: true, ...r };
+  });
+
+  // §3 / R4-10: re-run worktree prep + setup and restart the session
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/retry-setup', async (req) => {
+    svc(req.params.pid);
+    orchestrator.retrySetup(req.params.pid, req.params.tid);
+    return { ok: true };
+  });
+
+  // error card "Restart session"
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/restart', async (req) => {
+    svc(req.params.pid);
+    orchestrator.restartSession(req.params.pid, req.params.tid);
+    return { ok: true };
   });
 
   app.get<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/entities/:eid/messages', async (req) => {

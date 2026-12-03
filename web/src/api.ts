@@ -62,6 +62,10 @@ export const api = {
     call<{ ok: true; task: TaskView }>('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event }),
   sendMessage: (pid: string, tid: string, text: string) =>
     call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/tasks/${tid}/messages`, { text }),
+  undoTurn: (pid: string, tid: string) =>
+    call<{ ok: true; turnId: number; resetTo: string; rewind: 'resume_at' | 'recap' }>('POST', `/api/projects/${pid}/tasks/${tid}/undo-turn`, {}),
+  retrySetup: (pid: string, tid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/retry-setup`, {}),
+  restartSession: (pid: string, tid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/tasks/${tid}/restart`, {}),
   messages: (pid: string, eid: string) => call<MessageView[]>('GET', `/api/projects/${pid}/entities/${eid}/messages`),
   turns: (pid: string, eid: string) => call<TurnRow[]>('GET', `/api/projects/${pid}/entities/${eid}/turns`),
   clearNeedsYou: (pid: string, eid: string, key?: string) => call<{ count: number }>('POST', `/api/projects/${pid}/needs-you/${eid}/clear`, key ? { key } : {}),

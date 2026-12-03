@@ -669,6 +669,46 @@ function SettingsView({ toast }: { toast: (m: string, e?: boolean) => void }) {
         <label class="toggle">
           <input type="checkbox" checked={s.notifications} onChange={(e) => save({ notifications: (e.target as HTMLInputElement).checked })} /> Browser notifications
         </label>
+        <h3>Claude Code</h3>
+        <label class="field">
+          <span>Claude Code executable (empty = the SDK's bundled binary, then claude on PATH)</span>
+          <input
+            class="mono"
+            value={s.claude_path ?? ''}
+            placeholder="bundled"
+            onChange={(e) => save({ claude_path: (e.target as HTMLInputElement).value.trim() || null })}
+          />
+          <span class="hint">On Windows use claude.exe or the CLI's cli.js, not a .cmd shim.</span>
+        </label>
+        <label class="field">
+          <span>Model (empty = Claude Code's default)</span>
+          <input class="mono" value={s.model ?? ''} placeholder="default" onChange={(e) => save({ model: (e.target as HTMLInputElement).value.trim() || null })} />
+        </label>
+        {(['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer'] as const).map((k) => (
+          <label class="field" key={k}>
+            <span>Model for the {k.slice(6)} (empty = the model above)</span>
+            <input class="mono" value={s[k] ?? ''} placeholder="same as above" onChange={(e) => save({ [k]: (e.target as HTMLInputElement).value.trim() || null } as Partial<Settings>)} />
+          </label>
+        ))}
+        <label class="field">
+          <span>Worktree setup timeout (seconds)</span>
+          <input type="number" min={5} max={7200} value={s.setup_timeout_s} onChange={(e) => save({ setup_timeout_s: Number((e.target as HTMLInputElement).value) })} />
+        </label>
+        <label class="field">
+          <span>Commands the reviewer may run (one per line; matched token by token)</span>
+          <textarea
+            class="mono"
+            value={s.reviewer_bash_allow.join('\n')}
+            onChange={(e) =>
+              save({
+                reviewer_bash_allow: (e.target as HTMLTextAreaElement).value
+                  .split('\n')
+                  .map((x) => x.trim())
+                  .filter(Boolean),
+              })
+            }
+          />
+        </label>
         <span class="hint">Plan-first default, review rounds, base branch and board auto-commit live in the project's board/config.yml.</span>
       </div>
     </>

@@ -10,6 +10,8 @@ import { Store } from '../db/store.js';
 import { EventBus } from '../core/bus.js';
 import { ProjectRegistry, isSpecboardRepo } from '../core/registry.js';
 import { FakeAgentRunner } from '../agent/fake.js';
+import { ClaudeAgentRunner, bundledClaudePath, installedClaudePath, resolveClaudeExecutable, sessionEnv } from '../agent/claude.js';
+import { gitBashPath } from '../git/worktree.js';
 import { AlreadyRunning, clearStaleLock, liveServer, portFree, startServer } from '../server/start.js';
 import { openUrl, which } from '../util/spawn.js';
 import { seedDemo } from './seed.js';
@@ -83,10 +85,15 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
         if (opts.open) await openUrl(url).catch(() => undefined);
         return;
       }
-      if (!opts.fake) {
-        err('The Claude Code runner arrives in milestone 4; starting with the fake runner (--fake).');
-      }
-      const runner = new FakeAgentRunner();
+      // M4: the Claude Code runner by default; --fake keeps the scripted stand-in (tests, demos).
+      const runner = opts.fake
+        ? new FakeAgentRunner()
+        : ({ store, home: h }: { store: Store; home: string }) => {
+            const s = store.getSettings();
+            const exe = resolveClaudeExecutable(s.claude_path);
+            if ('error' in exe) err(`Warning: ${exe.error} Agent sessions will fail until this is fixed (see \`specboard doctor\`).`);
+            return new ClaudeAgentRunner({ home: h, settings: () => store.getSettings() });
+          };
       let srv;
       try {
         srv = await startServer({ home, port: opts.port !== undefined ? Number(opts.port) : undefined, runner });
@@ -176,7 +183,8 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
   program
     .command('doctor')
     .description('check git, gh, Claude Code, Node version and port availability')
-    .action(async () => {
+    .option('--probe', 'also run one tiny headless Claude turn (costs a few tokens) to check login')
+    .action(async (opts: { probe?: boolean }) => {
       const results: { name: string; ok: boolean; detail: string }[] = [];
       const check = (name: string, ok: boolean, detail: string) => results.push({ name, ok, detail });
       const ver = (cmd: string, args: string[]) => {
@@ -201,13 +209,49 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
         }
         check('gh', authed, authed ? `${gh}, logged in` : `${gh}, NOT logged in — run \`gh auth login\``);
       }
-      const claude = ver('claude', ['--version']);
-      check('claude', !!claude, claude ?? 'Claude Code CLI not found on PATH');
+      // M4 §8: SDK importable; executable resolved (bundled vs installed, both versions).
+      let sdkOk = true;
+      try {
+        await import('@anthropic-ai/claude-agent-sdk');
+      } catch (e) {
+        sdkOk = false;
+        check('sdk', false, `@anthropic-ai/claude-agent-sdk cannot be imported: ${(e as Error).message}`);
+      }
+      if (sdkOk) check('sdk', true, '@anthropic-ai/claude-agent-sdk importable');
+      const exeVer = (p: string) => {
+        try {
+          const isJs = /\.(c|m)?js$/i.test(p);
+          return String(
+            execFileSync(isJs ? process.execPath : p, isJs ? [p, '--version'] : ['--version'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 30000 }),
+          ).trim().split(/\r?\n/)[0] ?? '';
+        } catch {
+          return null;
+        }
+      };
+      const home = specboardHome();
+      let claudePath: string | null = null;
+      try {
+        const db = openDb(dbPath(home));
+        claudePath = new Store(db).getSettings().claude_path;
+        db.close();
+      } catch {
+        /* defaults */
+      }
+      const resolved = resolveClaudeExecutable(claudePath);
+      const bundled = bundledClaudePath();
+      const installed = installedClaudePath();
+      if ('error' in resolved) check('claude', false, resolved.error);
+      else check('claude', !!exeVer(resolved.path), `using ${resolved.source}: ${resolved.path} (${exeVer(resolved.path) ?? 'does not run'})`);
+      out(`      bundled:   ${bundled ? `${bundled} (${exeVer(bundled) ?? '?'})` : 'none'}`);
+      out(`      installed: ${installed ? `${installed} (${exeVer(installed) ?? '?'})` : 'none on PATH'}`);
       if (process.platform === 'win32') {
-        const bash = ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files (x86)\\Git\\bin\\bash.exe'].find((p) => fs.existsSync(p));
+        const bash = await gitBashPath();
         check('git bash', !!bash, bash ?? 'Git for Windows bash not found (needed for .specboard/setup.sh; setup.ps1 works without it)');
       }
-      const home = specboardHome();
+      if (opts.probe && sdkOk && !('error' in resolved)) {
+        const r = await probeClaude(resolved.path);
+        check('probe', r.ok, r.detail);
+      }
       let writable = true;
       try {
         ensureHome(home);
@@ -255,4 +299,47 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
         out(`Registered as project "${pid}".`);
       });
     });
+}
+
+/** §8 `doctor --probe`: one tiny headless turn (a few tokens) to check login and the binary. */
+async function probeClaude(exe: string): Promise<{ ok: boolean; detail: string }> {
+  const os = await import('node:os');
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-probe-'));
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 90_000);
+  try {
+    const q = query({
+      prompt: 'Reply with the single word OK.',
+      options: {
+        cwd,
+        pathToClaudeCodeExecutable: exe,
+        settingSources: [],
+        tools: [],
+        maxTurns: 1,
+        permissionMode: 'default',
+        env: sessionEnv(),
+        abortController: abort,
+      },
+    });
+    for await (const m of q) {
+      const msg = m as { type: string; error?: string; subtype?: string; is_error?: boolean; result?: string; errors?: string[]; total_cost_usd?: number };
+      if (msg.type === 'assistant' && msg.error) return { ok: false, detail: `assistant error: ${msg.error}` };
+      if (msg.type === 'result') {
+        const bad = msg.subtype !== 'success' || msg.is_error;
+        const text = bad ? (msg.errors?.join('; ') || msg.result || msg.subtype || 'error') : (msg.result ?? '').trim().slice(0, 60);
+        return { ok: !bad, detail: bad ? text : `headless turn ok ("${text}", $${(msg.total_cost_usd ?? 0).toFixed(4)})` };
+      }
+    }
+    return { ok: false, detail: 'no result from Claude Code' };
+  } catch (e) {
+    return { ok: false, detail: (e as Error).message };
+  } finally {
+    clearTimeout(timer);
+    try {
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      /* Windows may still hold a handle; the OS temp cleaner gets it */
+    }
+  }
 }

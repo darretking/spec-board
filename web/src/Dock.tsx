@@ -73,12 +73,16 @@ export function TaskDetail({
       off = true;
     };
   }, [pid, task.id, reconnect]);
+  // turns: usage tab and undone-turn styling (refetched when the task file or the convo changes)
+  const liveForTask = liveMessages.filter((m) => m.entityId === task.id);
   useEffect(() => {
-    if (tab === 'usage') api.turns(pid, task.id).then(setTurns).catch(() => undefined);
-  }, [tab, pid, task.id, task.updated]);
+    api.turns(pid, task.id).then(setTurns).catch(() => undefined);
+  }, [tab, pid, task.id, task.updated, reconnect, liveForTask.length]);
 
   // merge live messages (by id) into history
-  const messages = mergeMessages(history, liveMessages.filter((m) => m.entityId === task.id));
+  const messages = mergeMessages(history, liveForTask);
+  const undone = new Set(turns.filter((t) => t.status === 'undone').map((t) => t.id));
+  const canUndo = task.status === 'review' && !task.running && turns.some((t) => t.status === 'done' && t.commitBefore);
   useEffect(() => endRef.current?.scrollIntoView({ block: 'end' }), [messages.length]);
 
   const ctx = taskContextFor(snap, task);
@@ -140,6 +144,24 @@ export function TaskDetail({
         <button class="btn" disabled title="Open PR arrives in milestone 9">
           Open PR
         </button>
+        {task.status === 'review' && (
+          <button
+            class="btn undo"
+            disabled={busy || !canUndo}
+            title={canUndo ? 'Reset the worktree to before the last turn' : 'No finished turn to undo'}
+            onClick={() => {
+              if (confirm(UNDO_WARNING)) void run(() => api.undoTurn(pid, task.id), 'Last turn undone');
+            }}
+          >
+            Undo turn
+          </button>
+        )}
+        <button class="btn" disabled title="Open in editor arrives in milestone 9">
+          Open in editor
+        </button>
+        <button class="btn" disabled title="Open in terminal arrives in milestone 9">
+          Open in terminal
+        </button>
         {allowed.has('abandon') && (
           <button
             class="btn danger"
@@ -166,9 +188,20 @@ export function TaskDetail({
         <>
           <div class="convo" aria-live="polite">
             {messages.length === 0 && <div class="placeholder">No conversation yet. Start the task to run its agent.</div>}
-            {messages.map((m) => (
-              <Message key={m.id} m={m} />
-            ))}
+            {groupSetupLogs(messages).map((g) =>
+              Array.isArray(g) ? (
+                <SetupLog key={`setup-${g[0]!.id}`} items={g} />
+              ) : (
+                <Message
+                  key={g.id}
+                  m={g}
+                  undone={g.turnId !== null && undone.has(g.turnId)}
+                  onRetry={retryAction(g, task.status, (kind) =>
+                    run(() => (kind === 'setup' ? api.retrySetup(pid, task.id) : api.restartSession(pid, task.id)), kind === 'setup' ? 'Setup restarted' : 'Session restarted'),
+                  )}
+                />
+              ),
+            )}
             <div ref={endRef} />
           </div>
           {canReply && (
@@ -295,34 +328,79 @@ function mergeMessages(a: MessageView[], b: MessageView[]): MessageView[] {
   return [...m.values()].sort((x, y) => x.id - y.id);
 }
 
-function Message({ m }: { m: MessageView }) {
-  const c = (m.content ?? {}) as { text?: string; name?: string; input?: Record<string, unknown>; ok?: boolean; summary?: string | null };
+export const UNDO_WARNING =
+  'Undo the last turn? The worktree is reset to before that turn and the agent continues from the end of the previous turn.\n\n' +
+  'Anything the agent did outside its worktree (installed packages, files elsewhere, network calls) is not undone. ' +
+  'Specboard side effects (proposals, todos, plan text, status) are not undone either.';
+
+/** Consecutive setup_log messages form one collapsed block (§7). */
+export function groupSetupLogs(ms: MessageView[]): (MessageView | MessageView[])[] {
+  const out: (MessageView | MessageView[])[] = [];
+  for (const m of ms) {
+    const last = out[out.length - 1];
+    if (m.kind === 'setup_log') {
+      if (Array.isArray(last)) last.push(m);
+      else out.push([m]);
+    } else out.push(m);
+  }
+  return out;
+}
+
+function retryAction(m: MessageView, status: string, fn: (kind: 'setup' | 'session') => void): (() => void) | undefined {
+  const retry = (m.content as { retry?: string } | null)?.retry;
+  if (m.kind !== 'error' || (retry !== 'setup' && retry !== 'session')) return undefined;
+  if (!['planning', 'in_progress', 'ai_review_plan', 'ai_review_changes'].includes(status)) return undefined;
+  return () => fn(retry);
+}
+
+function SetupLog({ items }: { items: MessageView[] }) {
+  const lines = items.flatMap((m) => String((m.content as { text?: string } | null)?.text ?? '').split('\n'));
+  return (
+    <details class="msg setup-log">
+      <summary>Setup output ({lines.length} line{lines.length === 1 ? '' : 's'})</summary>
+      <pre class="mono">{lines.join('\n')}</pre>
+    </details>
+  );
+}
+
+function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: boolean; onRetry?: () => void }) {
+  const c = (m.content ?? {}) as { text?: string; name?: string; input?: Record<string, unknown>; ok?: boolean; summary?: string | null; retry?: string; warning?: boolean };
   const time = new Date(m.createdAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const dim = undone ? ' undone' : '';
+  const chip = undone ? <span class="chip undone">undone</span> : null;
   if (m.kind === 'tool') {
     const target = c.input ? String(c.input.file_path ?? c.input.path ?? c.input.command ?? c.input.pattern ?? '') : '';
     return (
-      <div class="msg tool">
-        → {c.name} {target}
+      <div class={`msg tool${dim}`}>
+        → {c.name} {target} {chip}
       </div>
     );
   }
   if (m.kind === 'tool_result')
     return (
-      <div class="msg tool">
+      <div class={`msg tool${dim}`}>
         {c.ok ? '✓' : '✗'} {c.name}
-        {c.summary ? ` — ${c.summary}` : ''}
+        {c.summary ? ` — ${c.summary}` : ''} {chip}
       </div>
     );
-  if (m.kind === 'status') return <div class="msg status">{c.text}</div>;
+  if (m.kind === 'status') return <div class={`msg status${c.warning ? ' warn' : ''}${dim}`}>{c.text}</div>;
   const cls = m.kind === 'error' ? 'error' : m.kind === 'plan' ? 'plan' : m.role === 'user' ? 'user' : '';
   return (
-    <div class={`msg ${cls}`}>
+    <div class={`msg ${cls}${dim}`}>
       <div class="msg-meta">
         <span>{m.role === 'user' ? 'You' : m.kind === 'plan' ? 'Plan' : m.role === 'system' ? 'Specboard' : 'Claude'}</span>
         <span>{time}</span>
         {m.delivery && <span class={`chip ${m.delivery}`}>{m.delivery}</span>}
+        {chip}
       </div>
       {m.kind === 'plan' ? <Markdown text={c.text ?? ''} /> : <div style={{ whiteSpace: 'pre-wrap' }}>{c.text}</div>}
+      {onRetry && (
+        <div class="actions">
+          <button class="btn" onClick={onRetry}>
+            {c.retry === 'setup' ? 'Retry setup' : 'Restart session'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

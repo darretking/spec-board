@@ -127,6 +127,35 @@ const MIGRATIONS: string[] = [
     created_at TEXT NOT NULL
   );
   `,
+  // 3: M4 worktrees (R4-10), prep copies (D-35), undo rewind (R4-8), rate limits (R4-15)
+  `
+  CREATE TABLE worktrees (
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    branch TEXT,
+    prepared_at TEXT,
+    setup_status TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (project_id, entity_id)
+  );
+  CREATE TABLE worktree_copies (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_id, path)
+  );
+  ALTER TABLE sessions ADD COLUMN resume_at TEXT;
+  ALTER TABLE sessions ADD COLUMN drop_turn_uuid TEXT;
+  ALTER TABLE sessions ADD COLUMN rewind_note TEXT;
+  ALTER TABLE turns ADD COLUMN first_user_uuid TEXT;
+  CREATE TABLE rate_limits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    entity_id TEXT,
+    info TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  `,
 ];
 
 export type Row = Record<string, unknown>;

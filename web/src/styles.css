@@ -268,3 +268,13 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.5; }
   .spec-layout { grid-template-columns: 1fr; }
   .spec-tree { position: static; max-height: none; }
 }
+
+/* M4: undo, setup log, retry */
+.btn.undo { color: var(--burgundy); border-color: var(--burgundy); background: var(--white); font-weight: 600; }
+.btn.undo:hover:not(:disabled) { background: var(--del-bg); }
+.msg.undone { opacity: 0.5; }
+.chip.undone { border-color: var(--burgundy); color: var(--burgundy); }
+.msg.status.warn { color: var(--burgundy); }
+.msg.setup-log { padding: 6px 10px; }
+.msg.setup-log summary { cursor: pointer; color: var(--grey); font-size: 12px; min-height: 24px; }
+.msg.setup-log pre { margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
