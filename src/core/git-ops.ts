@@ -39,10 +39,16 @@ export interface ChangesView {
   branch: string | null;
   head: string | null;
   mergeBase: string | null;
-  /** 'worktree' (computed in the task worktree) | 'branch' (worktree gone) | 'none' (no branch yet) */
-  source: 'worktree' | 'branch' | 'none';
+  /**
+   * 'worktree' (computed in the task worktree) | 'branch' (worktree gone) | 'none' (no branch yet) |
+   * 'merged' (R13-10: the branch is not in this checkout; the diff of the commit carrying the
+   * Specboard-Task trailer on the target) | 'missing' (branch not in this checkout, no merge found)
+   */
+  source: 'worktree' | 'branch' | 'none' | 'merged' | 'missing';
   worktree: boolean;
   files: FileChange[];
+  /** source 'merged': the merge commit shown */
+  mergedCommit?: string;
 }
 
 export interface DirtyPath {
@@ -176,6 +182,16 @@ export class TaskGitOps {
     if (!branch) return empty;
     const head = await this.tip(c.top, `refs/heads/${branch}`);
     const targetSha = await this.tip(c.top, c.target);
+    if (!head && targetSha && (c.fm.status === 'done' || c.fm.status === 'abandoned')) {
+      // R13-10: the branch is gone (deleted, or an imported board): show the merge commit instead
+      const log = await g(c.top, ['log', '-n', '1', '--format=%H', '-E', `--grep=^${TASK_TRAILER}: ${tid}$`, targetSha]);
+      const sha = log.code === 0 ? log.stdout.trim() : '';
+      if (!/^[0-9a-f]{40,64}$/.test(sha)) return { ...empty, source: 'missing' };
+      const parent = await this.tip(c.top, `${sha}^1`);
+      if (!parent) return { ...empty, source: 'missing' };
+      const files = await diffFiles(c.top, parent, sha);
+      return { ...empty, head: sha, mergeBase: parent, source: 'merged', mergedCommit: sha, files: toView(files, c.prefix, opts.expand ?? []) };
+    }
     if (!head || !targetSha) return empty;
     const mb = await this.mergeBase(c.top, targetSha, head);
     if (!mb) return { ...empty, head };
@@ -743,6 +759,11 @@ export class TaskGitOps {
     }, this.o.pollMs ?? 60_000);
     this.timer.unref?.();
     if (this.o.store.prs({ states: ['open', 'merged_pending'] }).length) void this.pollPrs().catch(() => undefined);
+  }
+
+  /** R13-7: wait for a PR poll in flight (the removed project's PR rows are deleted afterwards). */
+  async quiesce(): Promise<void> {
+    await this.polling?.catch(() => undefined);
   }
 
   stopPoller(): void {

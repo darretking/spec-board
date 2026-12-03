@@ -209,7 +209,11 @@ export function ProposalDock({
       </div>
 
       {detail.diffUnavailable ? (
-        <div class="placeholder">Diff unavailable (no base recorded).</div>
+        <div class="placeholder">
+          {detail.frontmatter.base_commit
+            ? 'Diff unavailable: the commit this proposal was written against is not in this repository.'
+            : 'Diff unavailable (no base recorded).'}
+        </div>
       ) : (
         file && <DiffBox file={file} />
       )}

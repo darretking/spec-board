@@ -17,6 +17,11 @@ code,kbd,pre{font-family:var(--mono);font-size:.88em}
 code{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:1px 5px}
 pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;line-height:1.5}
 pre code{border:0;padding:0;background:none}
+.term{background:#100C08;color:#E9E4DE;border-color:#100C08;white-space:pre-wrap;word-break:break-word}
+.term code{color:inherit}
+.term .u{color:#FFB35C}
+.term .t{color:#8FD3A8}
+.term .c{color:#ABA39B}
 kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:1px 6px;background:var(--card)}
 .layout{display:grid;grid-template-columns:260px minmax(0,1fr);max-width:1240px;margin:0 auto}
 nav.toc{position:sticky;top:0;height:100vh;overflow-y:auto;padding:28px 18px;border-right:1px solid var(--line)}
@@ -70,6 +75,8 @@ tr:last-child td{border-bottom:0}
     <li class="grp">Start</li>
     <li><a href="#what">What Specboard is</a></li>
     <li><a href="#install">Install &amp; first run</a></li>
+    <li><a href="#demo">Try the demo project</a></li>
+    <li><a href="#remove-project">Removing a project</a></li>
     <li><a href="#existing">Use an existing repo</a></li>
     <li><a href="#walkthrough">A complete walkthrough</a></li>
     <li class="grp">The board</li>
@@ -85,7 +92,7 @@ tr:last-child td{border-bottom:0}
     <li><a href="#spec">The spec</a></li>
     <li><a href="#auto">Queue, Auto &amp; schedules</a></li>
     <li><a href="#usage">Usage &amp; plan limits</a></li>
-    <li><a href="#terminal">From your terminal</a></li>
+    <li><a href="#terminal">Claude Code terminal + board</a></li>
     <li><a href="#settings">Settings &amp; config</a></li>
     <li><a href="#files">Files &amp; context</a></li>
     <li><a href="#safety">Safety model</a></li>
@@ -132,13 +139,34 @@ npm link              # puts "specboard" on your PATH
 specboard doctor      # checks node, git, gh, Claude Code, the port and the runtime folder</code></pre>
 <p><code>specboard doctor --probe</code> also runs one tiny real Claude Code turn to prove your login works (it costs a few cents).</p>
 <h3>First run</h3>
+<p>The quickest way to see how Specboard works is the demo project: run <code>specboard start</code> and click <strong>Try the demo project</strong> on the welcome screen (or run <code>specboard demo</code>). See <a href="#demo">Try the demo project</a>. To use Specboard on your own repository:</p>
 <pre><code>cd path\to\your-project      # any git repository
 specboard init               # adds board/ and spec/ — never overwrites anything
 git add board spec
 git commit -m "Add Specboard"
 specboard start              # starts the server and opens the board</code></pre>
 <p>Only one Specboard server runs at a time. Running <code>specboard start</code> again just opens the running one (and registers the current folder if it is a Specboard project). Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>.</p>
-<div class="note"><p><strong>Try it without spending anything:</strong> <code>specboard demo-seed C:\temp\dream</code> creates a sample "Dream App" with requests, tasks and a pending proposal. <code>specboard start --fake</code> runs the board with a simulated agent instead of Claude.</p></div>
+<div class="note"><p><strong>Try it without spending anything:</strong> <code>specboard demo-seed C:\temp\dream</code> creates an older sample board with requests in every state. <code>specboard start --fake</code> runs the board with a simulated agent instead of Claude.</p></div>
+</section>
+
+<section id="demo">
+<h2>Try the demo project</h2>
+<p>The demo is "Dream App", a small Node.js app whose board shows one request after the whole flow: <strong>REQ-001 Add user login</strong> was clarified, planned (proposal PROP-001 accepted, with decision ADR-002), TASK-001 and TASK-002 are done and merged, and TASK-003 is planned and ready to start.</p>
+<ul>
+  <li><strong>Install it</strong> with <strong>Try the demo project</strong> on the welcome screen or in the project menu (hidden while a demo is installed), or with <code>specboard demo [folder]</code>. The default folder is <code>specboard-demo</code> in your home folder; an existing folder is never reused (<code>-2</code>, <code>-3</code>… instead).</li>
+  <li><strong>No download.</strong> The demo ships inside Specboard as a pinned git bundle; installing it copies that file and checks its fingerprint and commit. Specboard makes no network call for it.</li>
+  <li><strong>Nothing starts by itself.</strong> Auto stays off. Start TASK-003 to watch an agent work, or file your own request.</li>
+  <li>The demo's existing request and tasks were imported, so their Conversation, Review and Usage tabs say so; their branches aren't in your copy ("Branch not in this checkout"), and PROP-001's diff is unavailable.</li>
+</ul>
+</section>
+
+<section id="remove-project">
+<h2>Removing a project</h2>
+<p><strong>Settings → Remove this project</strong> (or the project menu) asks first and lists what happens. The project's running and queued sessions are stopped and its runtime history (conversations, usage, reviews) is deleted from Specboard.</p>
+<ul>
+  <li><strong>Your own projects</strong> are only unregistered. The folder, its worktrees and its branches stay on disk — Specboard never deletes your repository. Use Settings → Clean up first if you want the worktrees gone.</li>
+  <li><strong>The demo:</strong> its worktrees and <code>specboard/*</code> branches are deleted, and <strong>Also delete the folder</strong> is offered. It is ticked only when the folder is exactly the one Specboard created and holds nothing of yours (no uncommitted files, no branches or commits of your own). Otherwise the reasons are listed and deleting the folder needs a second confirmation; a folder that is a link or isn't Specboard's can't be deleted from here.</li>
+</ul>
 </section>
 
 <section id="existing">
@@ -316,13 +344,126 @@ specboard start              # starts the server and opens the board</code></pre
 </section>
 
 <section id="terminal">
-<h2>From your terminal</h2>
-<h3>Use Specboard from Claude Code</h3>
-<p>Settings → <strong>Use from your terminal</strong> creates a token for a project and shows a ready-made command like:</p>
-<pre><code>claude mcp add --transport http --scope local specboard http://127.0.0.1:4317/mcp --header "Authorization: Bearer &lt;token&gt;"</code></pre>
-<p>Run it in the project folder. Claude Code in that terminal can then file requests and tasks on the board, list them, wait for them and message them. The command contains the token, so it ends up in your shell history; revoke tokens in Settings.</p>
-<h3>Sessions outside the board</h3>
-<p>Claude Code sessions you run yourself in a registered project appear in an <strong>Outside the board</strong> row, with what they're doing and their token usage. <strong>Continue</strong> lets you talk to such a session from the board, read-only. <strong>Continue as task</strong> forks it into a new task with its own worktree, where it can make changes — your original session is left untouched.</p>
+<h2>Using Claude Code in your terminal with the board</h2>
+<p>You don't have to leave your terminal to use Specboard. Connect the Claude Code you already run in a terminal to the board once, and you can file work, check what needs you, hand off a task and wait for it, or steer a running agent — just by asking Claude in plain language. The board and the terminal stay in sync: anything you file from the terminal appears on the board immediately.</p>
+
+<h3>Connect a terminal to the board (once per project)</h3>
+<ol class="steps">
+  <li>Start Specboard (<code>specboard start</code>) and open <strong>Settings → Use from your terminal</strong>.</li>
+  <li>Pick the project, give the token a label (for example <em>laptop terminal</em>) and click <strong>Create token</strong>. Specboard shows a ready-made command once:
+<pre><code>claude mcp add --transport http --scope local specboard http://127.0.0.1:4317/mcp --header "Authorization: Bearer &lt;token&gt;"</code></pre></li>
+  <li>Open a terminal <strong>in that project's folder</strong> and paste the command. <code>--scope local</code> means the connection only applies to Claude Code sessions started in this folder.</li>
+  <li>Check it: run <code>claude mcp list</code> — <code>specboard</code> should show as connected. Then start <code>claude</code> as usual.</li>
+</ol>
+<div class="note warn"><p>The command contains the token, so it ends up in your shell history. Each token works for one project only and can be revoked any time in Settings. Specboard must be running for the terminal tools to work.</p></div>
+
+<h3>What Claude in your terminal can do</h3>
+<table>
+<tr><th>Tool</th><th>What it does</th></tr>
+<tr><td><code>list_projects</code></td><td>Shows the project this token is connected to.</td></tr>
+<tr><td><code>create_request</code></td><td>Files a new request on the board. It waits in <strong>Intake</strong> until you start clarifying it on the board.</td></tr>
+<tr><td><code>create_todo</code></td><td>Files follow-up work. Without a parent it becomes a new request; under an active request it becomes a task that <strong>always plans first</strong> and waits for your OK.</td></tr>
+<tr><td><code>list_todos</code></td><td>Lists the board's requests and tasks, optionally by status or request.</td></tr>
+<tr><td><code>get_todo</code></td><td>Reads one request or task — its description, plan, status and completion summary.</td></tr>
+<tr><td><code>wait_todo</code></td><td>Waits for something you filed from this terminal to finish, then returns its summary.</td></tr>
+<tr><td><code>message_todo</code></td><td>Sends a message to something you filed from this terminal — a running task gets it at its next step; a finished one starts another turn.</td></tr>
+</table>
+<p>You never call these by name — just ask Claude, and it picks the right tool. The examples below show typical conversations (your words, then what happens).</p>
+
+<h3>Example 1 — Capture an idea without breaking your flow</h3>
+<p>You're in the middle of something else and notice a gap:</p>
+<pre class="term"><code><span class="u">&gt; While I'm in here — put "rate-limit the login endpoint: max 5 failed attempts per minute per email" on the Specboard board as a new request.</span>
+
+<span class="t">● specboard · create_request</span>
+  Filed REQ-002 "Rate-limit the login endpoint" in Intake.
+
+Done — REQ-002 is on the board in Intake. Start clarifying it there when you're ready.</code></pre>
+<p><strong>On the board:</strong> REQ-002 appears in the Intake column. When you're ready, open it and click <strong>Start clarifying</strong>; the clarifier asks you its questions on the board as usual.</p>
+
+<h3>Example 2 — "What needs me?" from the terminal</h3>
+<pre class="term"><code><span class="u">&gt; What's on the Specboard board right now? Anything waiting for me?</span>
+
+<span class="t">● specboard · list_todos</span>
+
+REQ-001 Add user login — active
+  TASK-001 Auth core — done
+  TASK-002 Login, logout and /me endpoints — done
+  TASK-003 Tests for auth and login endpoints — awaiting plan confirmation  ← needs you
+REQ-002 Rate-limit the login endpoint — intake
+
+TASK-003 has a plan waiting for your confirmation — open it on the board (or press J there).</code></pre>
+<p>Decisions — confirming plans, accepting proposals, merging — always happen on the board. The terminal tells you what's waiting; the board is where you approve it.</p>
+
+<h3>Example 3 — Hand off a small task and wait for the result</h3>
+<p>You're debugging and want an agent to take a side job while you carry on:</p>
+<pre class="term"><code><span class="u">&gt; Add a task under REQ-001: "Return 400 instead of 500 when the login body isn't valid JSON". Then wait for it to finish and tell me what it did.</span>
+
+<span class="t">● specboard · create_todo</span>   parent: REQ-001
+  Filed TASK-004 (plans first — confirm its plan on the board).
+<span class="t">● specboard · wait_todo</span>     TASK-004
+  Still running: awaiting plan confirmation …
+
+   (you confirm the plan on the board; the agent implements and an AI reviewer checks it)
+
+<span class="t">● specboard · wait_todo</span>     TASK-004
+  TASK-004 is ready for review. Summary: invalid JSON bodies on POST /login now get
+  400 {"error":"invalid request"}; added 2 tests; all 12 tests pass.
+  Branch: specboard/TASK-004-return-400-for-invalid-json
+
+The agent finished: login now answers 400 for invalid JSON, with two new tests. It's in Review on the board — merge it there when you're happy.</code></pre>
+<p>Tasks filed from a terminal always plan first, so nothing changes in your code until you've confirmed the plan on the board — even if <strong>Auto</strong> picked the task up.</p>
+
+<h3>Example 4 — Steer a running task</h3>
+<pre class="term"><code><span class="u">&gt; Tell TASK-004 to also cover an empty request body, not just malformed JSON.</span>
+
+<span class="t">● specboard · message_todo</span>  TASK-004
+  Delivered to the running agent.
+
+Sent — the agent working on TASK-004 will pick that up at its next step.</code></pre>
+<p>The message also appears in the task's <strong>Conversation</strong> tab on the board, marked <em>delivered</em> (or <em>queued</em> if the agent was between turns).</p>
+
+<h3>Example 5 — Read a plan or a result</h3>
+<pre class="term"><code><span class="u">&gt; Show me TASK-003's plan in short.</span>
+
+<span class="t">● specboard · get_todo</span>      TASK-003
+
+TASK-003 plans to add node:test cases for: hashing and verification, seeded users,
+session expiry, POST /login (200/400/401), POST /logout, and GET /me (200/401), with
+a real http.createServer round-trip for the cookie flags. No source changes.</code></pre>
+
+<h3>Example 6 — A typical day, terminal and board together</h3>
+<div class="flow"><span>Terminal: file 2 requests while coding</span><i>→</i><span>Board: answer the clarifier, accept the plans</span><i>→</i><span>Auto starts tasks · you confirm plans with J</span><i>→</i><span>Terminal: "anything waiting for me?"</span><i>→</i><span>Board: review &amp; merge</span></div>
+<p>The terminal is fastest for <em>capturing</em> work and <em>checking on</em> it; the board is where you <em>decide</em>.</p>
+
+<h3>Your own Claude Code sessions on the board</h3>
+<p>Claude Code sessions you run yourself in a registered project's folder (connected or not) appear in an <strong>Outside the board</strong> row: what each is doing and its token usage.</p>
+<ul>
+  <li><strong>Continue</strong> — talk to that session from the board, read-only (it can read and answer, not change files). Useful to ask "what did you change and why?" later.</li>
+  <li><strong>Continue as task</strong> — turns the session into a board task: Specboard forks the conversation into a new task with its own worktree, where it can keep working with plans, reviews, Merge and PRs. Your original terminal session is left untouched.</li>
+</ul>
+<pre class="term"><code><span class="c"># In your terminal you explored a refactor with Claude, then closed it.
+# On the board: Outside the board → that session → Continue as task → pick REQ-003.
+# The task starts in its own worktree with the full conversation so far.</span></code></pre>
+
+<h3>Without Claude: the <code>specboard</code> command</h3>
+<p>For scripts or a quick note, the CLI talks to the same board:</p>
+<pre class="term"><code><span class="u">PS&gt; specboard request "Add a GET /version endpoint"</span>
+REQ-003 Add a GET /version endpoint
+
+<span class="u">PS&gt; specboard list</span>
+REQ-001  active      Add user login
+  TASK-003  planned                Tests for auth and login endpoints
+REQ-003  intake      Add a GET /version endpoint
+
+<span class="u">PS&gt; specboard list --json | ConvertFrom-Json | Select-Object -Expand tasks | Where-Object status -eq review</span></code></pre>
+
+<h3>Limits and safety</h3>
+<ul>
+  <li>A terminal token can only see its own project, and can only <code>wait_todo</code> / <code>message_todo</code> on items it created.</li>
+  <li>It can't confirm plans, accept proposals, merge, or change settings — those stay on the board, with you.</li>
+  <li>Rate limits per token: 30 calls a minute, 10 new requests/todos an hour.</li>
+  <li>Requests from the terminal wait in Intake (no automatic clarifying), and tasks from the terminal always plan first.</li>
+</ul>
 </section>
 
 <section id="settings">
@@ -382,7 +523,7 @@ spec/_proposals/PROP-001-&lt;slug&gt;.md   proposals
 <section id="safety">
 <h2>Safety model</h2>
 <ul>
-  <li><strong>Local only.</strong> The server listens on <code>127.0.0.1</code>, protected by a random token, with strict browser security headers. Specboard makes no network calls of its own besides Claude Code's and <code>gh</code>'s.</li>
+  <li><strong>Local only.</strong> The server listens on <code>127.0.0.1</code>, protected by a random token, with strict browser security headers. Specboard makes no network calls of its own besides Claude Code's and <code>gh</code>'s (the demo project is bundled, not downloaded).</li>
   <li><strong>Agents never touch your checkout.</strong> Each works in its own worktree. Clarifier, planner and reviewers are read-only.</li>
   <li><strong>A tool policy</strong> blocks writes outside the worktree, edits to <code>spec/</code>, <code>board/</code>, <code>.git</code>, <code>.claude</code> and similar, git commands that move branches, and reads of Specboard's own secrets.</li>
   <li><strong>You make the decisions.</strong> Agents can't confirm their own plans, accept proposals, or merge into your base branch.</li>
@@ -402,7 +543,8 @@ spec/_proposals/PROP-001-&lt;slug&gt;.md   proposals
 <tr><td><code>specboard list [--json]</code></td><td>Print the board.</td></tr>
 <tr><td><code>specboard validate [dir]</code></td><td>Check the board and spec files; prints <code>path: severity: message</code>.</td></tr>
 <tr><td><code>specboard doctor [--probe]</code></td><td>Check git, gh, Claude Code, Node, the port and the runtime folder.</td></tr>
-<tr><td><code>specboard demo-seed &lt;dir&gt;</code></td><td>Create the sample Dream App project.</td></tr>
+<tr><td><code>specboard demo [dir]</code></td><td>Install the demo project (from the copy bundled with Specboard).</td></tr>
+<tr><td><code>specboard demo-seed &lt;dir&gt;</code></td><td>Create the older sample board (requests in every state).</td></tr>
 </table>
 </section>
 

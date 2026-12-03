@@ -97,7 +97,7 @@ export class Orchestrator {
   /** set by shutdown(): no new launches */
   private closed = false;
   /** launches in flight (shutdown waits for them) */
-  private launching = new Set<Promise<void>>();
+  private launching = new Map<Promise<void>, string>(); // launch → project id (R13-7: per-project quiesce)
   /** R9-3: per-task operation lock shared with the git actions (merge, revert, PR, undo, start, reply) */
   readonly ops = new OpLocks(() => queueMicrotask(() => void this.pump()));
 
@@ -109,6 +109,7 @@ export class Orchestrator {
       maxAgents: () => this.maxAgents(),
       stopEntity: (p, e) => void this.stop(p, e),
       stopProject: (p) => this.stopProject(p),
+      releaseProject: (p) => this.releaseProject(p),
       onBackOnBase: () => void this.pump(),
       onRequestEvent: (p, r, e, a) => this.onRequestEvent(p, r, e, a),
       onTaskEvent: (p, t, e, a, res) => this.onTaskEvent(p, t, e, a, res),
@@ -204,6 +205,7 @@ export class Orchestrator {
    * settles (hooks.onBackOnBase); launching meanwhile would fail with busy, requeue and spin.
    */
   private launchable(projectId: string): boolean {
+    if (this.removing.has(projectId)) return false; // R13-7: being removed — never launch
     try {
       const svc = this.o.registry.get(projectId);
       if (svc.busy) return false;
@@ -256,7 +258,7 @@ export class Orchestrator {
             }
             void this.pump();
           });
-        this.launching.add(run);
+        this.launching.set(run, next.projectId);
       }
     } catch (e) {
       process.stderr.write(`specboard: queue pump failed: ${e instanceof Error ? e.message : String(e)}\n`);
@@ -1243,11 +1245,44 @@ export class Orchestrator {
     }
   }
 
-  /** Stop everything of a project (it is being unregistered). */
-  stopProject(projectId: string): void {
+  /** projects being removed (R13-7): nothing of theirs is launched or picked up */
+  private removing = new Set<string>();
+
+  /**
+   * Stop everything of a project (it is being unregistered). R13-7: resolves only when launches
+   * in flight have settled and every live session was interrupted, closed and its interrupted
+   * turn committed. The project stays blocked until `releaseProject` (after its rows are gone).
+   */
+  async stopProject(projectId: string): Promise<void> {
+    this.removing.add(projectId);
     this.o.store.dequeueProject(projectId);
     for (const k of this.starting) if (k.startsWith(projectId + '\u0000')) this.cancelled.add(k);
-    for (const l of [...this.live.values()]) if (l.projectId === projectId) void this.interruptLive(projectId, l.entityId).catch(() => undefined);
+    // This project's launches in flight finish first (a cancelled launch closes its own session).
+    // A launch blocked in a worktree setup script only sees its cancel flag after setup ends, so
+    // the project's setup processes are killed first — and again while we wait, in case a launch
+    // was still copying files and starts its script later. Other projects' launches are not awaited.
+    const launches = [...this.launching].filter(([, p]) => p === projectId).map(([run]) => run);
+    let settled = false;
+    const all = Promise.allSettled(launches).then(() => {
+      settled = true;
+    });
+    while (!settled) {
+      await this.o.worktrees?.killSetup(projectId);
+      await Promise.race([all, new Promise((r) => setTimeout(r, 250))]);
+    }
+    const mine =[...this.live.values()].filter((l) => l.projectId === projectId);
+    await Promise.allSettled(mine.map((l) => this.interruptLive(projectId, l.entityId)));
+    this.o.store.dequeueProject(projectId); // anything a failed launch requeued meanwhile
+    try {
+      this.emitAgents();
+    } catch {
+      /* DB closed */
+    }
+  }
+
+  /** R13-7: the project is gone (or its removal failed): its id may launch again. */
+  releaseProject(projectId: string): void {
+    this.removing.delete(projectId);
   }
 
   /** Interrupt and close a live session without any exit event (turn/session → interrupted). */
@@ -2804,7 +2839,7 @@ export class Orchestrator {
   async shutdown(): Promise<void> {
     this.closed = true;
     await this.recovering.catch(() => undefined);
-    await Promise.allSettled([...this.launching]);
+    await Promise.allSettled([...this.launching.keys()]);
     for (const l of [...this.live.values()]) {
       l.stale = true;
       try {

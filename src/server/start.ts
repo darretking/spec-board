@@ -208,6 +208,10 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     registry.close();
     for (const s of registry.all()) await s.committer.flush().catch(() => undefined);
     await app.close();
+    // Writes that arrived while requests drained must not start a debounced commit after close
+    // (it would race the next server on the same repo for .git/index.lock). The files stay on
+    // disk and the next board commit picks them up.
+    for (const s of registry.all()) await s.committer.dispose();
     db.close();
     if (!opts.noLock) {
       const cur = readServerInfo(home);

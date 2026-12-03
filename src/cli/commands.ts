@@ -15,6 +15,10 @@ import { gitBashPath } from '../git/worktree.js';
 import { AlreadyRunning, clearStaleLock, liveServer, portFree, startServer } from '../server/start.js';
 import { openUrl, which } from '../util/spawn.js';
 import { seedDemo } from './seed.js';
+import { DemoService, type DemoInstallResult } from '../core/demo.js';
+
+/** M13 §2: the first-run hint of `specboard start` with no projects registered. */
+export const FIRST_RUN_HINT = 'No projects yet — open the board and click Try the demo project, or run `specboard demo`.';
 
 type Line = (s: string) => void;
 const fail = (code: number, reason: string): never => {
@@ -114,6 +118,7 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
       }
       const url = `${srv.url}/?token=${srv.token}`;
       out(`Specboard is running at ${url}`);
+      if (srv.registry.list().length === 0) out(FIRST_RUN_HINT);
       out('Press Ctrl+C to stop.');
       if (opts.open) await openUrl(url).catch((e) => err(`Could not open the browser: ${(e as Error).message}`));
       // A failure in background work must be visible, not fatal (sessions keep running).
@@ -277,6 +282,40 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
       for (const r of results) out(`${r.ok ? 'ok  ' : 'FAIL'}  ${r.name.padEnd(9)} ${r.detail}`);
       if (results.some((r) => !r.ok)) fail(1, 'doctor');
       out('All checks passed.');
+    });
+
+  program
+    .command('demo')
+    .description('install the demo project (a small sample app with one request through the whole flow)')
+    .argument('[dir]', 'folder to create (default: ~/specboard-demo; -2, -3… if it exists)')
+    .action(async (dir: string | undefined) => {
+      const home = specboardHome();
+      // R13-9: the folder is resolved here, so a running server gets an absolute path
+      const abs = dir ? path.resolve(cwd, dir) : undefined;
+      const live = await liveServer(home);
+      let r: DemoInstallResult;
+      try {
+        if (live) {
+          out('Installing the demo project (via the running server)…');
+          r = await api<DemoInstallResult>(live.port, loadOrCreateToken(home), 'POST', '/api/projects/demo', abs ? { dir: abs } : {});
+        } else {
+          out('Installing the demo project…');
+          r = await withLocalRegistry(home, (reg, store) => new DemoService({ registry: reg, store }).install({ dir: abs }));
+        }
+      } catch (e) {
+        err(`specboard demo: ${(e as Error).message}`);
+        return fail(1, 'demo');
+      }
+      if (r.existing) {
+        out(`The demo project is already installed at ${r.dir} (project "${r.projectId}").`);
+        out('Remove it in Settings → Remove this project to install it again.');
+        return;
+      }
+      out(`Demo project ready at ${r.dir} (project "${r.projectId}").`);
+      out('Next steps:');
+      out(live ? '  Open the board and pick "Dream App (demo)" in the project menu.' : '  specboard start   # opens the board');
+      out('  REQ-001 "Add user login" went through the whole flow: open its proposal, the done tasks and the spec.');
+      out('  Start TASK-003 to watch an agent work. Remove the demo any time in Settings → Remove this project.');
     });
 
   program

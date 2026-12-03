@@ -25,7 +25,7 @@ async function run(args: string[], cwd = tmp()) {
 describe('buildProgram', () => {
   it('defines every brief §10 command', () => {
     const names = buildProgram({ out: () => {}, err: () => {} }).commands.map((c) => c.name());
-    expect(names).toEqual(['init', 'validate', 'start', 'request', 'list', 'doctor', 'demo-seed']);
+    expect(names).toEqual(['init', 'validate', 'start', 'request', 'list', 'doctor', 'demo', 'demo-seed']);
   });
 
   it('uses exitOverride (throws instead of exiting)', async () => {

@@ -333,6 +333,18 @@ const MIGRATIONS: string[] = [
   ALTER TABLE reviews ADD COLUMN plan_hash TEXT;
   ALTER TABLE sessions ADD COLUMN plan_hash TEXT;
   `,
+  // 11: M13 demo project (R13-4): the demo flag and its install record
+  `
+  ALTER TABLE projects ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE demo_installs (
+    project_id TEXT PRIMARY KEY,
+    install_id TEXT NOT NULL,
+    path_created TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    created_by_specboard INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  );
+  `,
 ];
 
 export type Row = Record<string, unknown>;

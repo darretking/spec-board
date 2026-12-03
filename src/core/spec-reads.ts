@@ -226,7 +226,10 @@ export async function proposalDetail(svc: ProjectService, id: string): Promise<P
   let baseRev: string | null = null;
   if (!pending && svc.gitDir) {
     const bc = asCommitId(p.frontmatter.base_commit);
-    if (bc) baseRev = bc;
+    // R13-10: a base_commit this repository does not have (e.g. an imported board) is not a base —
+    // diffing against it would show every file as new
+    const present = bc ? (await git.read(svc.root, ['cat-file', '-e', `${bc}^{commit}`])).code === 0 : false;
+    if (bc && present) baseRev = bc;
     else if (p.frontmatter.status === 'accepted') {
       const c = await acceptCommit(svc, p.frontmatter.id);
       if (c) baseRev = `${c}^`;

@@ -1,6 +1,6 @@
 // BoardCommitter (architecture.md "Checkout guard and board commits", D-27).
 // Batches board writes into `board: …` commits on the base branch that touch only managed paths.
-import { git } from '../git/git.js';
+import { git, identityArgs, type GitResult } from '../git/git.js';
 
 export const MANAGED_PATHS = ['board/', 'spec/_proposals/'] as const;
 
@@ -21,9 +21,23 @@ export class BoardCommitter {
 
   constructor(private readonly opts: CommitterOptions) {}
 
+  private disposed = false;
+
+  /**
+   * R13-7: the project is being removed — drop pending batches, accept no new ones, and resolve
+   * when the in-flight commit (if any) has finished.
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.pending = [];
+    await this.inflight.catch(() => undefined);
+  }
+
   /** Record that managed files changed; a commit follows after the debounce. */
   touch(summary: string): void {
-    if (!this.opts.enabled()) return;
+    if (this.disposed || !this.opts.enabled()) return;
     this.pending.push(summary);
     const delay = this.opts.delayMs ?? 2000;
     if (this.timer) clearTimeout(this.timer);
@@ -32,6 +46,7 @@ export class BoardCommitter {
 
   /** Commit pending changes now. Safe to call repeatedly. */
   flush(): Promise<void> {
+    if (this.disposed) return this.inflight;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -56,6 +71,9 @@ export class BoardCommitter {
       this.pending.unshift(...summaries);
       return;
     }
+    // R13-10: same identity fallback as merges — looked up before the unit, so the add → commit
+    // window (where another git process could take index.lock) stays as short as before
+    const ident = await identityArgs(root);
     await git.serial(root, async () => {
       const status = await git.read(root, ['status', '--porcelain', '--', ...MANAGED_PATHS]);
       if (!status.stdout.trim()) return;
@@ -64,13 +82,26 @@ export class BoardCommitter {
         this.pending.unshift(...summaries);
         return;
       }
-      const add = await git.read(root, ['add', '-A', '--', ...MANAGED_PATHS]);
+      const add = await withLockRetry(() => git.read(root, ['add', '-A', '--', ...MANAGED_PATHS]));
       if (add.code !== 0) throw new Error(add.stderr);
       const msg = summarize(summaries);
-      const c = await git.read(root, ['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', msg, '--', ...MANAGED_PATHS]);
+      const c = await withLockRetry(() => git.read(root, [...ident, '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', msg, '--', ...MANAGED_PATHS]));
       if (c.code !== 0 && !/nothing to commit|no changes added/i.test(c.stdout + c.stderr)) throw new Error(c.stderr || c.stdout);
     });
   }
+}
+
+/**
+ * Another git process (the user's editor, a git GUI, a concurrent read in another program) may
+ * briefly hold .git/index.lock: retry a few times before reporting the commit as failed.
+ */
+async function withLockRetry(run: () => Promise<GitResult>): Promise<GitResult> {
+  let r = await run();
+  for (let i = 0, delay = 100; i < 5 && r.code !== 0 && /index\.lock/.test(r.stderr); i++, delay *= 2) {
+    await new Promise((res) => setTimeout(res, delay));
+    r = await run();
+  }
+  return r;
 }
 
 function summarize(summaries: string[]): string {

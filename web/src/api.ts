@@ -10,11 +10,14 @@ import type { ChangelogEntry } from '../../src/core/spec-files';
 import type { ChangesView, MergeResult, PrInfo, StaleWorktree } from '../../src/core/git-ops';
 import type { FileChange } from '../../src/git/changes';
 import type { OutsideView, AdoptedView } from '../../src/core/outside';
+import type { DemoInstallResult } from '../../src/core/demo';
+import type { RemovalPlan, RemovalSummary } from '../../src/core/removal';
 
 export type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
 export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
 export type { ReviewRow, ScheduleView, ScheduleRunRow, UsageReport, RequestUsage };
 export type { ChangesView, MergeResult, PrInfo, StaleWorktree, FileChange, OutsideView, AdoptedView };
+export type { DemoInstallResult, RemovalPlan, RemovalSummary };
 
 /** M6 (A2): what the Review tab shows. */
 export interface ReviewState {
@@ -108,6 +111,10 @@ export const api = {
   stopAdopted: (pid: string, eid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/adopted/${eid}/stop`, {}),
 
   projects: () => call<ProjectSummary[]>('GET', '/api/projects'),
+  // ---- M13: the demo project and project removal
+  installDemo: (dir?: string) => call<DemoInstallResult>('POST', '/api/projects/demo', dir ? { dir } : {}),
+  removalPlan: (pid: string) => call<RemovalPlan>('GET', `/api/projects/${pid}/removal`),
+  removeProject: (pid: string, body: { deleteFolder: boolean; forceFolder?: boolean; discardDirtyWorktrees?: boolean }) => call<RemovalSummary>('DELETE', `/api/projects/${pid}`, body),
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
   patchProject: (pid: string, patch: { autoPickup?: boolean; planReview?: { rounds?: number; tasks?: boolean } }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
   board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),

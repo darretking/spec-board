@@ -675,6 +675,16 @@ export class WorktreeManager {
 
   // ---------------------------------------------------------------- removal (M9 uses it; R4-11)
 
+  /** R13-7: kill the setup processes of every worktree of a project (it is being removed). */
+  async killSetup(projectId: string): Promise<void> {
+    const prefix = norm(path.join(this.o.home, 'worktrees', projectId)) + '/';
+    for (const [k, pids] of [...this.procs]) {
+      if (!k.startsWith(prefix)) continue;
+      for (const pid of pids) await killTree(pid);
+      this.procs.delete(k);
+    }
+  }
+
   async removeWorktree(svc: ProjectService, entityId: string, opts: { deleteBranch?: boolean } = {}): Promise<void> {
     const row = this.store.getWorktree(svc.id, entityId);
     const wt = row?.path ?? this.worktreePath(svc.id, entityId);

@@ -9,6 +9,10 @@ export type BusEvent =
   | { type: 'agents'; running: number; max: number }
   | { type: 'status_line'; projectId: string; entityId: string; text: string }
   | { type: 'projects_changed' }
-  | { type: 'board_commit_failed'; projectId: string; message: string };
+  | { type: 'board_commit_failed'; projectId: string; message: string }
+  // M13 (R13-9): demo install progress (stage 'done' / 'error' end it)
+  | { type: 'demo_progress'; stage: DemoStage; dir: string | null; message?: string; projectId?: string };
+
+export type DemoStage = 'verifying' | 'cloning' | 'validating' | 'registering' | 'done' | 'error';
 
 export type SeqEvent = BusEvent & { seq: number };

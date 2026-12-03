@@ -30,12 +30,17 @@ function key(root: string): string {
   return process.platform === 'win32' ? r.toLowerCase() : r;
 }
 
+/**
+ * GIT_OPTIONAL_LOCKS=0: read commands (status, diff) must not take .git/index.lock to refresh the
+ * index — they run unserialized, and a refresh holding the lock makes a concurrent board commit,
+ * accept or merge fail with "index.lock: File exists". Writers still take the lock as usual.
+ */
 function exec(root: string, args: string[], env?: NodeJS.ProcessEnv): Promise<GitResult> {
   return new Promise((resolve) => {
     execFile(
       'git',
       args,
-      { cwd: root, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env }, windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS },
+      { cwd: root, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', ...env }, windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS },
       (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });
@@ -52,7 +57,7 @@ function runWithTimeout(root: string, args: string[], timeoutMs: number): Promis
   return new Promise((resolve) => {
     const child = spawn('git', args, {
       cwd: root,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '', GIT_OPTIONAL_LOCKS: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -230,6 +235,17 @@ export const git = {
     return { state: 'ok', branch };
   },
 };
+
+/**
+ * R4-7 / R13-10: `-c user.name=… -c user.email=…` only for what git has no value for (a fresh
+ * machine, the demo project). Nothing is written into the repository's config.
+ */
+export async function identityArgs(root: string): Promise<string[]> {
+  const ident: string[] = [];
+  if ((await exec(root, ['config', 'user.name'])).code !== 0) ident.push('-c', 'user.name=Specboard');
+  if ((await exec(root, ['config', 'user.email'])).code !== 0) ident.push('-c', 'user.email=specboard@localhost');
+  return ident;
+}
 
 /** Find the git dir for a checkout root: `.git` directory, or the target of a `.git` "gitdir:" file. */
 export function resolveGitDir(root: string): string | null {

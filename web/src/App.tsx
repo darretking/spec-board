@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { DemoStage } from '../../src/server/events';
 import { api, ApiError, connectEvents, type AdoptedView, type BoardSnapshot, type MessageView, type OutsideView, type ProjectSummary, type RepeatInput, type Settings, type TaskDefaultsInput } from './api';
 import { Board, type Filter, type Selection } from './Board';
 import { RequestDetail, TaskDetail } from './Dock';
@@ -9,7 +10,7 @@ import { maybeAskNotificationPermission, needsYouKeyAction, nextProjectWithFlags
 import { UsageView } from './UsageView';
 import { SchedulesView } from './SchedulesView';
 import { AdoptedDock, OutsideDock, OutsideRow, type OutsideSel } from './Outside';
-import { CleanupSection, PlanReviewSection, TerminalSection } from './SettingsExtra';
+import { CleanupSection, PlanReviewSection, RemoveProjectSection, TerminalSection, removeProjectFlow } from './SettingsExtra';
 import { boardRefetcher, isTurnBoundary, patchStatusLine, useOnScreen, visibleInterval } from './live';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
@@ -67,6 +68,9 @@ export function App() {
   const [connGen, setConnGen] = useState(0);
   /** settings.notifications (refreshed on every connect) */
   const notifyRef = useRef(true);
+  /** M13 (R13-9): the demo install in progress (stage from demo_progress events) */
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [demoStage, setDemoStage] = useState<DemoStage | null>(null);
 
   const toast = useCallback((text: string, error = false) => {
     setToastMsg({ text, error });
@@ -132,6 +136,7 @@ export function App() {
     const off = connectEvents(
       (e) => {
         if (e.type === 'projects_changed') void loadProjects();
+        if (e.type === 'demo_progress') setDemoStage(e.stage === 'done' || e.stage === 'error' ? null : e.stage);
         if (e.type === 'agents') setAgents({ running: e.running, max: e.max });
         if (e.type === 'needs_you' && e.reason && notifyRef.current && e.projectId !== pidRef.current) {
           // Another project: notify too, naming the project; clicking switches to it.
@@ -300,6 +305,30 @@ export function App() {
   }, [snap, pid, openFlag]);
 
   const project = projects?.find((p) => p.id === pid) ?? null;
+  const hasDemo = !!projects?.some((p) => p.demo);
+
+  /** M13 §2: install the bundled demo (Welcome button, project menu) and open it */
+  const installDemo = async () => {
+    if (demoBusy) return;
+    setDemoBusy(true);
+    setDemoStage('verifying');
+    try {
+      const r = await api.installDemo();
+      await loadProjects();
+      setPid(r.projectId);
+      setView('board');
+      toast(r.existing ? 'The demo project is already installed' : `Demo project ready in ${r.dir}`);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      setDemoBusy(false);
+      setDemoStage(null);
+    }
+  };
+  const removeCurrent = async () => {
+    if (!project) return;
+    if (await removeProjectFlow(project, toast)) await loadProjects();
+  };
   const selTask = selected?.kind === 'task' ? snap?.tasks.find((t) => t.id === selected.id) : undefined;
   const selReq = selected?.kind === 'request' ? snap?.requests.find((r) => r.id === selected.id) : undefined;
   const pendingProposals = snap?.proposals.filter((p) => p.status === 'pending').length ?? 0;
@@ -339,6 +368,8 @@ export function App() {
           onChange={(e) => {
             const v = (e.target as HTMLSelectElement).value;
             if (v === '__add') setDialog('project');
+            else if (v === '__demo') void installDemo();
+            else if (v === '__remove') void removeCurrent();
             else setPid(v);
           }}
         >
@@ -348,7 +379,18 @@ export function App() {
             </option>
           ))}
           <option value="__add">Add project…</option>
+          {!hasDemo && (
+            <option value="__demo" disabled={demoBusy}>
+              Try the demo project
+            </option>
+          )}
+          {project && <option value="__remove">Remove this project…</option>}
         </select>
+        {demoBusy && projects.length > 0 && (
+          <div class="hint demo-progress" role="status">
+            Installing the demo: {DEMO_STAGE_LABEL[demoStage ?? 'verifying']}…
+          </div>
+        )}
         {NAV.map((n) => (
           <button key={n.id} class={`nav-item${view === n.id ? ' active' : ''}`} aria-current={view === n.id ? 'page' : undefined} onClick={() => setView(n.id)}>
             <span>{n.label}</span>
@@ -367,7 +409,7 @@ export function App() {
 
       <main class="main">
         {projects.length === 0 ? (
-          <Welcome onAdd={() => setDialog('project')} />
+          <Welcome onAdd={() => setDialog('project')} onDemo={() => void installDemo()} busy={demoBusy} stage={demoStage} />
         ) : view === 'board' ? (
           <>
             <div class="header">
@@ -465,7 +507,7 @@ export function App() {
             )}
           </>
         ) : view === 'settings' ? (
-          <SettingsView toast={toast} projects={projects} />
+          <SettingsView toast={toast} projects={projects} project={project} onRemoved={() => void loadProjects()} />
         ) : view === 'spec' && pid ? (
           <SpecView pid={pid} refreshKey={refreshKey} target={specTarget} onOpenProposal={openProposal} onOpenTask={openEntity} toast={toast} />
         ) : view === 'proposals' && pid ? (
@@ -605,16 +647,34 @@ export function BaseBehindBanner({ entries }: { entries: BoardSnapshot['baseBehi
   );
 }
 
-function Welcome({ onAdd }: { onAdd: () => void }) {
+export const DEMO_STAGE_LABEL: Record<DemoStage, string> = {
+  verifying: 'checking the bundled copy',
+  cloning: 'copying the repository',
+  validating: 'validating the board and spec',
+  registering: 'registering it',
+  done: 'done',
+  error: 'failed',
+};
+
+export function Welcome({ onAdd, onDemo, busy = false, stage = null }: { onAdd: () => void; onDemo: () => void; busy?: boolean; stage?: DemoStage | null }) {
   return (
     <div class="section" style={{ maxWidth: 560 }}>
       <h1 style={{ margin: 0 }}>Welcome to Specboard</h1>
       <p>Add a project folder to get started. Specboard creates board/ and spec/ in it if they are missing.</p>
-      <div>
-        <button class="btn primary" onClick={onAdd}>
+      <div class="actions">
+        <button class="btn primary" disabled={busy} onClick={onDemo}>
+          Try the demo project
+        </button>
+        <button class="btn" onClick={onAdd}>
           Add project…
         </button>
       </div>
+      <span class="hint">Clones a small sample app with one request already through the whole flow. Remove it any time.</span>
+      {busy && (
+        <div class="hint demo-progress" role="status">
+          Installing the demo: {DEMO_STAGE_LABEL[stage ?? 'verifying']}…
+        </div>
+      )}
     </div>
   );
 }
@@ -808,7 +868,17 @@ function AddProjectDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (pat
   );
 }
 
-function SettingsView({ toast, projects }: { toast: (m: string, e?: boolean) => void; projects: ProjectSummary[] }) {
+function SettingsView({
+  toast,
+  projects,
+  project,
+  onRemoved,
+}: {
+  toast: (m: string, e?: boolean) => void;
+  projects: ProjectSummary[];
+  project: ProjectSummary | null;
+  onRemoved: () => void;
+}) {
   const [s, setS] = useState<Settings | null>(null);
   const [editor, setEditor] = useState('');
   const [terminal, setTerminal] = useState('');
@@ -918,6 +988,7 @@ function SettingsView({ toast, projects }: { toast: (m: string, e?: boolean) => 
         <PlanReviewSection projects={projects} toast={toast} />
         <TerminalSection projects={projects} toast={toast} />
         <CleanupSection projects={projects} toast={toast} />
+        <RemoveProjectSection project={project} toast={toast} onRemoved={onRemoved} />
       </div>
     </>
   );

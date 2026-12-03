@@ -68,7 +68,7 @@ export function gitBuf(cwd: string, args: string[], input?: Buffer): Promise<Git
     const child = execFile(
       'git',
       ['-c', 'core.longpaths=true', ...args],
-      { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, encoding: 'buffer', windowsHide: true, maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS },
+      { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, encoding: 'buffer', windowsHide: true, maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS },
       (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
         resolve({ code, stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout)), stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr) });

@@ -1,8 +1,8 @@
 // Settings sections for M9/M10: "Use from your terminal" (terminal tokens, R9-13) and "Clean up"
-// (stale worktrees with sizes, R9-11).
+// (stale worktrees with sizes, R9-11). M13: "Remove this project" (R13-5, R13-6).
 import { useEffect, useState } from 'preact/hooks';
-import { api, ApiError, type ProjectSummary, type StaleWorktree, type TerminalTokenView } from './api';
-import { askConfirm } from './ConfirmDialog';
+import { api, ApiError, type ProjectSummary, type RemovalPlan, type StaleWorktree, type TerminalTokenView } from './api';
+import { askConfirm, askConfirmChoice } from './ConfirmDialog';
 
 type Toast = (msg: string, error?: boolean) => void;
 const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
@@ -317,5 +317,119 @@ export function PlanReviewSection({ projects, toast }: { projects: ProjectSummar
         );
       })}
     </>
+  );
+}
+
+/**
+ * M13 (§3, R13-5, R13-6): remove a project after an in-app confirm that lists what happens. For the
+ * demo, "Also delete the folder" is ticked only when every safety check passed; otherwise the
+ * reasons are listed and deleting needs a second confirmation (blocked folders can't be deleted).
+ * Resolves true when the project was removed.
+ */
+export async function removeProjectFlow(project: ProjectSummary, toast: Toast): Promise<boolean> {
+  let plan: RemovalPlan;
+  try {
+    plan = await api.removalPlan(project.id);
+  } catch (e) {
+    toast(errMsg(e), true);
+    return false;
+  }
+  const items: string[] = ['Running and queued agent sessions of this project are stopped.'];
+  const existing = plan.worktrees.filter((w) => w.exists);
+  if (plan.isDemo) {
+    items.push('Its Specboard worktrees and specboard/* branches are deleted.');
+    for (const w of existing.filter((x) => x.dirty)) items.push(`Kept (uncommitted changes): ${w.path}`);
+  } else {
+    items.push('Your folder, its worktrees and its branches stay on disk (they may hold unmerged work).');
+    for (const w of existing) items.push(`Kept: ${w.path}${w.branch ? ` (${w.branch})` : ''}`);
+  }
+  items.push('Its conversations, usage, reviews and other runtime history are deleted from Specboard.');
+  const f = plan.folder;
+  if (f?.blocked.length) items.push(...f.blocked.map((r) => `Folder can’t be deleted: ${r}`));
+  else if (f?.warnings.length) items.push(...f.warnings.map((r) => `Not safe to delete the folder: ${r}`));
+  const r = await askConfirmChoice({
+    title: `Remove ${plan.name}?`,
+    message: plan.isDemo
+      ? `The demo project at ${plan.root} is unregistered.`
+      : `${plan.root} is unregistered. Specboard never deletes your repository.${existing.length ? ' To delete its worktrees, use Settings → Clean up before removing it.' : ''}`,
+    items,
+    confirmLabel: 'Remove project',
+    destructive: true,
+    checkbox: f
+      ? {
+          label: `Also delete the folder ${plan.root}`,
+          checked: f.safe,
+          disabled: f.blocked.length > 0,
+          hint: f.safe ? undefined : f.blocked.length ? '(blocked — see above)' : '(unticked: see the reasons above)',
+        }
+      : undefined,
+  });
+  if (!r.ok) return false;
+  const deleteFolder = !!f && r.checked && f.blocked.length === 0;
+  let force = false;
+  if (deleteFolder && !f!.safe) {
+    force = await askConfirm({
+      title: 'Delete the folder anyway?',
+      message: 'These checks failed. Deleting the folder loses this work for good:',
+      items: f!.warnings,
+      confirmLabel: 'Delete the folder anyway',
+      cancelLabel: 'Keep the folder',
+      destructive: true,
+    });
+  }
+  // R13-6: dirty demo worktrees are kept (the first dialog said so) unless discarding them is
+  // confirmed on its own, naming each one — confirming the folder warnings never implies it
+  const dirty = plan.isDemo ? existing.filter((w) => w.dirty) : [];
+  let discardDirtyWorktrees = false;
+  if (dirty.length) {
+    discardDirtyWorktrees = await askConfirm({
+      title: 'Discard the uncommitted changes in these worktrees?',
+      message: 'Keep them to leave the worktrees on disk (their branches stay too).',
+      items: dirty.map((w) => `${w.entityId}: ${w.path}`),
+      confirmLabel: 'Discard changes',
+      cancelLabel: 'Keep them',
+      destructive: true,
+    });
+  }
+  try {
+    const s = await api.removeProject(project.id, { deleteFolder: deleteFolder && (f!.safe || force), forceFolder: force, discardDirtyWorktrees });
+    const kept = [...s.kept.worktrees.map((w) => `Kept ${w.path} (${w.reason})`), ...s.kept.folderReasons.map((x) => `Folder kept: ${x}`), ...s.leftovers.map((x) => `Could not delete: ${x}`)];
+    if (kept.length) {
+      await askConfirm({ title: `${plan.name} was removed`, message: s.removed.folder ? 'The folder was deleted.' : 'The folder was kept.', items: kept, confirmLabel: 'OK', cancelLabel: null });
+    } else toast(`${plan.name} removed${s.removed.folder ? ' and its folder deleted' : ''}`);
+    return true;
+  } catch (e) {
+    toast(errMsg(e), true);
+    return false;
+  }
+}
+
+/** Settings → Remove this project (the selected project). */
+export function RemoveProjectSection({ project, toast, onRemoved }: { project: ProjectSummary | null; toast: Toast; onRemoved?: () => void }) {
+  const [busy, setBusy] = useState(false);
+  if (!project) return null;
+  return (
+    <section class="section" aria-label="Remove this project">
+      <h3>This project</h3>
+      <p class="hint">
+        {project.demo
+          ? 'The demo project can be removed any time — together with its folder when nothing of yours is in it.'
+          : `Removing ${project.name} only unregisters it: Specboard never deletes your repository.`}
+      </p>
+      <div class="actions">
+        <button
+          class="btn danger"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            void removeProjectFlow(project, toast)
+              .then((ok) => ok && onRemoved?.())
+              .finally(() => setBusy(false));
+          }}
+        >
+          Remove this project…
+        </button>
+      </div>
+    </section>
   );
 }

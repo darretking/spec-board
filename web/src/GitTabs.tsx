@@ -33,6 +33,13 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
   if (error) return <div class="placeholder">Could not load the changes: {error}</div>;
   if (!view) return <div class="placeholder">Loading changes…</div>;
   if (view.source === 'none') return <div class="placeholder">No changes yet — the task has no branch or commits.</div>;
+  // R13-10: the branch is not in this checkout (deleted after the merge, or an imported board)
+  if (view.source === 'missing')
+    return (
+      <div class="placeholder">
+        Branch not in this checkout: <span class="mono">{view.branch}</span> does not exist here, and no merge commit of {task.id} was found on {view.base}.
+      </div>
+    );
   if (!view.files.length) return <div class="placeholder">The branch has no changes against {view.base}.</div>;
 
   const canRevert = view.worktree && !task.running && task.queuePosition === null && !['done', 'abandoned', 'draft'].includes(task.status);
@@ -62,6 +69,7 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
         {view.files.length} file{view.files.length === 1 ? '' : 's'} · <span class="add-count">+{adds}</span> <span class="del-count">−{dels}</span> · against{' '}
         <span class="mono">{view.base}</span> at <span class="mono">{view.mergeBase?.slice(0, 10)}</span>
         {view.source === 'branch' ? ' · from the branch (worktree removed)' : ''}
+        {view.source === 'merged' ? ` · the merge commit ${view.mergedCommit?.slice(0, 10)} (branch not in this checkout)` : ''}
       </span>
       {blocked.length > 0 && (
         <div class="banner" role="alert">
@@ -165,6 +173,13 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
   const canMerge = task.status === 'review' && idle;
   const open = pr?.pr && (pr.pr.state === 'open' || pr.pr.state === 'merged_pending');
   const hasWorktree = !['draft', 'planned'].includes(task.status) || !!task.branch;
+  // R13-10: a finished task whose branch this checkout does not have — no branch actions
+  if (task.branchMissing)
+    return (
+      <span class="hint branch-missing" title={task.branch ?? undefined}>
+        Branch not in this checkout
+      </span>
+    );
 
   const merge = async () => {
     if (!(await askConfirm({ title: `Merge ${task.id} into ${target}?`, confirmLabel: 'Merge' }))) return;

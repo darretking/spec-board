@@ -30,6 +30,15 @@ const STATUS_LABEL: Record<string, string> = {
   cancelled: 'cancelled',
 };
 
+/** R13-10: the one-line notice on the demo's pre-made (imported) history */
+export const IMPORTED_DEMO_NOTICE = 'This demo was imported — its agent conversations aren’t included.';
+
+/** R13-10: an entity of the demo that was created before the demo was installed (imported). */
+export function importedDemo(snap: BoardSnapshot, created: string): boolean {
+  const d = snap.project.demo;
+  return !!d && created < d.installedAt;
+}
+
 function section(sections: { heading: string; content: string }[], h: string): string {
   return sections.find((s) => s.heading === h)?.content ?? '';
 }
@@ -189,6 +198,12 @@ export function TaskDetail({
       </div>
 
       {questions.length > 0 && <QuestionCards pid={pid} entityId={task.id} questions={questions} running={task.running || task.queuePosition !== null} toast={toast} />}
+
+      {(tab === 'conversation' || tab === 'review' || tab === 'usage') && importedDemo(snap, task.created) && turns.length === 0 && !task.running && (
+        <p class="hint imported-note" role="note">
+          {IMPORTED_DEMO_NOTICE}
+        </p>
+      )}
 
       {tab === 'conversation' && (
         <Conversation
@@ -907,6 +922,11 @@ export function RequestDetail({
         ))}
       </div>
 
+      {tab === 'conversation' && importedDemo(snap, request.created) && !request.session && (
+        <p class="hint imported-note" role="note">
+          {IMPORTED_DEMO_NOTICE}
+        </p>
+      )}
       {tab === 'conversation' && (
         <Conversation
           pid={pid}
@@ -930,6 +950,11 @@ export function RequestDetail({
 
       {tab === 'overview' && (
         <>
+          {importedDemo(snap, request.created) && !request.session && (
+            <p class="hint imported-note" role="note">
+              {IMPORTED_DEMO_NOTICE}
+            </p>
+          )}
           <RequestUsageLine pid={pid} requestId={request.id} refreshKey={requestUsageKey(request, tasks, reconnect)} />
           {request.status === 'proposed' && proposal && (
             <div class="section">

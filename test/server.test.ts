@@ -216,7 +216,7 @@ describe('routes', () => {
     process.on('unhandledRejection', onRej);
     try {
       const d = await app.inject({ method: 'DELETE', url: `/api/projects/${rt.pid}`, headers: auth });
-      expect(d.statusCode).toBe(204);
+      expect(d.statusCode).toBe(200);
       await waitFor(() => rt.orch.runningCount() === 0, 'stopped');
       await new Promise((r) => setTimeout(r, 100));
       expect(rejections).toEqual([]);
@@ -305,6 +305,8 @@ describe('startServer (real listen)', () => {
     await s1.close();
     servers.splice(0);
     const s2 = await start(home);
-    await waitFor(() => s2.registry.get(pid).getTask(tid).frontmatter.status === 'review', 'review after restart');
+    // worktree + fake turn + board commits take ~1–2.5 s on an idle Windows machine; under the
+    // parallel suite the old 5 s default was too tight (the flaky gate)
+    await waitFor(() => s2.registry.get(pid).getTask(tid).frontmatter.status === 'review', 'review after restart', 30_000);
   });
 });

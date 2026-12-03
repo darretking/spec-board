@@ -61,7 +61,7 @@ import type {
 } from '../model/types.js';
 import { REQUEST_SECTIONS } from '../model/types.js';
 import { requestColumn, taskColumn, transitionProposal, transitionRequest, transitionTask, OPEN_TASK_STATUSES } from '../state/machine.js';
-import { git, type RepoState } from '../git/git.js';
+import { git, identityArgs, type RepoState } from '../git/git.js';
 import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole, QuestionRow, ReviewRow } from '../db/store.js';
 import { listSpecPaths } from './spec-files.js';
 import type { EventBus } from './bus.js';
@@ -205,6 +205,11 @@ export interface ProjectSummary {
   autoPickup: boolean;
   needsYou: number;
   running: number;
+  /**
+   * M13 (R13-4): the bundled demo project — when it was installed (entities created before that
+   * are the demo's imported history, R13-10); null for normal projects
+   */
+  demo: { installedAt: string } | null;
 }
 
 export type RequestView = RequestDoc['frontmatter'] & {
@@ -244,6 +249,8 @@ export type TaskView = TaskDoc['frontmatter'] & {
   queuePosition: number | null;
   running: boolean;
   needsYou: NeedsYouReason | null;
+  /** R13-10: a done/abandoned task whose branch does not exist in this checkout */
+  branchMissing: boolean;
 };
 
 /** A PR merged on GitHub whose merge commit the local base branch does not contain yet. */
@@ -303,7 +310,9 @@ export interface RuntimeHooks {
   /** stop and dequeue an entity's session (used by cancel cascades) */
   stopEntity(projectId: string, entityId: string): void;
   /** stop and dequeue every live, starting or queued session of a project (unregister) */
-  stopProject?(projectId: string): void;
+  stopProject?(projectId: string): void | Promise<void>;
+  /** R13-7: removal finished (or failed): the project id may launch again */
+  releaseProject?(projectId: string): void;
   /** the project's checkout returned to its base branch (retry queued work) */
   onBackOnBase?(projectId: string): void;
   /** M5: a request event was applied (the orchestrator starts/stops clarifier and planner sessions) */
@@ -562,6 +571,7 @@ export class ProjectService {
       autoPickup: p?.autoPickup ?? false,
       needsYou: this.store.openNeedsYou(this.id).length,
       running: 0,
+      demo: p?.isDemo ? { installedAt: this.store.getDemoInstall(this.id)?.createdAt ?? p.createdAt } : null,
     };
   }
 
@@ -581,6 +591,7 @@ export class ProjectService {
       queuePosition: this.hooks.queuePosition(this.id, t.frontmatter.id),
       running: this.hooks.isRunning(this.id, t.frontmatter.id),
       needsYou: flag(t.frontmatter.id),
+      branchMissing: this.branchMissing(t.frontmatter),
     }));
     const requestViews: RequestView[] = requests.map((r) => {
       const ts = r.frontmatter.tasks.map((id) => byId.get(id)).filter((t): t is TaskDoc => !!t);
@@ -623,6 +634,28 @@ export class ProjectService {
       agents: { running: this.hooks.runningCount(), max: this.hooks.maxAgents() },
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  /**
+   * R13-10: a finished task whose branch this checkout does not have (deleted after the merge, or
+   * an imported board). Reads ref files only (loose, then packed-refs); no git process.
+   */
+  private branchMissing(fm: TaskDoc['frontmatter']): boolean {
+    if (!fm.branch || (fm.status !== 'done' && fm.status !== 'abandoned') || !this.gitDir) return false;
+    let common = this.gitDir;
+    try {
+      common = path.resolve(this.gitDir, fs.readFileSync(path.join(this.gitDir, 'commondir'), 'utf8').trim());
+    } catch {
+      /* not a linked worktree */
+    }
+    if (fs.existsSync(path.join(common, 'reftable'))) return false; // reftable: cannot tell cheaply
+    const ref = `refs/heads/${fm.branch}`;
+    if (fs.existsSync(path.join(common, ...ref.split('/')))) return false;
+    try {
+      return !fs.readFileSync(path.join(common, 'packed-refs'), 'utf8').split(/\r?\n/).some((l) => l.trim().endsWith(` ${ref}`));
+    } catch {
+      return true;
+    }
   }
 
   /** M12 (R12-11): the derived plan review state of a request (card, chips, filters). */
@@ -1735,6 +1768,7 @@ export class ProjectService {
       this.store.deletePendingOp(opId);
       throw new ServiceError(`Committing ${snapshot.proposal} failed; nothing was changed. ${message}`, 'git_failed', 500);
     };
+    const ident = await identityArgs(this.root); // R13-10: same fallback as merges (looked up before add)
     try {
       const add = await git.run(this.root, ['--literal-pathspecs', 'add', '-A', '--', ...snapshot.paths], timeoutMs);
       if (add.code !== 0) await fail(add.stderr.trim() || add.stdout.trim() || 'git add failed', add.timedOut);
@@ -1748,6 +1782,7 @@ export class ProjectService {
       const c = await git.run(
         this.root,
         [
+          ...ident,
           '-c',
           'commit.gpgsign=false',
           '--literal-pathspecs',

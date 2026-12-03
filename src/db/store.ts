@@ -14,7 +14,49 @@ export interface ProjectRow {
   rootKey: string;
   autoPickup: boolean;
   createdAt: string;
+  /** M13: the bundled demo project (R13-4) */
+  isDemo: boolean;
 }
+
+/** M13 (R13-4): how the demo project was installed (folder deletion checks, R13-5). */
+export interface DemoInstallRow {
+  projectId: string;
+  installId: string;
+  pathCreated: string;
+  commit: string;
+  createdBySpecboard: boolean;
+  createdAt: string;
+}
+
+/**
+ * R13-8: every runtime table keyed by project_id (deleted when a project is removed). Tables keyed
+ * through another id (turns → sessions, terminal_items → tokens) are handled in deleteProject.
+ */
+export const PROJECT_TABLES = [
+  'messages',
+  'queue',
+  'needs_you',
+  'questions',
+  'status_lines',
+  'schedule_runs',
+  'schedules',
+  'pending_ops',
+  'worktrees',
+  'worktree_copies',
+  'rate_limits',
+  'planning_drafts',
+  'request_rounds',
+  'reviews',
+  'review_rounds',
+  'waits',
+  'subtask_merges',
+  'task_flags',
+  'prs',
+  'merge_records',
+  'terminal_items',
+  'adopted_tasks',
+  'demo_installs',
+] as const;
 
 export type SessionStatus = 'starting' | 'running' | 'idle' | 'interrupted' | 'ended' | 'error';
 export interface SessionRow {
@@ -434,6 +476,7 @@ function toProject(r: Record<string, unknown>): ProjectRow {
     rootKey: r.root_key as string,
     autoPickup: b(r.auto_pickup),
     createdAt: r.created_at as string,
+    isDemo: b(r.is_demo),
   };
 }
 function toSession(r: Record<string, unknown>): SessionRow {
@@ -545,28 +588,77 @@ export class Store {
     return r ? toProject(r) : undefined;
   }
   /** Insert a project; `slug` gets -2, -3… on collision (D-33). */
-  insertProject(slug: string, name: string, rootPath: string, rootKey: string, autoPickup = false): ProjectRow {
+  insertProject(slug: string, name: string, rootPath: string, rootKey: string, autoPickup = false, isDemo = false): ProjectRow {
     const base = slug || 'project';
     let id = base;
     for (let n = 2; this.getProject(id); n++) id = `${base}-${n}`;
     this.db.run(
-      'INSERT INTO projects (id, name, root_path, root_key, auto_pickup, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO projects (id, name, root_path, root_key, auto_pickup, is_demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       id,
       name,
       rootPath,
       rootKey,
       autoPickup ? 1 : 0,
+      isDemo ? 1 : 0,
       nowIso(),
     );
     return this.getProject(id)!;
+  }
+  /**
+   * M13 (R13-3, R13-4): register the demo — is_demo = 1, auto pickup off, and its install record —
+   * in one transaction. Stale runtime rows of a reused id are cleared first (R13-8).
+   */
+  insertDemoProject(slug: string, name: string, rootPath: string, rootKey: string, install: { installId: string; pathCreated: string; commit: string }): ProjectRow {
+    return this.db.tx(() => {
+      const row = this.insertProject(slug, name, rootPath, rootKey, false, true);
+      this.deleteProjectRuntime(row.id);
+      this.db.run(
+        'INSERT INTO demo_installs (project_id, install_id, path_created, commit_sha, created_by_specboard, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+        row.id,
+        install.installId,
+        install.pathCreated,
+        install.commit,
+        nowIso(),
+      );
+      return row;
+    });
+  }
+  getDemoInstall(projectId: string): DemoInstallRow | undefined {
+    const r = this.db.get('SELECT * FROM demo_installs WHERE project_id = ?', projectId);
+    return r
+      ? {
+          projectId: r.project_id as string,
+          installId: r.install_id as string,
+          pathCreated: r.path_created as string,
+          commit: r.commit_sha as string,
+          createdBySpecboard: b(r.created_by_specboard),
+          createdAt: r.created_at as string,
+        }
+      : undefined;
+  }
+  demoProject(): ProjectRow | undefined {
+    const r = this.db.get('SELECT * FROM projects WHERE is_demo = 1 ORDER BY created_at LIMIT 1');
+    return r ? toProject(r) : undefined;
   }
   updateProject(id: string, patch: { name?: string; autoPickup?: boolean }): void {
     if (patch.name !== undefined) this.db.run('UPDATE projects SET name = ? WHERE id = ?', patch.name, id);
     if (patch.autoPickup !== undefined) this.db.run('UPDATE projects SET auto_pickup = ? WHERE id = ?', patch.autoPickup ? 1 : 0, id);
   }
+  /** Unregister a project and delete every project-scoped runtime row (R13-8), in one transaction. */
   deleteProject(id: string): void {
-    this.db.run('DELETE FROM projects WHERE id = ?', id);
-    this.db.run('DELETE FROM queue WHERE project_id = ?', id);
+    this.db.tx(() => {
+      this.db.run('DELETE FROM projects WHERE id = ?', id);
+      this.deleteProjectRuntime(id);
+    });
+  }
+  /** R13-8: the project's runtime rows (sessions, turns, messages, queue, … demo_installs). */
+  private deleteProjectRuntime(id: string): void {
+    this.db.run('DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)', id);
+    this.db.run('DELETE FROM sessions WHERE project_id = ?', id);
+    // terminal tokens bound to the project, and the items of those tokens
+    this.db.run('DELETE FROM terminal_items WHERE token_id IN (SELECT id FROM terminal_tokens WHERE project_id = ?)', id);
+    this.db.run('DELETE FROM terminal_tokens WHERE project_id = ?', id);
+    for (const t of PROJECT_TABLES) this.db.run(`DELETE FROM ${t} WHERE project_id = ?`, id);
   }
 
   // settings
@@ -774,6 +866,13 @@ export class Store {
           setupStatus: r.setup_status as WorktreeRow['setupStatus'],
         }
       : undefined;
+  }
+  /** M13: every worktree row of a project (removal dialog, R13-6). */
+  worktreesOf(projectId: string): WorktreeRow[] {
+    return this.db
+      .all<{ entity_id: string }>('SELECT entity_id FROM worktrees WHERE project_id = ? ORDER BY entity_id', projectId)
+      .map((r) => this.getWorktree(projectId, r.entity_id)!)
+      .filter(Boolean);
   }
   upsertWorktree(w: { projectId: string; entityId: string; path: string; branch: string | null }): void {
     this.db.run(

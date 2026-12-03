@@ -23,6 +23,8 @@ import { CALLS_PER_MINUTE, claudeMcpAddCommand, TerminalTokens, type TerminalIde
 import { createTerminalHandler, serveMcp } from '../mcp/http.js';
 import { localhostHostValidation, localhostOriginValidation } from '@modelcontextprotocol/fastify';
 import { specboardHome } from '../config/paths.js';
+import { DemoService } from '../core/demo.js';
+import { ProjectRemover } from '../core/removal.js';
 
 export const VERSION = '0.1.0';
 
@@ -51,6 +53,9 @@ export interface AppDeps {
   terminalTokens?: TerminalTokens;
   /** tests: wait_todo long-poll limit */
   mcpWaitMs?: number;
+  /** M13: the demo installer and the project remover (tests may inject them) */
+  demo?: DemoService;
+  remover?: ProjectRemover;
 }
 
 const USER_TASK_EVENTS = new Set(['start', 'stop', 'abandon', 'confirm_plan', 'revise_plan']);
@@ -94,6 +99,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const terminalTokens = deps.terminalTokens ?? new TerminalTokens(store);
   const mcpHandler = createTerminalHandler({ registry, store, orchestrator, tokens: terminalTokens, waitMs: deps.mcpWaitMs }, VERSION);
   const mcpCallers = new WeakMap<FastifyRequest, TerminalIdentity>();
+  const demo = deps.demo ?? new DemoService({ registry, store, bus });
+  const remover = deps.remover ?? new ProjectRemover({ registry, store, home: deps.home ?? specboardHome(), worktrees: deps.worktrees, gitOps });
 
   // ---------------------------------------------------------------- hardening
   app.addHook('onRequest', async (req, reply) => {
@@ -201,10 +208,22 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return summary(registry.get(row.id));
   });
 
-  app.delete<{ Params: P }>('/api/projects/:pid', async (req, reply) => {
-    registry.get(req.params.pid);
-    registry.remove(req.params.pid);
-    return reply.code(204).send();
+  // M13 (§2, R13-1, R13-9): install the bundled demo project (returns when done; demo_progress SSE)
+  app.post<{ Body: { dir?: unknown } }>('/api/projects/demo', async (req) => {
+    const dir = req.body?.dir;
+    if (dir !== undefined && dir !== null && (typeof dir !== 'string' || !dir.trim())) throw new ServiceError('dir must be an absolute folder path.', 'invalid', 400);
+    return demo.install({ dir: typeof dir === 'string' ? dir.trim() : undefined });
+  });
+
+  // M13 (§3, R13-5, R13-6): what removing the project does (the confirm dialog)
+  app.get<{ Params: P }>('/api/projects/:pid/removal', async (req) => remover.plan(req.params.pid));
+
+  // M13 (§3, R13-5…R13-8): remove a project; deleteFolder only for the demo (400 otherwise).
+  // forceFolder: the folder warnings were confirmed; discardDirtyWorktrees: dirty demo worktrees too
+  app.delete<{ Params: P; Body: { deleteFolder?: unknown; forceFolder?: unknown; discardDirtyWorktrees?: unknown } | undefined }>('/api/projects/:pid', async (req) => {
+    const b = (req.body ?? {}) as { deleteFolder?: unknown; forceFolder?: unknown; discardDirtyWorktrees?: unknown };
+    if (b.deleteFolder !== undefined && typeof b.deleteFolder !== 'boolean') throw new ServiceError('deleteFolder must be a boolean.', 'invalid', 400);
+    return remover.remove(req.params.pid, { deleteFolder: b.deleteFolder === true, forceFolder: b.forceFolder === true, discardDirtyWorktrees: b.discardDirtyWorktrees === true });
   });
 
   app.patch<{ Params: P; Body: { autoPickup?: boolean; planReview?: { rounds?: unknown; tasks?: unknown } } }>('/api/projects/:pid', async (req) => {

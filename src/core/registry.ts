@@ -67,17 +67,72 @@ export class ProjectRegistry {
     return row;
   }
 
+  /**
+   * M13 (R13-3, R13-4): register the freshly cloned demo — is_demo, auto pickup forced off, the
+   * install record, all in one transaction. Never auto-starts anything.
+   */
+  addDemo(rootInput: string, install: { installId: string; commit: string }): ProjectRow {
+    const { path: root, key } = canonicalRoot(rootInput);
+    if (this.store.getProjectByKey(key)) throw new ServiceError(`${root} is already registered.`, 'exists', 409);
+    if (!isSpecboardRepo(root)) throw new ServiceError(`${root} is not a Specboard repo (no board/config.yml).`, 'not_initialised');
+    const svc = new ProjectService('tmp', root, this.store, this.bus);
+    const name = svc.config().name || path.basename(root);
+    const row = this.store.insertDemoProject(slugify(name, 40), name, root, key, { installId: install.installId, pathCreated: root, commit: install.commit });
+    this.bus.emit({ type: 'projects_changed' });
+    return row;
+  }
+
+  /**
+   * R13-7: stop everything of a project before it is removed — sessions stopped (interrupt, close,
+   * commit-after-stop awaited), the board committer's in-flight commit awaited and pending batches
+   * dropped, the file watcher stopped.
+   */
+  async quiesce(id: string): Promise<void> {
+    await this.hooks?.stopProject?.(id);
+    const s = this.services.get(id);
+    if (s) {
+      s.unwatch();
+      await s.committer.dispose();
+    }
+  }
+
   /** Stop all watchers (server shutdown). */
   close(): void {
     for (const s of this.services.values()) s.unwatch();
   }
 
-  remove(id: string): void {
-    // Stop live/starting/queued sessions first so nothing runs against an unregistered project.
-    this.hooks?.stopProject?.(id);
+  /**
+   * Unregister a project: quiesce it (R13-7), then delete the project row and every
+   * project-scoped runtime row (R13-8). Files on disk are not touched here (see ProjectRemover).
+   */
+  async remove(id: string): Promise<void> {
+    try {
+      await this.quiesce(id);
+      this.unregister(id);
+    } finally {
+      this.hooks?.releaseProject?.(id);
+    }
+  }
+
+  /** The last step of a removal (after quiesce): forget the service and delete the rows. */
+  unregister(id: string): void {
     this.services.get(id)?.unwatch();
     this.services.delete(id);
     this.store.deleteProject(id);
     this.bus.emit({ type: 'projects_changed' });
+  }
+
+  /**
+   * A removal failed after quiesce: drop the quiesced service (disposed committer, no watcher) so
+   * the next `get()` builds a working one — board commits must not be dropped silently.
+   */
+  forget(id: string): void {
+    this.services.get(id)?.unwatch();
+    this.services.delete(id);
+  }
+
+  /** R13-7: the removal is over (done or failed): the id may launch again. */
+  release(id: string): void {
+    this.hooks?.releaseProject?.(id);
   }
 }

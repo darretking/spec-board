@@ -46,6 +46,14 @@ works (it costs a few cents).
 
 ## Quick start
 
+See it first: `specboard start`, then click **Try the demo project** on the welcome screen (or run
+`specboard demo`). It installs "Dream App", a small app whose request REQ-001 already went through
+the whole flow (clarified, planned, two tasks merged, one ready to start). The demo ships inside
+Specboard as a pinned git bundle — nothing is downloaded — and nothing starts by itself. Remove it
+any time in **Settings → Remove this project** (with its folder, when nothing of yours is in it).
+
+On your own repository:
+
 ```sh
 cd path/to/your-project        # a git repository
 specboard init                 # creates board/ and spec/ (idempotent, never overwrites)
@@ -58,9 +66,11 @@ questions → review the proposal (**Accept and commit** or **Reject with reason
 planned tasks (or turn on **Auto**) → confirm each plan → review the work → **Merge** or
 **Open PR**.
 
-Want to look around first? `specboard demo-seed <empty-folder>` creates a sample "Dream App" repo
-with requests, tasks and a pending proposal, registered and ready (`specboard start --fake`
-runs it without calling Claude).
+`specboard start --fake` runs everything with a simulated agent instead of Claude.
+`specboard demo-seed <empty-folder>` creates an older sample board with requests in every state.
+
+Removing a project only unregisters it: Specboard never deletes your repository, worktrees or
+branches. Only the demo's folder can be deleted, after safety checks.
 
 ## The board
 
@@ -212,6 +222,7 @@ the "Outside the board" row. **Continue** talks to such a session read-only from
 | `specboard init [dir] [--name] [--base-branch]` | scaffold `board/` and `spec/` (idempotent) |
 | `specboard request "<text>"` | file a request on the current folder's board |
 | `specboard list [--json]` | print the board |
+| `specboard demo [dir]` | install the bundled demo project (default `~/specboard-demo`) |
 | `specboard validate [dir]` | check the repo files; prints `path: severity: message` |
 | `specboard doctor [--probe]` | check git, gh, Claude Code, Node, the port and the runtime folder |
 | `specboard demo-seed <dir>` | create the sample Dream App repo |
@@ -228,7 +239,8 @@ the "Outside the board" row. **Continue** talks to such a session read-only from
   are yours. Merge is blocked if a branch changes `spec/` or `board/`.
 - Agents run as your OS user, so these rules are defence in depth, not a sandbox: Specboard
   re-checks everything that matters (diffs, branch tips, paths) before acting on it.
-- Specboard makes no network calls of its own other than Claude Code's and `gh`'s.
+- Specboard makes no network calls of its own other than Claude Code's and `gh`'s. The demo project
+  is bundled (a pinned git bundle in `assets/demo/`), not downloaded.
 
 ## Restarting
 
@@ -243,7 +255,14 @@ npm run typecheck   # server + web
 npm test            # unit, component and end-to-end tests (fake agent runner)
 SPECBOARD_LIVE=1 npx vitest run test/live   # opt-in tests against real Claude Code (costs a little)
 npm run build
+npm run demo:bundle -- <commit>   # maintainers: rebuild assets/demo from the public demo repo
 ```
+
+The demo project's source is https://github.com/darretking/spec-board-demoproject. `npm run
+demo:bundle -- <sha>` clones it into a temp folder, checks that `<sha>` is the tip of `main`, writes
+`assets/demo/spec-board-demoproject.bundle` and updates `assets/demo/demo.json` (repo, commit,
+bytes, sha256). Commit both files; installs verify them. `SPECBOARD_DEMO_BUNDLE=<absolute path>`
+points an install at another bundle file (tests).
 
 Design documents: `docs/brief.md` (requirements), `docs/design/architecture.md`, the per-milestone
 contracts `docs/design/m*-contracts.md`, and every design-review decision recorded at the end of
