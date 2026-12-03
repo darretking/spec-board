@@ -2,7 +2,7 @@
 // holds the action itself (E-1); J / Shift+J focus it (E-2). E-6: every section below it is a
 // remembered <details> (per section kind, per browser).
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { ChevronRight } from 'lucide-preact';
 import { api, type BoardSnapshot, type MessageView, type RequestView, type TaskView, type VerificationRow } from './api';
 import { Icon } from './Icon';
@@ -84,23 +84,41 @@ export function focusNextStep(): void {
  * The card sticks to the top of the dock. Once the reader scrolls past where it sits, it shrinks
  * to its title and buttons ("stuck") so the action stays one click away; clicking the title then
  * scrolls the dock back to the top. A zero-height sentinel just above the card tells us when.
+ * Shrinking keeps the card's full height as bottom margin, so the content below never jumps.
+ * A card with no buttons to keep at hand (questions) or one taller than a third of the dock never
+ * sticks: a pinned card taller than the dock would hide whatever it cannot show.
  */
-function Card({ title, children }: { title: string; children: ComponentChildren }) {
+function Card({ title, children, sticky = true }: { title: string; children: ComponentChildren; sticky?: boolean }) {
   const sentinel = useRef<HTMLDivElement>(null);
+  const card = useRef<HTMLElement>(null);
+  const fullHeight = useRef(0);
   const [stuck, setStuck] = useState(false);
+  const [canStick, setCanStick] = useState(false);
+  useLayoutEffect(() => {
+    const el = card.current;
+    const dock = el?.closest('.dock') as HTMLElement | null;
+    if (!el || !dock || !sticky) return setCanStick(false);
+    if (!stuck) {
+      fullHeight.current = el.offsetHeight;
+      el.style.marginBottom = '';
+      setCanStick(fullHeight.current > 0 && fullHeight.current <= dock.clientHeight / 3);
+    } else {
+      el.style.marginBottom = `${Math.max(0, fullHeight.current - el.offsetHeight)}px`;
+    }
+  });
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return;
+    if (!el || !canStick || typeof IntersectionObserver === 'undefined') return setStuck(false);
     const root = el.closest('.dock');
     const io = new IntersectionObserver(([e]) => setStuck(!!e && !e.isIntersecting && e.boundingClientRect.top < (e.rootBounds?.top ?? 0)), { root, threshold: 0 });
     io.observe(el);
     return () => io.disconnect();
-  }, []);
+  }, [canStick]);
   const toTop = () => sentinel.current?.closest('.dock')?.scrollTo({ top: 0, behavior: 'smooth' });
   return (
     <>
       <div ref={sentinel} class="next-step-sentinel" aria-hidden="true" />
-      <section class={`next-step needs${stuck ? ' stuck' : ''}`} aria-label="Your next step">
+      <section ref={card} class={`next-step needs${canStick ? ' sticky' : ''}${stuck ? ' stuck' : ''}`} aria-label="Your next step">
         <h3 onClick={stuck ? toTop : undefined} title={stuck ? 'Back to the top' : undefined}>
           Your next step: <span>{title}</span>
         </h3>
@@ -190,7 +208,7 @@ export function TaskNextStep({
   switch (flag.reason) {
     case 'question':
       return (
-        <Card title={`Answer ${qs.length} question${qs.length === 1 ? '' : 's'}`}>
+        <Card sticky={false} title={`Answer ${qs.length} question${qs.length === 1 ? '' : 's'}`}>
           <QuestionCards pid={pid} entityId={task.id} questions={qs} running={task.running || task.queuePosition !== null} toast={toast} />
         </Card>
       );
@@ -332,7 +350,7 @@ export function RequestNextStep({
   switch (flag.reason) {
     case 'question':
       return (
-        <Card title={`Answer ${qs.length} question${qs.length === 1 ? '' : 's'}`}>
+        <Card sticky={false} title={`Answer ${qs.length} question${qs.length === 1 ? '' : 's'}`}>
           <QuestionCards pid={pid} entityId={request.id} questions={qs} running={request.running || request.queuePosition !== null} toast={toast} />
         </Card>
       );
