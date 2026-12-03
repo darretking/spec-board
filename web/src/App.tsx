@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { api, ApiError, connectEvents, type BoardSnapshot, type MessageView, type ProjectSummary, type RepeatInput, type Settings, type TaskDefaultsInput } from './api';
+import { api, ApiError, connectEvents, type AdoptedView, type BoardSnapshot, type MessageView, type OutsideView, type ProjectSummary, type RepeatInput, type Settings, type TaskDefaultsInput } from './api';
 import { Board, type Filter, type Selection } from './Board';
 import { RequestDetail, TaskDetail } from './Dock';
 import { ProposalDock } from './Proposal';
@@ -7,6 +7,8 @@ import { ChangelogView, ProposalsView, SpecView } from './SpecViews';
 import { maybeAskNotificationPermission, needsYouKeyAction, nextProjectWithFlags, notify, oldestFlag, setNeedsYouCount } from './needs-you';
 import { UsageView } from './UsageView';
 import { SchedulesView } from './SchedulesView';
+import { AdoptedDock, OutsideDock, OutsideRow, type OutsideSel } from './Outside';
+import { CleanupSection, TerminalSection } from './SettingsExtra';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
 const NAV: { id: View; label: string; milestone?: number }[] = [
@@ -49,6 +51,10 @@ export function App() {
   const [liveMsgs, setLiveMsgs] = useState<MessageView[]>([]);
   const [now, setNow] = useState(Date.now());
   const [agents, setAgents] = useState<{ running: number; max: number } | null>(null);
+  /** M10 (B2): outside sessions and the sessions continued here; refreshed every 30 s on the board */
+  const [outside, setOutside] = useState<{ sessions: OutsideView[]; adopted: AdoptedView[] } | null>(null);
+  const [outsideSel, setOutsideSel] = useState<OutsideSel>(null);
+  const [outsideGen, setOutsideGen] = useState(0);
   const pidRef = useRef<string | null>(null);
   pidRef.current = pid;
   const snapRef = useRef<BoardSnapshot | null>(null);
@@ -102,6 +108,8 @@ export function App() {
     setSpecTarget(null);
     setFilter({ kind: 'all' });
     setLiveMsgs([]);
+    setOutside(null);
+    setOutsideSel(null);
     if (pid) {
       try {
         localStorage.setItem(LAST_PROJECT, pid);
@@ -164,6 +172,27 @@ export function App() {
     return () => window.clearInterval(t);
   }, []);
 
+  useEffect(() => {
+    if (!pid || view !== 'board') return;
+    let live = true;
+    const load = () =>
+      api
+        .outside(pid)
+        .then((o) => live && setOutside(o))
+        .catch(() => undefined);
+    void load();
+    const t = window.setInterval(load, 30_000);
+    return () => {
+      live = false;
+      window.clearInterval(t);
+    };
+  }, [pid, view, outsideGen]);
+  // a continued session's status changes with its messages
+  const adoptedMsgCount = liveMsgs.filter((m) => m.entityId.startsWith('OUT-')).length;
+  useEffect(() => {
+    if (adoptedMsgCount) setOutsideGen((g) => g + 1);
+  }, [adoptedMsgCount]);
+
   const needsCount = snap?.needsYou.length ?? 0;
   useEffect(() => setNeedsYouCount(needsCount), [needsCount]);
 
@@ -171,6 +200,7 @@ export function App() {
     (id: string) => {
       setView('board');
       setProposalId(null);
+      setOutsideSel(null);
       setSelected({ kind: id.startsWith('REQ-') ? 'request' : 'task', id });
       const p = pidRef.current;
       if (p && snapRef.current?.needsYou.some((n) => n.entityId === id)) void api.clearNeedsYou(p, id).catch(() => undefined);
@@ -390,9 +420,20 @@ export function App() {
             ) : (
               <div class="placeholder">Loading board…</div>
             )}
+            {snap && (
+              <OutsideRow
+                data={outside}
+                selected={outsideSel}
+                onOpen={(s) => {
+                  setSelected(null);
+                  setProposalId(null);
+                  setOutsideSel(s);
+                }}
+              />
+            )}
           </>
         ) : view === 'settings' ? (
-          <SettingsView toast={toast} />
+          <SettingsView toast={toast} projects={projects} />
         ) : view === 'spec' && pid ? (
           <SpecView pid={pid} refreshKey={refreshKey} target={specTarget} onOpenProposal={openProposal} onOpenTask={openEntity} toast={toast} />
         ) : view === 'proposals' && pid ? (
@@ -435,6 +476,30 @@ export function App() {
           onClose={() => setSelected(null)}
           onSelectTask={(id) => openEntity(id)}
           onOpenProposal={openProposal}
+          toast={toast}
+        />
+      )}
+      {view === 'board' && snap && pid && !selTask && !selReq && outsideSel?.kind === 'outside' && outside?.sessions.find((s) => s.id === outsideSel.id) && (
+        <OutsideDock
+          pid={pid}
+          session={outside.sessions.find((s) => s.id === outsideSel.id)!}
+          snap={snap}
+          onClose={() => setOutsideSel(null)}
+          onContinued={(s) => {
+            setOutsideGen((g) => g + 1);
+            if (s.kind === 'task') openEntity(s.id);
+            else setOutsideSel({ kind: 'adopted', id: s.id });
+          }}
+          toast={toast}
+        />
+      )}
+      {view === 'board' && pid && !selTask && !selReq && outsideSel?.kind === 'adopted' && outside?.adopted.find((a) => a.entityId === outsideSel.id) && (
+        <AdoptedDock
+          pid={pid}
+          adopted={outside.adopted.find((a) => a.entityId === outsideSel.id)!}
+          liveMessages={liveMsgs}
+          reconnect={connGen}
+          onClose={() => setOutsideSel(null)}
           toast={toast}
         />
       )}
@@ -682,7 +747,7 @@ function AddProjectDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (pat
   );
 }
 
-function SettingsView({ toast }: { toast: (m: string, e?: boolean) => void }) {
+function SettingsView({ toast, projects }: { toast: (m: string, e?: boolean) => void; projects: ProjectSummary[] }) {
   const [s, setS] = useState<Settings | null>(null);
   const [editor, setEditor] = useState('');
   const [terminal, setTerminal] = useState('');
@@ -768,7 +833,24 @@ function SettingsView({ toast }: { toast: (m: string, e?: boolean) => void }) {
             }
           />
         </label>
-        <span class="hint">Plan-first default, review rounds, base branch and board auto-commit live in the project's board/config.yml.</span>
+        <h3>Git and pull requests</h3>
+        <label class="field">
+          <span>GitHub CLI command (JSON array; default ["gh"])</span>
+          <input class="mono" defaultValue={JSON.stringify(s.gh_command)} onBlur={(e) => {
+            try {
+              void save({ gh_command: JSON.parse((e.target as HTMLInputElement).value) as string[] });
+            } catch {
+              toast('The gh command must be a JSON array of strings', true);
+            }
+          }} />
+        </label>
+        <label class="field">
+          <span>Push timeout (seconds)</span>
+          <input type="number" min={10} max={7200} value={s.push_timeout_s} onChange={(e) => save({ push_timeout_s: Number((e.target as HTMLInputElement).value) })} />
+        </label>
+        <span class="hint">Plan-first default, review rounds, merge strategy, base branch and board auto-commit live in the project's board/config.yml.</span>
+        <TerminalSection projects={projects} toast={toast} />
+        <CleanupSection projects={projects} toast={toast} />
       </div>
     </>
   );

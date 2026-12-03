@@ -23,6 +23,7 @@ import { isDeferrable, RepoStateError, ServiceError } from '../core/project-serv
 import type { Actor, EntityId, RequestDoc, RequestEvent, TaskDoc, TaskStatus } from '../model/types.js';
 import { getSection } from '../model/markdown.js';
 import { entityWorkdir } from '../config/paths.js';
+import { OpLocks } from '../core/op-locks.js';
 
 
 interface Live {
@@ -96,6 +97,8 @@ export class Orchestrator {
   private closed = false;
   /** launches in flight (shutdown waits for them) */
   private launching = new Set<Promise<void>>();
+  /** R9-3: per-task operation lock shared with the git actions (merge, revert, PR, undo, start, reply) */
+  readonly ops = new OpLocks(() => queueMicrotask(() => void this.pump()));
 
   constructor(private readonly o: OrchestratorOptions) {
     o.registry.setHooks({
@@ -168,6 +171,12 @@ export class Orchestrator {
     return this.live.size + this.starting.size;
   }
 
+  /** R9-3: a live, starting or queued session of the entity. */
+  entityBusy(projectId: string, entityId: string): boolean {
+    const k = key(projectId, entityId);
+    return this.live.has(k) || this.starting.has(k) || this.o.store.queue().some((q) => q.projectId === projectId && q.entityId === entityId);
+  }
+
   queuePosition(projectId: string, entityId: string): number | null {
     const q = this.o.store.queue();
     const i = q.findIndex((e) => e.projectId === projectId && e.entityId === entityId);
@@ -217,7 +226,8 @@ export class Orchestrator {
         if (this.runningCount() >= this.maxAgents()) break;
         const next = this.o.store
           .queue()
-          .find((q) => !this.live.has(key(q.projectId, q.entityId)) && !this.starting.has(key(q.projectId, q.entityId)) && ok(q.projectId));
+          // review #3: an entry whose task is held by a git action (merge, revert, PR, undo…) stays queued
+          .find((q) => !this.live.has(key(q.projectId, q.entityId)) && !this.starting.has(key(q.projectId, q.entityId)) && !this.ops.holder(q.projectId, q.entityId) && ok(q.projectId));
         if (!next) {
           // C1 / R6-12: free slots take planned tasks of auto-pickup projects (round-robin)
           if (this.autoPickup(ok)) continue;
@@ -344,7 +354,7 @@ export class Orchestrator {
       const status = entityId.startsWith('TASK-') ? svc.repo.readTask(entityId)?.frontmatter.status : undefined;
       const retry = entityId.startsWith('REQ-') ? 'request' : status && OPEN_RUNNING.includes(status) ? 'session' : undefined;
       svc.appendMessage({ entityId, role: 'system', kind: 'error', content: { text: `Could not start the agent: ${msg}`, ...(retry ? { retry } : {}) } });
-      svc.raiseNeedsYou(entityId, 'error', msg);
+      if (!entityId.startsWith('OUT-')) svc.raiseNeedsYou(entityId, 'error', msg);
     } catch {
       /* project gone */
     }
@@ -391,6 +401,7 @@ export class Orchestrator {
   private async launch(entry: QueueEntry): Promise<void> {
     const { projectId, entityId, kind } = entry;
     if (entityId.startsWith('REQ-')) return this.launchRequest(entry);
+    if (entityId.startsWith('OUT-')) return this.launchAdopted(entry);
     if (kind === 'review') return this.launchReviewer(entry);
     const role: AgentRole = 'implementer'; // task sessions other than review rounds are implementer sessions
     const k = key(projectId, entityId);
@@ -429,12 +440,18 @@ export class Orchestrator {
     const note = prev?.rewindNote ?? null;
     const fresh = note?.startsWith(NOTE_FRESH) ?? false;
     const noteText = note ? note.replace(/^(fresh|plain):/, '') : '';
-    const resumeId = fresh ? null : (prev?.claudeSessionId ?? null);
-    const resumeAt = resumeId && !note ? (prev?.resumeAt ?? null) : null;
+    // R9-1 / review #2: "Continue as task" forks the outside session into this worktree; the source is never resumed
+    const adoption = !prev ? this.o.store.adoptedTask(projectId, entityId) : undefined;
+    let resumeId = fresh ? null : (prev?.claudeSessionId ?? null);
+    let forkSource = fresh ? null : (prev?.forkSource ?? null);
+    if (forkSource) resumeId = forkSource; // a fork that has not produced its own id yet: fork again
+    if (adoption) ({ resumeId, forkSource } = await this.forkOf(adoption.sourceSessionId, adoption.sourceCwd ?? svc.root));
+    if (this.cancelled.has(k) || this.closed || svc.repo.readTask(entityId)?.frontmatter.status !== status) return;
+    const resumeAt = resumeId && !note && !adoption && !forkSource ? (prev?.resumeAt ?? null) : null;
     const dropTurn = resumeAt ? (prev?.dropTurnUuid ?? null) : null;
     const isFirst = !resumeId;
     const userTexts = queued.map((m) => (m.content as { text?: string }).text ?? '').filter(Boolean);
-    const head = isFirst ? [fresh ? recapPrompt(task, mode, this.lastSummary(projectId, entityId)) : taskPrompt(task, mode)] : [];
+    const head = isFirst ? [fresh ? recapPrompt(task, mode, this.lastSummary(projectId, entityId)) : taskPrompt(task, mode)] : adoption ? [adoptedTaskPrompt(task, cwd)] : [];
     if (noteText) head.push(noteText);
     let prompt = [...head, ...userTexts].join('\n\n');
     if (!prompt) prompt = entry.recovery ? RESTART_PROMPT : 'Continue.';
@@ -453,6 +470,7 @@ export class Orchestrator {
     });
     // carry the rewind target until the SDK reports the session (cleared on the `session` event)
     if (resumeAt) this.o.store.updateSession(session.id, { resumeAt, dropTurnUuid: dropTurn });
+    if (forkSource) this.o.store.updateSession(session.id, { forkSource });
     const promptMessageId = queued.length ? queued[queued.length - 1]!.id : undefined;
     const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId, role, taskId: entityId, requestId: task.frontmatter.parent, round: 0, cwd });
     const handle = this.o.runner.start({
@@ -466,6 +484,7 @@ export class Orchestrator {
       resumeSessionId: resumeId ?? undefined,
       resumeAtMessageId: resumeAt ?? undefined,
       resumeDropsTurn: dropTurn ?? undefined,
+      ...(forkSource ? { forkSession: true } : {}),
       // review #14: stable per task across relaunches (a revision can Edit the same plan file)
       planDir,
       promptMessageId,
@@ -499,6 +518,83 @@ export class Orchestrator {
     svc.setStatusLine(entityId, mode === 'plan' ? 'Claude is planning…' : 'Claude is working…');
     this.emitBoard(projectId, [entityId]);
     void this.consume(l);
+  }
+
+  /**
+   * R9-1 / R9-14: an adopted outside session (`OUT-…`): resumed read-only (clarifier policy, no
+   * Specboard tools, no commits) in the folder it ran in. The first launch forks when the user
+   * continued a session that was still active.
+   */
+  private async launchAdopted(entry: QueueEntry): Promise<void> {
+    const { projectId, entityId } = entry;
+    const svc = this.o.registry.get(projectId);
+    const prev = this.o.store.latestSessionFor(projectId, entityId);
+    if (!prev || prev.origin !== 'adopted' || !prev.claudeSessionId) return;
+    const queued = this.o.store.queuedMessages(projectId, entityId);
+    const texts = queued.map((m) => (m.content as { text?: string }).text ?? '').filter(Boolean);
+    if (!texts.length) return; // nothing to say
+    const k = key(projectId, entityId);
+    if (this.cancelled.has(k) || this.closed) return;
+    const meta = this.o.store.sessionMeta(prev.id);
+    const first = this.o.store.turnsForEntity(projectId, entityId).length === 0;
+    const fork = first && meta.fork;
+    // review #2: "Continue as a fork" never resumes the source session
+    let resumeId: string = prev.forkSource ?? prev.claudeSessionId;
+    let forkSource: string | null = prev.forkSource;
+    if (fork && !forkSource) ({ resumeId, forkSource } = (await this.forkOf(prev.claudeSessionId, prev.cwd)) as { resumeId: string; forkSource: string | null });
+    if (this.cancelled.has(k) || this.closed) return;
+    const session = this.o.store.createSession({ projectId, entityId, requestId: null, role: 'clarifier', cwd: prev.cwd, mode: 'edit', origin: 'adopted', claudeSessionId: resumeId });
+    this.o.store.setSessionMeta(session.id, { title: meta.title, fork });
+    if (forkSource) this.o.store.updateSession(session.id, { forkSource });
+    const promptMessageId = queued[queued.length - 1]!.id;
+    const handle = this.o.runner.start({
+      role: 'clarifier',
+      cwd: prev.cwd,
+      projectRoot: svc.root,
+      prompt: texts.join('\n\n'),
+      appendSystemPrompt: ADOPTED_PROMPT,
+      mode: 'edit',
+      resumeSessionId: resumeId,
+      ...(forkSource ? { forkSession: true } : {}),
+      readOnlyInPlace: true,
+      promptMessageId,
+      priorCostUsd: forkSource ? undefined : this.o.store.priorCostFor(resumeId),
+    });
+    const turn = this.o.store.startTurn(session.id, resumeId, null, messageUuid(promptMessageId));
+    this.o.store.updateSession(session.id, { status: 'running' });
+    const l: Live = {
+      projectId,
+      entityId,
+      role: 'clarifier',
+      sessionId: session.id,
+      handle,
+      mode: 'edit',
+      turnId: turn.id,
+      statusAtTurnStart: null,
+      planSeen: false,
+      stale: false,
+      busy: true,
+      held: new Set(),
+      cwd: prev.cwd,
+      commitBefore: null,
+      promptMsgIds: queued.map((m) => m.id),
+      promptPending: new Set(queued.map((m) => m.id)),
+      commits: false,
+    };
+    this.live.set(k, l);
+    this.starting.delete(k);
+    svc.setStatusLine(entityId, 'Claude is answering…');
+    this.emitBoard(projectId, [entityId]);
+    void this.consume(l);
+  }
+
+  /**
+   * Review #2: fork source up front when the runner can (SDK forkSession → a new id we resume),
+   * else resume with forkSession: true and keep the source as a pending fork until a new id appears.
+   */
+  private async forkOf(source: string, dir: string): Promise<{ resumeId: string; forkSource: string | null }> {
+    if (this.o.runner.fork) return { resumeId: await this.o.runner.fork(source, dir), forkSource: null };
+    return { resumeId: source, forkSource: source };
   }
 
   /** The last finished implementer turn's summary (reviewer turns excluded, R6-1). */
@@ -547,8 +643,9 @@ export class Orchestrator {
           if (t) this.o.store.endTurn(t.id, { status: 'error', summary: 'The agent session ended unexpectedly.' });
           this.release(l, 'error');
           const svc = this.o.registry.get(l.projectId);
-          svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'error', content: { text: 'The agent session ended unexpectedly.', retry: l.entityId.startsWith('REQ-') ? 'request' : 'session' } });
-          svc.raiseNeedsYou(l.entityId, 'error', 'The agent session ended unexpectedly.');
+          const out = l.entityId.startsWith('OUT-');
+          svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'error', content: { text: 'The agent session ended unexpectedly.', ...(out ? {} : { retry: l.entityId.startsWith('REQ-') ? 'request' : 'session' }) } });
+          if (!out) svc.raiseNeedsYou(l.entityId, 'error', 'The agent session ended unexpectedly.');
           if (t) await this.commitAfterStop(l, t.id, ' (error)');
         }
       } catch {
@@ -572,11 +669,14 @@ export class Orchestrator {
     const base = { entityId: l.entityId, sessionId: l.sessionId, turnId: l.turnId };
     if (ev.type === 'text' || ev.type === 'tool' || ev.type === 'tool_result' || ev.type === 'plan' || ev.type === 'user_delivered') this.markPromptDelivered(l);
     switch (ev.type) {
-      case 'session':
+      case 'session': {
         // R4-8: the rewind target is consumed once the SDK reports the (resumed/forked) session.
-        this.o.store.updateSession(l.sessionId, { claudeSessionId: ev.sessionId, resumeAt: null, dropTurnUuid: null });
+        // review #2: a pending fork is complete once the SDK reports an id other than the source.
+        const src = this.o.store.getSession(l.sessionId)?.forkSource ?? null;
+        this.o.store.updateSession(l.sessionId, { claudeSessionId: ev.sessionId, resumeAt: null, dropTurnUuid: null, ...(src && ev.sessionId !== src ? { forkSource: null } : {}) });
         this.o.store.db.run('UPDATE turns SET claude_session_id = ? WHERE id = ?', ev.sessionId, l.turnId);
         break;
+      }
       case 'resume_failed':
         await this.onResumeFailed(l, ev);
         break;
@@ -640,7 +740,8 @@ export class Orchestrator {
 
     // R2-10: commit the work first (implementer turns), then decide the exit.
     const isReq = l.entityId.startsWith('REQ-');
-    const statusNow: TaskStatus | null = isReq ? null : svc.getTask(l.entityId).frontmatter.status;
+    const isOut = l.entityId.startsWith('OUT-');
+    const statusNow: TaskStatus | null = isReq || isOut ? null : svc.getTask(l.entityId).frontmatter.status;
     // R4-7: every turn end in a task worktree is committed (errors too, with a suffix).
     try {
       if (l.commits) commitAfter = await this.commitTurnOf(l, ev.summary, ev.isError ? ' (error)' : '');
@@ -733,9 +834,16 @@ export class Orchestrator {
     }
 
     if (ev.isError) {
-      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: ev.summary, retry: isReq ? 'request' : 'session' } });
-      svc.raiseNeedsYou(l.entityId, 'error', ev.summary || 'The agent turn failed.');
+      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: ev.summary, ...(isOut ? {} : { retry: isReq ? 'request' : 'session' }) } });
+      if (!isOut) svc.raiseNeedsYou(l.entityId, 'error', ev.summary || 'The agent turn failed.');
       this.release(l, 'error');
+      return;
+    }
+
+    // R9-1: an adopted (read-only) outside session just waits for the next reply.
+    if (isOut) {
+      svc.setStatusLine(l.entityId, firstLine(ev.summary) || 'Waiting for your reply');
+      this.release(l, 'idle');
       return;
     }
 
@@ -873,6 +981,8 @@ export class Orchestrator {
   async sendMessage(projectId: string, entityId: string, text: string, from: { lead?: string } = {}): Promise<'queued' | 'delivered'> {
     const raw = text.trim();
     if (!raw) throw new ServiceError('Message is empty.', 'invalid', 400);
+    // R9-3 / review #3: no message (user, lead or terminal) while a git action holds the task
+    this.ops.assertFree(projectId, entityId);
     const svc = this.o.registry.get(projectId);
     // R6-7: a lead's message to its subtask is system-attributed ("From lead TASK-x: …")
     const lead = from.lead ?? null;
@@ -907,6 +1017,13 @@ export class Orchestrator {
       svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
       svc.clearNeedsYou(entityId, 'error');
       this.enqueue(projectId, entityId, role, 'resume');
+      return 'queued';
+    }
+    if (entityId.startsWith('OUT-')) {
+      // R9-1: a reply to an adopted outside session resumes it (read-only) in its folder
+      if (!this.o.store.latestSessionFor(projectId, entityId)) throw new ServiceError(`${entityId} is not a session Specboard continued.`, 'not_found', 404);
+      svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
+      this.enqueue(projectId, entityId, 'clarifier', 'resume');
       return 'queued';
     }
     const task: TaskDoc = svc.getTask(entityId);
@@ -988,7 +1105,12 @@ export class Orchestrator {
   // ------------------------------------------------------------------ undo (§6, R4-7, R4-8)
 
   /** Undo the last done turn of a task in review. Throws ServiceError (409 busy / dirty_worktree / nothing_to_undo). */
-  async undoTurn(projectId: string, taskId: string): Promise<{ turnId: number; resetTo: string; rewind: 'resume_at' | 'recap' }> {
+  async undoTurn(projectId: string, taskId: string): Promise<{ turnId: number; resetTo: string; rewind: 'resume_at' | 'recap' | 'none' }> {
+    // R9-3: undo holds the task's operation lock
+    return this.ops.run(projectId, taskId, 'undo', () => this.undoTurnLocked(projectId, taskId));
+  }
+
+  private async undoTurnLocked(projectId: string, taskId: string): Promise<{ turnId: number; resetTo: string; rewind: 'resume_at' | 'recap' | 'none' }> {
     const svc = this.o.registry.get(projectId);
     const k = key(projectId, taskId);
     if (this.live.has(k) || this.starting.has(k) || this.o.store.queue().some((q) => q.projectId === projectId && q.entityId === taskId))
@@ -999,7 +1121,8 @@ export class Orchestrator {
     const target = [...turns].reverse().find((t) => t.status === 'done' && t.commitBefore);
     if (!target) throw new ServiceError('There is no finished turn to undo.', 'nothing_to_undo', 409);
     const sess = this.o.store.getSession(target.sessionId)!;
-    if (sess.role !== 'implementer') throw new ServiceError('Only implementer turns can be undone.', 'nothing_to_undo', 409);
+    const isRevert = target.kind === 'revert'; // R9-6: a Revert commit is undone like a turn
+    if (sess.role !== 'implementer' && !isRevert) throw new ServiceError('Only implementer turns can be undone.', 'nothing_to_undo', 409);
     // R6-9: a subtask was forked from or merged into this turn's work — resetting it would orphan that
     if (this.o.store.turnHasSubtaskMerge(target.id)) {
       throw new ServiceError('This turn created a subtask checkpoint or merged a subtask; it cannot be undone.', 'turn_has_subtask_merge', 409);
@@ -1008,10 +1131,22 @@ export class Orchestrator {
     const wm = this.o.worktrees;
     if (!wm) throw new ServiceError('Undo needs a git worktree.', 'not_repo', 409);
     if (await wm.isDirty(dir)) throw new ServiceError('The worktree has uncommitted changes; undo would discard them.', 'dirty_worktree', 409);
+    // R9-6: something else moved the branch since that turn (a merge, a commit by hand…)
+    if (target.commitAfter) {
+      const head = await wm.head(dir);
+      if (head && head !== target.commitAfter) {
+        throw new ServiceError(`The branch moved since that turn (HEAD is ${head.slice(0, 10)}, the turn ended at ${target.commitAfter.slice(0, 10)}); undo would discard newer commits.`, 'head_moved', 409);
+      }
+    }
     const ev = svc.taskEvent('user', taskId, { type: 'undo_turn' });
     if (!ev.ok) throw new ServiceError(ev.reason, ev.code, 409);
     await wm.resetHard(dir, target.commitBefore!);
     this.o.store.setTurnStatus(target.id, 'undone');
+    if (isRevert) {
+      svc.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: `Revert undone: the worktree was reset to ${target.commitBefore!.slice(0, 10)}.`, undoneTurnId: target.id } });
+      this.emitBoard(projectId, [taskId]);
+      return { turnId: target.id, resetTo: target.commitBefore!, rewind: 'none' };
+    }
     // R4-8: rewind the conversation to the end of the previous turn of the same Claude session.
     const prev = [...turns]
       .reverse()
@@ -1037,12 +1172,14 @@ export class Orchestrator {
 
   /** "Retry setup" (R4-10): re-prepare the worktree and restart the session. */
   retrySetup(projectId: string, taskId: string): void {
+    this.ops.assertFree(projectId, taskId); // review #3
     this.o.worktrees?.resetSetup(projectId, taskId);
     this.restartSession(projectId, taskId);
   }
 
   /** "Restart session": enqueue a restart for a running-status task that has no live session. */
   restartSession(projectId: string, taskId: string): void {
+    this.ops.assertFree(projectId, taskId); // review #3
     const svc = this.o.registry.get(projectId);
     const status = svc.getTask(taskId).frontmatter.status;
     const k = key(projectId, taskId);
@@ -1889,11 +2026,18 @@ export class Orchestrator {
     const wm = this.o.worktrees;
     if (!wm) return;
     const { store } = this.o;
-    const pending = store.subtaskMerges(l.projectId, l.entityId).filter((m) => m.kind === 'merge' && !m.mergeSha);
-    if (!pending.length) return;
+    const rows = store.subtaskMerges(l.projectId, l.entityId);
+    const base = rows.filter((m) => m.kind === 'base' && !m.mergeSha);
+    const pending = rows.filter((m) => m.kind === 'merge' && !m.mergeSha);
+    if (!pending.length && !base.length) return;
     const svc = this.o.registry.get(l.projectId);
     if (await wm.mergeInProgress(l.cwd)) return; // still unresolved (the commit refused)
     const head = await wm.head(l.cwd);
+    // M9 (A2.4): a "Resolve with agent" merge of the target was concluded by this turn's commit
+    for (const m of base) {
+      if (head) store.completeSubtaskMerge(m.id, head, null);
+      svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'status', content: { text: `The merge of ${m.subtask} into this branch is concluded; try Merge again.` } });
+    }
     for (const m of pending) {
       const sub = svc.repo.readTask(m.subtask)?.frontmatter;
       const tip = sub?.branch ? await wm.revParse(l.cwd, sub.branch) : null;
@@ -2110,6 +2254,20 @@ function recapPrompt(task: TaskDoc, mode: AgentMode, lastSummary: string | null)
   parts.push('This continues earlier work on this task in this worktree; check `git log` and the current files before you change anything.');
   return parts.join('\n\n');
 }
+
+/** R9-1: the first prompt of a task continued from an outside session (forked into the worktree). */
+function adoptedTaskPrompt(task: TaskDoc, cwd: string): string {
+  const fm = task.frontmatter;
+  return [
+    `This conversation now continues as Specboard task ${fm.id}: ${fm.title}.`,
+    `You are working in a git worktree at ${cwd.replace(/\\/g, '/')} on branch ${fm.branch ?? '(new branch)'} — not in the folder this conversation started in. Make every change here; Specboard commits your work after each turn.`,
+    'Never edit spec/ or board/; use the specboard tools for spec changes and follow-up work.',
+  ].join('\n');
+}
+
+/** R9-1: the appended system prompt of a read-only continued outside session. */
+export const ADOPTED_PROMPT =
+  'Specboard continued this session from its board. It runs read-only in the user\'s own folder: you can read files and answer, but you cannot edit files or run commands here. If the user wants changes made, tell them to use "Continue as task", which forks this conversation into its own git worktree.';
 
 function taskPrompt(task: TaskDoc, mode: AgentMode): string {
   const fm = task.frontmatter;

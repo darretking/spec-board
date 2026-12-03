@@ -37,6 +37,10 @@ export interface FakeRunnerOptions {
   script?: (ctx: FakeTurnContext) => FakeStep[];
   /** If true, send() during a running turn returns 'queued' and delivers after turn_end. */
   queueMidTurn?: boolean;
+  /** false: no fork() (the orchestrator falls back to forkSession: true per launch) */
+  canFork?: boolean;
+  /** the session id a forkSession launch reports (default: a fresh one) */
+  forkReportsId?: (opts: StartSessionOptions) => string;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -79,7 +83,7 @@ class FakeSession implements AgentSessionHandle {
   ) {
     this.mode = opts.mode;
     queueMicrotask(() => {
-      this.events.push({ type: 'session', sessionId: opts.resumeSessionId ?? this.sessionId });
+      this.events.push({ type: 'session', sessionId: opts.forkSession ? (cfg.forkReportsId?.(opts) ?? this.sessionId) : (opts.resumeSessionId ?? this.sessionId) });
       void this.runTurn([opts.prompt]);
     });
   }
@@ -207,7 +211,17 @@ class FakeSession implements AgentSessionHandle {
 export class FakeAgentRunner implements AgentRunner {
   readonly name = 'fake';
   readonly started: StartSessionOptions[] = [];
-  constructor(private readonly cfg: FakeRunnerOptions = {}) {}
+  /** M10 review #2: fork calls (source id, dir) when `canFork` */
+  readonly forks: { sessionId: string; dir: string; newId: string }[] = [];
+  readonly fork?: (sessionId: string, dir: string) => Promise<string>;
+  constructor(private readonly cfg: FakeRunnerOptions = {}) {
+    if (cfg.canFork !== false)
+      this.fork = async (sessionId, dir) => {
+        const newId = `fork-${randomUUID()}`;
+        this.forks.push({ sessionId, dir, newId });
+        return newId;
+      };
+  }
 
   start(opts: StartSessionOptions): AgentSessionHandle {
     this.started.push(opts);

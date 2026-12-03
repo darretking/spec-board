@@ -349,7 +349,7 @@ export class ProjectService {
     try {
       this.watcher = fs.watch(this.gitDir, { persistent: false }, (_ev, file) => {
         const f = String(file ?? '');
-        if (f && !/^(HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply)$/.test(f)) return;
+        if (f && !/^(HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|SQUASH_MSG|rebase-merge|rebase-apply)$/.test(f)) return;
         if (this.watchTimer) clearTimeout(this.watchTimer);
         this.watchTimer = setTimeout(() => {
           this.watchTimer = null;
@@ -582,7 +582,7 @@ export class ProjectService {
 
   // ------------------------------------------------------------------ requests
 
-  createRequest(actor: Actor, input: { text: string; title?: string; taskDefaults?: TaskDefaults }): RequestDoc {
+  createRequest(actor: Actor, input: { text: string; title?: string; taskDefaults?: TaskDefaults; terminalLabel?: string }): RequestDoc {
     this.assertWritable();
     const text = input.text.trim();
     if (!text) throw new ServiceError('A request needs some text.', 'invalid', 400);
@@ -591,6 +591,12 @@ export class ProjectService {
     const id = this.repo.nextId('REQ');
     const doc = newRequest({ id, title, text });
     if (actor !== 'user') doc.frontmatter.created_by = actor;
+    // M10 (R9-13): filed by a terminal client (created_by agent, no auto-clarify)
+    if (input.terminalLabel !== undefined) {
+      doc.frontmatter.created_by = 'agent';
+      doc.frontmatter.created_via = 'terminal';
+      doc.frontmatter.terminal_label = oneLine(input.terminalLabel).slice(0, 60);
+    }
     if (input.taskDefaults) doc.frontmatter.task_defaults = input.taskDefaults;
     this.repo.writeRequest(doc);
     this.changed([id], `add ${id} ${title}`);
@@ -1727,7 +1733,8 @@ export class ProjectService {
    * while the checkout is off base or when git can't tell whether the commit landed.
    */
   async recoverPendingOps(): Promise<number> {
-    const ops = this.store.pendingOps(this.id);
+    // M9: merge ops (R9-3) are reconciled by TaskGitOps; only accepts are restored here
+    const ops = this.store.pendingOps(this.id).filter((o) => o.kind === 'accept');
     if (!ops.length) return 0;
     const st = this.repoState().state;
     if (st === 'off_base' || st === 'mid_op') {

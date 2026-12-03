@@ -24,6 +24,8 @@ export interface PolicyContext {
   platform?: NodeJS.Platform;
   /** test hook: the user's home directory for ~ / $HOME expansion (default os.homedir()) */
   homeDir?: string;
+  /** R9-13: Claude Code's config dir (default env CLAUDE_CONFIG_DIR); null = not set */
+  claudeConfigDir?: string | null;
 }
 
 export type Decision = { allow: true } | { allow: false; message: string };
@@ -187,7 +189,23 @@ function secretTargets(ctx: PolicyContext, win: boolean): { secret: string[]; db
   return { secret: [...secret], db: [...db] };
 }
 
+/** R9-13: ~/.claude.json (MCP server entries incl. terminal tokens) and the CLAUDE_CONFIG_DIR tree. */
+function claudeConfigTargets(ctx: PolicyContext, win: boolean): { files: string[]; dirs: string[] } {
+  const home = ctx.homeDir ?? os.homedir();
+  const dir = ctx.claudeConfigDir === undefined ? (process.env.CLAUDE_CONFIG_DIR ?? null) : ctx.claudeConfigDir;
+  const files = [canonical(path.join(home, '.claude.json'), ctx.cwd, win)];
+  const dirs: string[] = [];
+  if (dir && dir.trim()) {
+    dirs.push(canonical(expandHome(dir, home), ctx.cwd, win));
+    files.push(canonical(path.join(expandHome(dir, home), '.claude.json'), ctx.cwd, win));
+  }
+  return { files, dirs };
+}
+
 function secretHit(canon: string, ctx: PolicyContext, win: boolean): string | null {
+  const cc = claudeConfigTargets(ctx, win);
+  if (cc.files.some((f) => canon === f || canon.startsWith(f + '.')) || cc.dirs.some((d) => inside(canon, d)))
+    return 'Access to Claude Code\'s configuration (~/.claude.json, CLAUDE_CONFIG_DIR) is not allowed.';
   const t = secretTargets(ctx, win);
   if (t.secret.some((s) => inside(canon, s))) return 'Access to Specboard secrets is not allowed.';
   for (const db of t.db) {
@@ -560,6 +578,11 @@ function shellDecision(role: AgentRole, mode: AgentMode, cmd: string, ctx: Polic
   // Review #2: every token is canonicalized against cwd (with ~ / $HOME expansion).
   if (commandNames(cmd, ctx.secretDir, win)) return deny('Commands may not reference the Specboard secrets directory.');
   if (commandNames(cmd, ctx.dbPath, win)) return deny('Commands may not reference the Specboard database.');
+  {
+    const cc = claudeConfigTargets(ctx, win);
+    if ([...cc.files, ...cc.dirs].some((x) => commandNames(cmd, x, win)) || /(^|[\s'"=/\\])\.claude\.json\b/i.test(cmd))
+      return deny('Commands may not reference Claude Code\'s configuration (~/.claude.json, CLAUDE_CONFIG_DIR).');
+  }
   if (guardRoot && (commandNames(cmd, ctx.projectRoot, win) || commandNames(cmd, rootCanon, win))) return deny("Commands may not reference the user's checkout; work in your worktree.");
   for (const s of segs) {
     for (const t of s) {

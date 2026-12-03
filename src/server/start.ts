@@ -12,6 +12,7 @@ import { Scheduler } from '../orchestrator/scheduler.js';
 import type { AgentRunner } from '../agent/types.js';
 import { WorktreeManager } from '../git/worktree.js';
 import { buildApp, VERSION } from './app.js';
+import { TaskGitOps } from '../core/git-ops.js';
 import type { FastifyInstance } from 'fastify';
 
 export interface ServerInfo {
@@ -32,6 +33,8 @@ export interface RunningServer {
   registry: ProjectRegistry;
   orchestrator: Orchestrator;
   bus: EventBus;
+  /** M9: git & PR actions (PR poller) */
+  gitOps: TaskGitOps;
   close(): Promise<void>;
 }
 
@@ -147,7 +150,9 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
 
   const wanted = opts.port ?? store.getSettings().port;
   let bound = wanted;
-  const app = await buildApp({ store, bus, registry, orchestrator, token, port: () => bound, webRoot: opts.webRoot, instanceId, scheduler });
+  // M9: git & PR actions (Changes, Merge, PRs, cleanup, PR-merged poller)
+  const gitOps = new TaskGitOps({ registry, store, orchestrator, worktrees, bus, home });
+  const app = await buildApp({ store, bus, registry, orchestrator, token, port: () => bound, webRoot: opts.webRoot, instanceId, scheduler, worktrees, home, gitOps });
 
   if (wanted !== 0 && !(await portFree(wanted))) {
     registry.close();
@@ -162,12 +167,16 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
       process.stderr.write(`specboard: recovery for ${p.id} failed: ${e instanceof Error ? e.message : String(e)}\n`);
     }
   }
+  // R9-3: interrupted merges are reconciled via the Specboard-Task trailer before serving.
+  await gitOps.reconcile().catch((e) => process.stderr.write(`specboard: merge reconciliation failed: ${e instanceof Error ? e.message : String(e)}\n`));
   // D-31: recover before serving (the first request sees the rebuilt queue).
   orchestrator.recover();
   // review #13: intake requests filed while no server ran start clarifying (auto_clarify)
   orchestrator.autoClarifyPending();
   // C2 / R6-4: catch-up tick now (missed slots run once), then every 30 s
   if (!opts.noScheduler) scheduler.start();
+  // A3: PR-merged detection on start, then every 60 s while some PR is open
+  if (!opts.noScheduler) gitOps.startPoller();
   await app.listen({ host: '127.0.0.1', port: wanted });
   const addr = app.server.address();
   bound = typeof addr === 'object' && addr ? addr.port : wanted;
@@ -194,6 +203,7 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     if (closed) return;
     closed = true;
     scheduler.stop();
+    gitOps.stopPoller();
     await orchestrator.shutdown();
     registry.close();
     for (const s of registry.all()) await s.committer.flush().catch(() => undefined);
@@ -205,5 +215,5 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     }
   };
 
-  return { url: `http://127.0.0.1:${bound}`, port: bound, token, instanceId, app, store, registry, orchestrator, bus, close };
+  return { url: `http://127.0.0.1:${bound}`, port: bound, token, instanceId, app, store, registry, orchestrator, bus, gitOps, close };
 }

@@ -7,10 +7,14 @@ import type { SeqEvent } from '../../src/server/events';
 import type { ReviewStage } from '../../src/model/types';
 import type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView } from '../../src/core/spec-reads';
 import type { ChangelogEntry } from '../../src/core/spec-files';
+import type { ChangesView, MergeResult, PrInfo, StaleWorktree } from '../../src/core/git-ops';
+import type { FileChange } from '../../src/git/changes';
+import type { OutsideView, AdoptedView } from '../../src/core/outside';
 
 export type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
 export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
 export type { ReviewRow, ScheduleView, ScheduleRunRow, UsageReport };
+export type { ChangesView, MergeResult, PrInfo, StaleWorktree, FileChange, OutsideView, AdoptedView };
 
 /** M6 (A2): what the Review tab shows. */
 export interface ReviewState {
@@ -63,7 +67,46 @@ export interface TaskDefaultsInput {
   startNow: boolean;
 }
 
+/** M10 (B1): a terminal token row (the token itself is shown once, at creation). */
+export interface TerminalTokenView {
+  id: number;
+  label: string;
+  projectId: string | null;
+  scope: 'project' | 'user';
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
 export const api = {
+  // ---- M9: git & PR actions
+  changes: (pid: string, tid: string, expand: string[] = []) =>
+    call<ChangesView>('GET', `/api/projects/${pid}/tasks/${tid}/changes${expand.length ? `?${expand.map((e) => `expand=${encodeURIComponent(e)}`).join('&')}` : ''}`),
+  revertChange: (pid: string, tid: string, body: { path: string; hunkIndex: number | null; headSha: string }) =>
+    call<{ ok: true; commit: string; turnId: number }>('POST', `/api/projects/${pid}/tasks/${tid}/changes/revert`, body),
+  merge: (pid: string, tid: string) => call<MergeResult>('POST', `/api/projects/${pid}/tasks/${tid}/merge`, {}),
+  resolveConflicts: (pid: string, tid: string) => call<{ ok: true; conflicts: string[]; started: boolean }>('POST', `/api/projects/${pid}/tasks/${tid}/resolve-conflicts`, {}),
+  prInfo: (pid: string, tid: string, refresh = false) => call<PrInfo>('GET', `/api/projects/${pid}/tasks/${tid}/pr${refresh ? '?refresh=1' : ''}`),
+  openPr: (pid: string, tid: string) => call<{ ok: true; pr: { number: number; url: string } }>('POST', `/api/projects/${pid}/tasks/${tid}/pr`, {}),
+  updatePr: (pid: string, tid: string) => call<{ ok: true; pr: { number: number; url: string } }>('POST', `/api/projects/${pid}/tasks/${tid}/pr/update`, {}),
+  openIn: (pid: string, tid: string, what: 'editor' | 'terminal') => call<{ ok: true; path: string }>('POST', `/api/projects/${pid}/tasks/${tid}/open`, { what }),
+  cleanupTask: (pid: string, tid: string, deleteBranch: boolean, force = false) =>
+    call<{ ok: true; removedWorktree: boolean; deletedBranch: boolean }>('POST', `/api/projects/${pid}/tasks/${tid}/cleanup`, { deleteBranch, force }),
+  staleWorktrees: () => call<{ worktrees: StaleWorktree[] }>('GET', '/api/cleanup'),
+  cleanStale: (items: { projectId: string; entityId: string; force?: boolean }[]) => call<{ ok: true; removed: string[]; failed: { entityId: string; error: string }[] }>('POST', '/api/cleanup', { items }),
+  // ---- M10: terminal tokens and outside sessions
+  terminalTokens: () => call<{ tokens: TerminalTokenView[] }>('GET', '/api/terminal-tokens'),
+  createTerminalToken: (body: { label: string; projectId?: string; scope: 'project' | 'user' }) =>
+    call<{ token: string; tokenInfo: TerminalTokenView; command: string; cwd: string | null; warning: string }>('POST', '/api/terminal-tokens', body),
+  revokeTerminalToken: (id: number) => call<void>('DELETE', `/api/terminal-tokens/${id}`),
+  outside: (pid: string) => call<{ sessions: OutsideView[]; adopted: AdoptedView[] }>('GET', `/api/projects/${pid}/outside`),
+  continueOutside: (pid: string, sid: string, text: string, fork: boolean) =>
+    call<{ ok: true; entityId: string; forked: boolean }>('POST', `/api/projects/${pid}/outside/${encodeURIComponent(sid)}/continue`, { text, fork }),
+  continueAsTask: (pid: string, sid: string, body: { text: string; title?: string; request?: string | null }) =>
+    call<{ ok: true; taskId: string; requestId: string }>('POST', `/api/projects/${pid}/outside/${encodeURIComponent(sid)}/continue-as-task`, body),
+  adoptedMessage: (pid: string, eid: string, text: string) => call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/adopted/${eid}/messages`, { text }),
+  stopAdopted: (pid: string, eid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/adopted/${eid}/stop`, {}),
+
   projects: () => call<ProjectSummary[]>('GET', '/api/projects'),
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
   patchProject: (pid: string, patch: { autoPickup?: boolean }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),

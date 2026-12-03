@@ -497,7 +497,7 @@ export class WorktreeManager {
         const unmerged = (await gOk(top, ['diff', '--name-only', '--diff-filter=U', '-z'])).split('\0').filter(Boolean);
         const recorded = this.store
           .subtaskMerges(svc.id, taskId)
-          .filter((m) => m.kind === 'merge' && !m.mergeSha)
+          .filter((m) => (m.kind === 'merge' || m.kind === 'base') && !m.mergeSha)
           .flatMap((m) => m.conflictPaths);
         const paths = [...new Set([...recorded, ...unmerged])];
         const marked = paths.filter((f) => !isBinaryFile(path.join(top, f)) && hasConflictMarkers(path.join(top, f)));

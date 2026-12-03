@@ -41,6 +41,8 @@ export interface SessionRow {
   round: number;
   /** M5 (R5-13): create_todo calls made by this session */
   todoCount: number;
+  /** M10 review #2: the source Claude session of a fork that has not produced its own id yet */
+  forkSource: string | null;
 }
 
 export type TurnStatus = 'running' | 'done' | 'error' | 'interrupted' | 'undone';
@@ -63,6 +65,8 @@ export interface TurnRow {
   costUsd: number | null;
   /** uuid of the user message that opened the turn (R4-8 resumeDropsTurn) */
   firstUserUuid: string | null;
+  /** M9 (R9-6): 'agent' (a session turn) or 'revert' (a server-made Revert commit) */
+  kind: 'agent' | 'revert';
 }
 
 export interface WorktreeRow {
@@ -182,8 +186,8 @@ export interface SubtaskMergeRow {
   projectId: string;
   leadTask: string;
   subtask: string;
-  /** 'checkpoint' (create_subtask / merge_subtask snapshot commit) or 'merge' */
-  kind: 'checkpoint' | 'merge';
+  /** 'checkpoint' (create_subtask / merge_subtask snapshot commit), 'merge', or 'base' (M9 Resolve with agent: the target merged into the task branch) */
+  kind: 'checkpoint' | 'merge' | 'base';
   /** null while a conflicted merge is still in progress (R6-8) */
   mergeSha: string | null;
   turnId: number | null;
@@ -288,6 +292,10 @@ export interface Settings {
   setup_timeout_s: number;
   /** M4 (§2): read-only commands the reviewer may run (token-exact prefixes) */
   reviewer_bash_allow: string[];
+  /** M9 (A3): the GitHub CLI as an argv prefix (default ["gh"]); tests point it at a fake script */
+  gh_command: string[];
+  /** M9 (R9-8): git push timeout */
+  push_timeout_s: number;
 }
 
 export const MODEL_ROLE_KEYS = ['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer'] as const;
@@ -308,6 +316,8 @@ export function defaultSettings(): Settings {
     model_reviewer: null,
     setup_timeout_s: 600,
     reviewer_bash_allow: ['npm test', 'npm run test', 'npm run lint', 'pnpm test', 'yarn test', 'pytest', 'cargo test', 'go test'],
+    gh_command: ['gh'],
+    push_timeout_s: 600,
   };
 }
 
@@ -359,6 +369,15 @@ export function validateSettingsPatch(patch: Record<string, unknown>): Partial<S
           throw new Error('reviewer_bash_allow must be an array of plain commands (no shell operators)');
         out.reviewer_bash_allow = (v as string[]).map((x) => x.trim());
         break;
+      case 'gh_command':
+        if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === 'string' && x.length > 0 && !/[\r\n\0]/.test(x)))
+          throw new Error('gh_command must be a non-empty array of strings (the gh executable and optional leading arguments)');
+        out.gh_command = v as string[];
+        break;
+      case 'push_timeout_s':
+        if (!Number.isInteger(v) || (v as number) < 10 || (v as number) > 7200) throw new Error('push_timeout_s must be 10–7200');
+        out.push_timeout_s = v as number;
+        break;
       default:
         throw new Error(`unknown setting: ${k}`);
     }
@@ -400,6 +419,7 @@ function toSession(r: Record<string, unknown>): SessionRow {
     rewindNote: (r.rewind_note as string | null) ?? null,
     round: Number(r.round ?? 0),
     todoCount: Number(r.todo_count ?? 0),
+    forkSource: (r.fork_source as string | null) ?? null,
   };
 }
 function toTurn(r: Record<string, unknown>): TurnRow {
@@ -421,6 +441,7 @@ function toTurn(r: Record<string, unknown>): TurnRow {
     cacheWriteTokens: Number(r.cache_write_tokens),
     costUsd: r.cost_usd === null || r.cost_usd === undefined ? null : Number(r.cost_usd),
     firstUserUuid: (r.first_user_uuid as string | null) ?? null,
+    kind: r.kind === 'revert' ? 'revert' : 'agent',
   };
 }
 function toReview(r: Record<string, unknown>): ReviewRow {
@@ -593,7 +614,7 @@ export class Store {
   }
   updateSession(
     id: string,
-    patch: Partial<Pick<SessionRow, 'status' | 'claudeSessionId' | 'mode' | 'mcpToken' | 'cwd' | 'resumeAt' | 'dropTurnUuid' | 'rewindNote'>>,
+    patch: Partial<Pick<SessionRow, 'status' | 'claudeSessionId' | 'mode' | 'mcpToken' | 'cwd' | 'resumeAt' | 'dropTurnUuid' | 'rewindNote' | 'forkSource'>>,
   ): void {
     const cols: string[] = [];
     const vals: unknown[] = [];
@@ -606,6 +627,7 @@ export class Store {
       resumeAt: 'resume_at',
       dropTurnUuid: 'drop_turn_uuid',
       rewindNote: 'rewind_note',
+      forkSource: 'fork_source',
     };
     for (const [k, v] of Object.entries(patch)) {
       cols.push(`${map[k]} = ?`);
@@ -848,7 +870,7 @@ export class Store {
   }
 
   // subtask merges and checkpoints (R6-8, R6-9)
-  addSubtaskMerge(m: { projectId: string; leadTask: string; subtask: string; kind: 'checkpoint' | 'merge'; mergeSha: string | null; turnId: number | null; conflictPaths?: string[] }): number {
+  addSubtaskMerge(m: { projectId: string; leadTask: string; subtask: string; kind: 'checkpoint' | 'merge' | 'base'; mergeSha: string | null; turnId: number | null; conflictPaths?: string[] }): number {
     return this.db.run(
       'INSERT INTO subtask_merges (project_id, lead_task, subtask, kind, merge_sha, turn_id, created_at, conflict_paths) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       m.projectId,
@@ -1321,4 +1343,219 @@ export class Store {
       ]),
     );
   }
+
+  // ---------------------------------------------------------------- M9: pull requests (A3, R9-9, R9-10)
+  getPr(projectId: string, taskId: string): PrRow | undefined {
+    const r = this.db.get('SELECT * FROM prs WHERE project_id = ? AND task_id = ?', projectId, taskId);
+    return r ? toPr(r) : undefined;
+  }
+  prs(filter: { projectId?: string; states?: PrRow['state'][] } = {}): PrRow[] {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (filter.projectId) {
+      where.push('project_id = ?');
+      args.push(filter.projectId);
+    }
+    if (filter.states?.length) {
+      where.push(`state IN (${filter.states.map(() => '?').join(',')})`);
+      args.push(...filter.states);
+    }
+    return this.db.all(`SELECT * FROM prs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at`, ...args).map(toPr);
+  }
+  upsertPr(p: Omit<PrRow, 'createdAt' | 'updated' | 'note' | 'mergedSha'> & { note?: string | null; mergedSha?: string | null }): PrRow {
+    const t = nowIso();
+    this.db.run(
+      `INSERT INTO prs (project_id, task_id, number, url, repo, host, head_ref, base, head_sha, state, body, note, merged_sha, created_at, updated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, task_id) DO UPDATE SET number = excluded.number, url = excluded.url, repo = excluded.repo, host = excluded.host,
+         head_ref = excluded.head_ref, base = excluded.base, head_sha = excluded.head_sha, state = excluded.state, body = excluded.body,
+         note = excluded.note, merged_sha = excluded.merged_sha, updated = excluded.updated`,
+      p.projectId,
+      p.taskId,
+      p.number,
+      p.url,
+      p.repo,
+      p.host,
+      p.headRef,
+      p.base,
+      p.headSha,
+      p.state,
+      p.body,
+      p.note ?? null,
+      p.mergedSha ?? null,
+      t,
+      t,
+    );
+    return this.getPr(p.projectId, p.taskId)!;
+  }
+  updatePr(projectId: string, taskId: string, patch: Partial<Pick<PrRow, 'headSha' | 'state' | 'body' | 'note' | 'mergedSha'>>): void {
+    const map: Record<string, string> = { headSha: 'head_sha', state: 'state', body: 'body', note: 'note', mergedSha: 'merged_sha' };
+    const cols: string[] = [];
+    const vals: unknown[] = [];
+    for (const [k, v] of Object.entries(patch)) {
+      cols.push(`${map[k]} = ?`);
+      vals.push(v);
+    }
+    if (!cols.length) return;
+    cols.push('updated = ?');
+    vals.push(nowIso());
+    this.db.run(`UPDATE prs SET ${cols.join(', ')} WHERE project_id = ? AND task_id = ?`, ...vals, projectId, taskId);
+  }
+
+  // M9 (R9-11): what a merge recorded as merged (branch deletion only when the tip still equals it)
+  recordMerge(m: { projectId: string; taskId: string; strategy: string; mergedSha: string; resultSha: string | null; target: string }): void {
+    this.db.run(
+      `INSERT INTO merge_records (project_id, task_id, strategy, merged_sha, result_sha, target, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, task_id) DO UPDATE SET strategy = excluded.strategy, merged_sha = excluded.merged_sha, result_sha = excluded.result_sha, target = excluded.target, created_at = excluded.created_at`,
+      m.projectId,
+      m.taskId,
+      m.strategy,
+      m.mergedSha,
+      m.resultSha,
+      m.target,
+      nowIso(),
+    );
+  }
+  mergeRecord(projectId: string, taskId: string): { strategy: string; mergedSha: string; resultSha: string | null; target: string; createdAt: string } | undefined {
+    const r = this.db.get('SELECT * FROM merge_records WHERE project_id = ? AND task_id = ?', projectId, taskId);
+    return r
+      ? { strategy: r.strategy as string, mergedSha: r.merged_sha as string, resultSha: (r.result_sha as string | null) ?? null, target: r.target as string, createdAt: r.created_at as string }
+      : undefined;
+  }
+
+  /** R9-6: a server-made turn (revert) on a synthetic session row (role 'revert', never resumed). */
+  addRevertTurn(t: { projectId: string; entityId: string; requestId: string | null; cwd: string; commitBefore: string; commitAfter: string; summary: string }): TurnRow {
+    const s = this.createSession({ projectId: t.projectId, entityId: t.entityId, requestId: t.requestId, role: 'revert', cwd: t.cwd, mode: 'edit' });
+    this.updateSession(s.id, { status: 'ended' });
+    const turn = this.startTurn(s.id, null, t.commitBefore, null);
+    this.db.run("UPDATE turns SET kind = 'revert' WHERE id = ?", turn.id);
+    this.endTurn(turn.id, { status: 'done', summary: t.summary, commitAfter: t.commitAfter });
+    return this.getTurn(turn.id)!;
+  }
+
+  // ---------------------------------------------------------------- M10: terminal tokens (B1, R9-13)
+  addTerminalToken(t: { label: string; hash: string; projectId: string | null }): TerminalTokenRow {
+    const { lastInsertRowid } = this.db.run('INSERT INTO terminal_tokens (label, hash, project_id, created_at) VALUES (?, ?, ?, ?)', t.label, t.hash, t.projectId, nowIso());
+    return this.terminalTokens().find((x) => x.id === lastInsertRowid)!;
+  }
+  terminalTokens(): TerminalTokenRow[] {
+    return this.db.all('SELECT * FROM terminal_tokens ORDER BY id').map(toToken);
+  }
+  terminalTokenByHash(hash: string): (TerminalTokenRow & { hash: string }) | undefined {
+    const r = this.db.get('SELECT * FROM terminal_tokens WHERE hash = ?', hash);
+    return r ? { ...toToken(r), hash: r.hash as string } : undefined;
+  }
+  revokeTerminalToken(id: number): boolean {
+    return this.db.run('UPDATE terminal_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL', nowIso(), id).changes > 0;
+  }
+  touchTerminalToken(id: number): void {
+    this.db.run('UPDATE terminal_tokens SET last_used_at = ? WHERE id = ?', nowIso(), id);
+  }
+  addTerminalItem(tokenId: number, projectId: string, entityId: string): void {
+    this.db.run('INSERT OR IGNORE INTO terminal_items (token_id, project_id, entity_id, created_at) VALUES (?, ?, ?, ?)', tokenId, projectId, entityId, nowIso());
+  }
+  terminalOwns(tokenId: number, projectId: string, entityId: string): boolean {
+    return !!this.db.get('SELECT 1 AS x FROM terminal_items WHERE token_id = ? AND project_id = ? AND entity_id = ?', tokenId, projectId, entityId);
+  }
+
+  // ---------------------------------------------------------------- M10: adopted sessions and tasks (R9-1)
+  adoptTask(projectId: string, taskId: string, sourceSessionId: string, sourceCwd: string | null): void {
+    this.db.run(
+      'INSERT OR REPLACE INTO adopted_tasks (project_id, task_id, source_session_id, source_cwd, created_at) VALUES (?, ?, ?, ?, ?)',
+      projectId,
+      taskId,
+      sourceSessionId,
+      sourceCwd,
+      nowIso(),
+    );
+  }
+  adoptedTask(projectId: string, taskId: string): { sourceSessionId: string; sourceCwd: string | null } | undefined {
+    const r = this.db.get('SELECT * FROM adopted_tasks WHERE project_id = ? AND task_id = ?', projectId, taskId);
+    return r ? { sourceSessionId: r.source_session_id as string, sourceCwd: (r.source_cwd as string | null) ?? null } : undefined;
+  }
+  /** Every Claude session id Specboard knows for a project (its own sessions, adopted ones, adopted-task sources). */
+  knownClaudeSessionIds(projectId: string): Set<string> {
+    const ids = new Set<string>();
+    for (const r of this.db.all<{ c: string | null }>('SELECT claude_session_id AS c FROM sessions WHERE project_id = ?', projectId)) if (r.c) ids.add(r.c);
+    for (const r of this.db.all<{ c: string | null }>('SELECT t.claude_session_id AS c FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.project_id = ?', projectId)) if (r.c) ids.add(r.c);
+    for (const r of this.db.all<{ c: string }>('SELECT source_session_id AS c FROM adopted_tasks WHERE project_id = ?', projectId)) ids.add(r.c);
+    return ids;
+  }
+  setSessionMeta(id: string, meta: { title?: string | null; fork?: boolean }): void {
+    if (meta.title !== undefined) this.db.run('UPDATE sessions SET title = ? WHERE id = ?', meta.title, id);
+    if (meta.fork !== undefined) this.db.run('UPDATE sessions SET fork = ? WHERE id = ?', meta.fork ? 1 : 0, id);
+  }
+  sessionMeta(id: string): { title: string | null; fork: boolean } {
+    const r = this.db.get<{ title: string | null; fork: number }>('SELECT title, fork FROM sessions WHERE id = ?', id);
+    return { title: r?.title ?? null, fork: r?.fork === 1 };
+  }
+  adoptedSessions(projectId: string): SessionRow[] {
+    return this.db
+      .all("SELECT * FROM sessions WHERE project_id = ? AND origin = 'adopted' ORDER BY created_at DESC, rowid DESC", projectId)
+      .map(toSession);
+  }
+}
+
+// ---------- M9/M10 rows ----------
+
+export type PrState = 'open' | 'merged' | 'closed' | 'merged_pending';
+export interface PrRow {
+  projectId: string;
+  taskId: string;
+  number: number;
+  url: string;
+  /** owner/name of the repository the PR lives in (R9-10) */
+  repo: string;
+  /** GitHub host derived from the remote URL (R9-8) */
+  host: string;
+  /** the --head value (`<owner>:<branch>` for forks) */
+  headRef: string;
+  base: string;
+  /** the branch sha of the last successful push (R9-9) */
+  headSha: string | null;
+  state: PrState;
+  body: string;
+  note: string | null;
+  mergedSha: string | null;
+  createdAt: string;
+  updated: string;
+}
+function toPr(r: Record<string, unknown>): PrRow {
+  return {
+    projectId: r.project_id as string,
+    taskId: r.task_id as string,
+    number: Number(r.number),
+    url: r.url as string,
+    repo: r.repo as string,
+    host: r.host as string,
+    headRef: r.head_ref as string,
+    base: r.base as string,
+    headSha: (r.head_sha as string | null) ?? null,
+    state: r.state as PrState,
+    body: r.body as string,
+    note: (r.note as string | null) ?? null,
+    mergedSha: (r.merged_sha as string | null) ?? null,
+    createdAt: r.created_at as string,
+    updated: r.updated as string,
+  };
+}
+
+export interface TerminalTokenRow {
+  id: number;
+  label: string;
+  /** null = a user-scope token (explicit opt-in, R9-13) */
+  projectId: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+function toToken(r: Record<string, unknown>): TerminalTokenRow {
+  return {
+    id: Number(r.id),
+    label: r.label as string,
+    projectId: (r.project_id as string | null) ?? null,
+    createdAt: r.created_at as string,
+    lastUsedAt: (r.last_used_at as string | null) ?? null,
+    revokedAt: (r.revoked_at as string | null) ?? null,
+  };
 }

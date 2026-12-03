@@ -1,0 +1,252 @@
+// Settings sections for M9/M10: "Use from your terminal" (terminal tokens, R9-13) and "Clean up"
+// (stale worktrees with sizes, R9-11).
+import { useEffect, useState } from 'preact/hooks';
+import { api, ApiError, type ProjectSummary, type StaleWorktree, type TerminalTokenView } from './api';
+
+type Toast = (msg: string, error?: boolean) => void;
+const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
+
+const size = (n: number) => (n > 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n > 1e3 ? `${(n / 1e3).toFixed(0)} kB` : `${n} B`);
+
+export function TerminalSection({ projects, toast }: { projects: ProjectSummary[]; toast: Toast }) {
+  const [tokens, setTokens] = useState<TerminalTokenView[]>([]);
+  const [label, setLabel] = useState('');
+  const [project, setProject] = useState(projects[0]?.id ?? '');
+  const [userScope, setUserScope] = useState(false);
+  const [created, setCreated] = useState<{ command: string; cwd: string | null; warning: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () =>
+    api
+      .terminalTokens()
+      .then((t) => setTokens(t.tokens))
+      .catch(() => undefined);
+  useEffect(() => void load(), []);
+  const name = (pid: string | null) => (pid ? (projects.find((p) => p.id === pid)?.name ?? pid) : 'all projects');
+  return (
+    <section class="section" aria-label="Use from your terminal">
+      <h3>Use from your terminal</h3>
+      <p class="hint">
+        Lets Claude Code in a terminal file requests and todos on this board, wait for them and message them. A token is bound to one project and its command adds the server for that project's
+        folder only (<span class="mono">--scope local</span>).
+      </p>
+      <form
+        class="token-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setBusy(true);
+          api
+            .createTerminalToken({ label: label.trim(), scope: userScope ? 'user' : 'project', ...(userScope ? {} : { projectId: project }) })
+            .then((r) => {
+              setCreated({ command: r.command, cwd: r.cwd, warning: r.warning });
+              setLabel('');
+              void load();
+            })
+            .catch((err) => toast(errMsg(err), true))
+            .finally(() => setBusy(false));
+        }}
+      >
+        <label class="field">
+          <span>Label</span>
+          <input value={label} placeholder="e.g. my laptop" onInput={(e) => setLabel((e.target as HTMLInputElement).value)} />
+        </label>
+        <label class="field">
+          <span>Project</span>
+          <select value={project} disabled={userScope} onChange={(e) => setProject((e.target as HTMLSelectElement).value)}>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" checked={userScope} onChange={(e) => setUserScope((e.target as HTMLInputElement).checked)} /> All projects (user scope — opt-in)
+        </label>
+        <div class="actions">
+          <button class="btn primary" type="submit" disabled={busy || !label.trim() || (!userScope && !project)}>
+            Create token
+          </button>
+        </div>
+      </form>
+      {created && (
+        <div class="banner token-once" role="status">
+          <p>
+            {created.cwd ? (
+              <>
+                Run this in <span class="mono">{created.cwd}</span>:
+              </>
+            ) : (
+              'Run this in any terminal:'
+            )}
+          </p>
+          <pre class="mono command">{created.command}</pre>
+          <div class="actions">
+            <button
+              class="btn"
+              onClick={() =>
+                void navigator.clipboard
+                  .writeText(created.command)
+                  .then(() => toast('Copied'))
+                  .catch(() => toast('Copy failed; select the text instead', true))
+              }
+            >
+              Copy
+            </button>
+            <button class="btn" onClick={() => setCreated(null)}>
+              Done
+            </button>
+          </div>
+          <p class="hint">{created.warning}</p>
+        </div>
+      )}
+      {tokens.length > 0 && (
+        <table class="list-table">
+          <thead>
+            <tr>
+              <th>Label</th>
+              <th>Scope</th>
+              <th>Last used</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {tokens.map((t) => (
+              <tr key={t.id}>
+                <td>{t.label}</td>
+                <td>{name(t.projectId)}</td>
+                <td>{t.revokedAt ? 'revoked' : t.lastUsedAt ? new Date(t.lastUsedAt).toLocaleString() : 'never'}</td>
+                <td>
+                  {!t.revokedAt && (
+                    <button
+                      class="btn danger small"
+                      onClick={() => {
+                        if (!confirm(`Revoke the token "${t.label}"? Terminals using it stop working.`)) return;
+                        void api
+                          .revokeTerminalToken(t.id)
+                          .then(load)
+                          .catch((e) => toast(errMsg(e), true));
+                      }}
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+}
+
+export function CleanupSection({ projects, toast }: { projects: ProjectSummary[]; toast: Toast }) {
+  const [list, setList] = useState<StaleWorktree[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  /** review #4: dirty items need an explicit per-item force */
+  const [forced, setForced] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const key = (w: StaleWorktree) => `${w.projectId}/${w.entityId}`;
+  const load = () =>
+    api
+      .staleWorktrees()
+      .then((r) => {
+        setList(r.worktrees);
+        setPicked(new Set());
+        setForced(new Set());
+      })
+      .catch((e) => toast(errMsg(e), true));
+  return (
+    <section class="section" aria-label="Clean up">
+      <h3>Clean up</h3>
+      <p class="hint">Worktrees of done or abandoned tasks (and of tasks that no longer exist). Branches are kept.</p>
+      <div class="actions">
+        <button class="btn" onClick={() => void load()}>
+          {list ? 'Refresh' : 'Find stale worktrees'}
+        </button>
+      </div>
+      {list && list.length === 0 && <span class="hint">Nothing to clean up.</span>}
+      {list && list.length > 0 && (
+        <>
+          <table class="list-table">
+            <thead>
+              <tr>
+                <th />
+                <th>Worktree</th>
+                <th>Why</th>
+                <th>Size</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((w) => (
+                <tr key={key(w)}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${w.entityId}`}
+                      checked={picked.has(key(w))}
+                      onChange={(e) => {
+                        const next = new Set(picked);
+                        if ((e.target as HTMLInputElement).checked) next.add(key(w));
+                        else next.delete(key(w));
+                        setPicked(next);
+                      }}
+                    />
+                  </td>
+                  <td>
+                    <span class="mono">{w.entityId}</span> · {projects.find((p) => p.id === w.projectId)?.name ?? w.projectId}
+                  </td>
+                  <td>
+                    {w.reason}
+                    {w.dirty.length > 0 && (
+                      <div class="dirty-note">
+                        <span>Uncommitted files: </span>
+                        <span class="mono">{w.dirty.slice(0, 8).join(', ')}{w.dirty.length > 8 ? ', …' : ''}</span>
+                        <label class="toggle">
+                          <input
+                            type="checkbox"
+                            aria-label={`Remove  anyway, losing these files`}
+                            checked={forced.has(key(w))}
+                            onChange={(e) => {
+                              const next = new Set(forced);
+                              if ((e.target as HTMLInputElement).checked) next.add(key(w));
+                              else next.delete(key(w));
+                              setForced(next);
+                            }}
+                          />{' '}
+                          Remove anyway (these files are lost)
+                        </label>
+                      </div>
+                    )}
+                  </td>
+                  <td>{size(w.size)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div class="actions">
+            <button
+              class="btn danger"
+              disabled={busy || picked.size === 0}
+              onClick={() => {
+                if (!confirm(`Remove ${picked.size} worktree(s)? Their branches are kept.`)) return;
+                setBusy(true);
+                const items = list.filter((w) => picked.has(key(w))).map((w) => ({ projectId: w.projectId, entityId: w.entityId, force: forced.has(key(w)) }));
+                api
+                  .cleanStale(items)
+                  .then((r) => {
+                    toast(`Removed ${r.removed.length}${r.failed.length ? `; ${r.failed.length} failed: ${r.failed.map((f) => `${f.entityId} (${f.error})`).join(', ')}` : ''}`, r.failed.length > 0);
+                    void load();
+                  })
+                  .catch((e) => toast(errMsg(e), true))
+                  .finally(() => setBusy(false));
+              }}
+            >
+              Remove selected
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

@@ -250,6 +250,67 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE subtask_merges ADD COLUMN conflict_paths TEXT;
   `,
+  // 7: M9 pull requests (A3, R9-9, R9-10), merge records (R9-11), revert turns (R9-6);
+  //    M10 terminal tokens (B1, R9-13), adopted tasks (R9-1)
+  `
+  CREATE TABLE prs (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    host TEXT NOT NULL,
+    head_ref TEXT NOT NULL,
+    base TEXT NOT NULL,
+    head_sha TEXT,
+    state TEXT NOT NULL DEFAULT 'open',
+    body TEXT NOT NULL DEFAULT '',
+    note TEXT,
+    merged_sha TEXT,
+    created_at TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_id)
+  );
+  CREATE TABLE merge_records (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    merged_sha TEXT NOT NULL,
+    result_sha TEXT,
+    target TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_id)
+  );
+  ALTER TABLE turns ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent';
+  CREATE TABLE terminal_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL,
+    hash TEXT NOT NULL UNIQUE,
+    project_id TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+  );
+  CREATE TABLE terminal_items (
+    token_id INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (token_id, project_id, entity_id)
+  );
+  CREATE TABLE adopted_tasks (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    source_session_id TEXT NOT NULL,
+    source_cwd TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_id)
+  );
+  ALTER TABLE sessions ADD COLUMN title TEXT;
+  ALTER TABLE sessions ADD COLUMN fork INTEGER NOT NULL DEFAULT 0;
+  `,
+  // 8: M10 review — a fork that has not produced a new session id yet (never resume the source)
+  `ALTER TABLE sessions ADD COLUMN fork_source TEXT;`,
 ];
 
 export type Row = Record<string, unknown>;

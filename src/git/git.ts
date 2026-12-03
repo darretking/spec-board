@@ -172,7 +172,8 @@ export const git = {
     }
     const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
     const branch = m ? m[1]! : null;
-    const midOp = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'].some((f) =>
+    // R9-2: a pending `merge --squash` (SQUASH_MSG) is mid-op too
+    const midOp = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'SQUASH_MSG'].some((f) =>
       fs.existsSync(path.join(gitDir, f)),
     );
     if (midOp) return { state: 'mid_op', branch };

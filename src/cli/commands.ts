@@ -280,7 +280,7 @@ export function registerServerCommands(program: Command, io: { out: Line; err: L
     });
 
   program
-    .command('demo-seed', { hidden: true })
+    .command('demo-seed')
     .description('create the "Dream App" demo repo with sample board data')
     .argument('<dir>', 'folder to create (must not exist or be empty)')
     .action(async (dir: string) => {

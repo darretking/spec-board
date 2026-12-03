@@ -335,3 +335,26 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.5; }
 .th-btn { background: none; border: 0; padding: 0; font: inherit; font-weight: 600; color: inherit; cursor: pointer; min-height: 0; }
 .usage-line { margin: 4px 0; }
 .usage-table tr.sub-row td { color: var(--grey); padding-left: 22px; }
+
+/* ---- M9: Changes tab and git actions ---- */
+.changes { gap: 10px; }
+.file-list { list-style: none; margin: 0; padding: 0; font-size: 13px; display: flex; flex-direction: column; gap: 2px; }
+.file-list a { color: var(--ink); overflow-wrap: anywhere; }
+.add-count { color: var(--add-fg); font-family: var(--mono); font-size: 12px; }
+.del-count { color: var(--burgundy); font-family: var(--mono); font-size: 12px; }
+.diff-file-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hunk-head { align-items: center; position: relative; }
+.hunk-head .diff-text { flex: 1; }
+.hunk-revert { opacity: 0; margin: 2px 6px; }
+.hunk:hover .hunk-revert, .hunk-revert:focus-visible, .hunk:focus-within .hunk-revert { opacity: 1; }
+@media (hover: none) { .hunk-revert { opacity: 1; } }
+.btn.link { text-decoration: none; display: inline-flex; align-items: center; }
+
+/* ---- M10: outside sessions and terminal tokens ---- */
+.outside-row { margin: 16px 0 8px; border: 1px dashed var(--cloud); border-radius: 10px; background: var(--white); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.outside-head { display: flex; flex-direction: column; gap: 2px; }
+.outside-cards { display: flex; flex-wrap: wrap; gap: 8px; }
+.outside-cards .card { width: 240px; }
+.token-form { display: flex; flex-direction: column; gap: 8px; }
+.token-once { color: var(--ink); background: var(--white); border-color: var(--fire); display: flex; flex-direction: column; gap: 6px; }
+.command { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--chefs-hat); padding: 8px 10px; border-radius: 6px; margin: 0; font-size: 12px; }

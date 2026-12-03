@@ -35,6 +35,13 @@ export interface StartSessionOptions {
   resumeAtMessageId?: string;
   /** undo rewind (R4-8): SDK `resumeDropsTurn` (prompt uuid of the turn being discarded) */
   resumeDropsTurn?: string;
+  /** M10 (R9-1, R9-14): resume into a new session id (SDK `forkSession`) */
+  forkSession?: boolean;
+  /**
+   * M10 (R9-1): a read-only role may run with cwd inside the user's checkout (Continue of an
+   * outside session). Never honoured for the implementer.
+   */
+  readOnlyInPlace?: boolean;
   /** Specboard tools served in-process as the `specboard` MCP server (M5) */
   tools?: SpecboardToolset;
   env?: Record<string, string>;
@@ -107,6 +114,11 @@ export interface AgentSessionHandle {
 export interface AgentRunner {
   readonly name: string;
   start(opts: StartSessionOptions): AgentSessionHandle;
+  /**
+   * M10 review #2: fork a stored Claude session into a new session id (looked up in `dir`).
+   * Absent: the orchestrator passes `forkSession: true` on every launch until a new id appears.
+   */
+  fork?(sessionId: string, dir: string): Promise<string>;
 }
 
 export const ZERO_USAGE: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };

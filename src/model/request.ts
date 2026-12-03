@@ -15,6 +15,8 @@ export const REQUEST_KEYS = [
   'skip_reason',
   'proposal_skipped',
   'created_by',
+  'created_via',
+  'terminal_label',
   'task_defaults',
   'created',
   'updated',
@@ -102,6 +104,8 @@ export function readRequestFrontmatter(data: unknown, path?: string): RequestFro
   const proposalSkipped = f.optBoolean('proposal_skipped');
   if (proposalSkipped !== undefined) fm.proposal_skipped = proposalSkipped;
   if (f.has('created_by')) fm.created_by = f.oneOf('created_by', ACTORS);
+  if (f.has('created_via')) fm.created_via = f.oneOf('created_via', ['terminal'] as const);
+  if (f.has('terminal_label')) fm.terminal_label = f.string('terminal_label');
   if (f.has('task_defaults')) fm.task_defaults = readTaskDefaults(f.obj.task_defaults, path);
   return orderKeys({ ...fm, ...f.extras(REQUEST_KEYS) }, REQUEST_KEYS) as unknown as RequestFrontmatter;
 }

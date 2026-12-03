@@ -4,6 +4,7 @@ import { Markdown } from './Markdown';
 import { allowedTaskEvents } from '../../src/state/machine';
 import { taskContextFor } from './Board';
 import { ReviewTab } from './Review';
+import { ChangesTab, cleanup, GitActions } from './GitTabs';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -127,12 +128,7 @@ export function TaskDetail({
             Stop
           </button>
         )}
-        <button class="btn" disabled title="Merge arrives in milestone 9">
-          Merge
-        </button>
-        <button class="btn" disabled title="Open PR arrives in milestone 9">
-          Open PR
-        </button>
+        <GitActions pid={pid} task={task} target={ctx.mergeTarget} refreshKey={`${task.updated}:${task.status}:${reconnect}`} toast={toast} />
         {task.status === 'review' && (
           <button
             class="btn undo"
@@ -145,12 +141,6 @@ export function TaskDetail({
             Undo turn
           </button>
         )}
-        <button class="btn" disabled title="Open in editor arrives in milestone 9">
-          Open in editor
-        </button>
-        <button class="btn" disabled title="Open in terminal arrives in milestone 9">
-          Open in terminal
-        </button>
         {allowed.has('abandon') && (
           <button
             class="btn danger"
@@ -168,6 +158,8 @@ export function TaskDetail({
                   if (!confirm(`${task.id} has open subtasks. Abandoning it also abandons:\n${subs}`)) return;
                   await api.abandonTask(pid, task.id, list.map((x) => x.id));
                 }
+                // A5: abandoned work — offer to clean up (the unmerged branch is kept unless confirmed)
+                if (task.branch && confirm(`Remove ${task.id}'s worktree now?`)) await cleanup(pid, { ...task, status: 'abandoned' }, toast);
               }, `${task.id} abandoned`);
             }}
           >
@@ -244,7 +236,7 @@ export function TaskDetail({
         </div>
       )}
 
-      {tab === 'changes' && <div class="placeholder">The Changes tab (diff with per-change Revert) arrives in milestone 9.</div>}
+      {tab === 'changes' && <ChangesTab pid={pid} task={task} refreshKey={`${task.updated}:${reconnect}:${liveForTask.length}`} toast={toast} />}
       {tab === 'review' && <ReviewTab pid={pid} taskId={task.id} statusLine={task.statusLine} refreshKey={`${task.updated}:${task.status}:${reconnect}:${liveForTask.length}`} />}
       {tab === 'usage' && <UsageTable turns={turns} />}
 

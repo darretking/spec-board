@@ -97,6 +97,8 @@ export interface Runtime {
   pid: string;
   svc: ProjectService;
   events: SeqEvent[];
+  /** M4: the worktree manager (when worktrees: true) */
+  worktrees?: WorktreeManager;
   close(): Promise<void>;
 }
 
@@ -135,6 +137,7 @@ export function makeRuntime(
     pid,
     svc,
     events,
+    worktrees,
     async close() {
       await orch.shutdown();
       registry.close();

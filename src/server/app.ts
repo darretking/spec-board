@@ -16,6 +16,13 @@ import { changelog, listProposals, proposalDetail, specFile, specTree } from '..
 import { Scheduler, normalizeRule } from '../orchestrator/scheduler.js';
 import { usageReport } from '../core/usage.js';
 import type { ScheduleTemplate } from '../db/store.js';
+import type { WorktreeManager } from '../git/worktree.js';
+import { TaskGitOps } from '../core/git-ops.js';
+import { OutsideSessions, type SessionSource } from '../core/outside.js';
+import { CALLS_PER_MINUTE, claudeMcpAddCommand, TerminalTokens, type TerminalIdentity } from '../mcp/terminal.js';
+import { createTerminalHandler, serveMcp } from '../mcp/http.js';
+import { localhostHostValidation, localhostOriginValidation } from '@modelcontextprotocol/fastify';
+import { specboardHome } from '../config/paths.js';
 
 export const VERSION = '0.1.0';
 
@@ -31,6 +38,19 @@ export interface AppDeps {
   instanceId?: string;
   /** M8: schedules (start.ts starts its ticker; tests may pass none) */
   scheduler?: Scheduler;
+  /** M9: git worktrees (Changes, Merge, PRs, cleanup) and SPECBOARD_HOME */
+  worktrees?: WorktreeManager;
+  home?: string;
+  /** M9: the git/PR actions (start.ts builds one and runs its PR poller) */
+  gitOps?: TaskGitOps;
+  /** M9 (A4): editor/terminal launcher seam */
+  spawn?: (argv: string[], opts: { cwd: string }) => Promise<void>;
+  /** M10: outside sessions (tests inject a fake session source) */
+  outside?: OutsideSessions;
+  sessionSource?: SessionSource;
+  terminalTokens?: TerminalTokens;
+  /** tests: wait_todo long-poll limit */
+  mcpWaitMs?: number;
 }
 
 const USER_TASK_EVENTS = new Set(['start', 'stop', 'abandon', 'confirm_plan', 'revise_plan']);
@@ -66,6 +86,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
   const cookieName = () => `sb_${deps.port()}`;
   const canonical = () => `http://127.0.0.1:${deps.port()}`;
+  // M9 / M10 services (tests may inject them)
+  const gitOps =
+    deps.gitOps ??
+    new TaskGitOps({ registry, store, orchestrator, worktrees: deps.worktrees, bus, home: deps.home ?? specboardHome(), spawn: deps.spawn });
+  const outside = deps.outside ?? new OutsideSessions({ registry, store, orchestrator, home: deps.home ?? specboardHome(), source: deps.sessionSource });
+  const terminalTokens = deps.terminalTokens ?? new TerminalTokens(store);
+  const mcpHandler = createTerminalHandler({ registry, store, orchestrator, tokens: terminalTokens, waitMs: deps.mcpWaitMs }, VERSION);
+  const mcpCallers = new WeakMap<FastifyRequest, TerminalIdentity>();
 
   // ---------------------------------------------------------------- hardening
   app.addHook('onRequest', async (req, reply) => {
@@ -87,6 +115,22 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     }
 
     const url = req.url;
+    // M10 (R5-8, R9-13, R9-15): the terminal MCP endpoint — terminal tokens only, never a browser
+    if (url === '/mcp' || url.startsWith('/mcp?') || url.startsWith('/mcp/')) {
+      if (req.method !== 'POST') return reply.code(405).header('Allow', 'POST').send({ error: 'Method not allowed: the MCP endpoint is stateless (POST only).', code: 'method_not_allowed' });
+      const origin = req.headers.origin;
+      if (origin !== undefined && origin !== canonical()) return reply.code(403).send({ error: 'Cross-origin request refused.', code: 'bad_origin' });
+      const authz = req.headers.authorization ?? '';
+      const bt = authz.startsWith('Bearer ') ? authz.slice(7).trim() : '';
+      if (bt && safeEqual(bt, token)) return reply.code(401).send({ error: 'The Specboard user token is not accepted on /mcp; create a terminal token in Settings.', code: 'unauthorised' });
+      const who = bt ? terminalTokens.verify(bt) : null;
+      if (!who) return reply.code(401).header('WWW-Authenticate', 'Bearer').send({ error: 'Not authorised: a valid terminal token is required.', code: 'unauthorised' });
+      const ct = (req.headers['content-type'] ?? '').toLowerCase();
+      if (!ct.startsWith('application/json')) return reply.code(415).send({ error: 'Requests must be application/json.', code: 'bad_content_type' });
+      if (!terminalTokens.allowCall(who.tokenId)) return reply.code(429).header('Retry-After', '60').send({ error: `Rate limit: at most ${CALLS_PER_MINUTE} calls per minute per token.`, code: 'rate_limited' });
+      mcpCallers.set(req, who);
+      return;
+    }
     if (!url.startsWith('/api/')) {
       // Token bootstrap: /?token=… sets the cookie and redirects to /.
       const q = url.indexOf('?');
@@ -338,6 +382,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       return { ok: true, abandoned: r.abandoned, task: p.snapshot().tasks.find((t) => t.id === tid) };
     }
     if (ev.type === 'start') {
+      // R9-3: no start while a git action (merge, revert, PR, undo) holds the task
+      orchestrator.ops.assertFree(p.id, tid);
       // R4-9: a subtask starts from its lead's branch, so the lead needs one first.
       const t = p.getTask(tid).frontmatter;
       if (t.parent_task && !p.repo.readTask(t.parent_task)?.frontmatter.branch && p.repoState().state !== 'not_repo') {
@@ -389,6 +435,130 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/restart', async (req) => {
     svc(req.params.pid);
     orchestrator.restartSession(req.params.pid, req.params.tid);
+    return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- M9: git & PR actions
+  app.get<{ Params: PT; Querystring: { expand?: string | string[] } }>('/api/projects/:pid/tasks/:tid/changes', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    const e = req.query?.expand;
+    const expand = (Array.isArray(e) ? e : e ? [e] : []).filter((x) => typeof x === 'string');
+    return gitOps.changes(req.params.pid, req.params.tid, { expand });
+  });
+  app.post<{ Params: PT; Body: { path?: unknown; hunkIndex?: unknown; headSha?: unknown } }>('/api/projects/:pid/tasks/:tid/changes/revert', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    const b = req.body ?? {};
+    if (typeof b.path !== 'string' || !b.path) throw new ServiceError('path is required', 'invalid', 400);
+    if (typeof b.headSha !== 'string' || !/^[0-9a-f]{7,64}$/.test(b.headSha)) throw new ServiceError('headSha is required', 'invalid', 400);
+    if (b.hunkIndex !== null && b.hunkIndex !== undefined && !Number.isInteger(b.hunkIndex)) throw new ServiceError('hunkIndex must be an integer or null (whole file)', 'invalid', 400);
+    const r = await gitOps.revert(req.params.pid, req.params.tid, { path: b.path, hunkIndex: (b.hunkIndex as number | null | undefined) ?? null, headSha: b.headSha });
+    return { ok: true, ...r };
+  });
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/merge', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    return gitOps.merge(req.params.pid, req.params.tid);
+  });
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/resolve-conflicts', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    return { ok: true, ...(await gitOps.resolveWithAgent(req.params.pid, req.params.tid)) };
+  });
+  app.get<{ Params: PT; Querystring: { refresh?: string } }>('/api/projects/:pid/tasks/:tid/pr', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    return gitOps.prInfo(req.params.pid, req.params.tid, { refresh: req.query?.refresh === '1' });
+  });
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/pr', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    const { body: _body, ...pr } = await gitOps.openPr(req.params.pid, req.params.tid);
+    return { ok: true, pr };
+  });
+  app.post<{ Params: PT }>('/api/projects/:pid/tasks/:tid/pr/update', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    const { body: _body, ...pr } = await gitOps.updatePr(req.params.pid, req.params.tid);
+    return { ok: true, pr };
+  });
+  app.post<{ Params: PT; Body: { what?: unknown } }>('/api/projects/:pid/tasks/:tid/open', async (req) => {
+    const what = req.body?.what;
+    if (what !== 'editor' && what !== 'terminal') throw new ServiceError('what must be "editor" or "terminal"', 'invalid', 400);
+    const r = await gitOps.open(req.params.pid, req.params.tid, what);
+    return { ok: true, path: r.path };
+  });
+  app.post<{ Params: PT; Body: { deleteBranch?: unknown; force?: unknown } }>('/api/projects/:pid/tasks/:tid/cleanup', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    return { ok: true, ...(await gitOps.cleanupTask(req.params.pid, req.params.tid, { deleteBranch: req.body?.deleteBranch === true, force: req.body?.force === true })) };
+  });
+  app.get('/api/cleanup', async () => ({ worktrees: await gitOps.staleWorktrees() }));
+  app.post<{ Body: { items?: unknown } }>('/api/cleanup', async (req) => {
+    const items = req.body?.items;
+    if (!Array.isArray(items) || !items.every((x) => x && typeof x.projectId === 'string' && typeof x.entityId === 'string'))
+      throw new ServiceError('items must be a list of {projectId, entityId}', 'invalid', 400);
+    return { ok: true, ...(await gitOps.cleanStale((items as { projectId: string; entityId: string; force?: unknown }[]).map((x) => ({ projectId: x.projectId, entityId: x.entityId, force: x.force === true })))) };
+  });
+
+  // ---------------------------------------------------------------- M10: terminal tokens (B1, R9-13)
+  const tokenView = (t: ReturnType<typeof store.terminalTokens>[number]) => ({ ...t, scope: t.projectId ? 'project' : 'user' });
+  app.get('/api/terminal-tokens', async () => ({ tokens: store.terminalTokens().map(tokenView) }));
+  app.post<{ Body: { label?: unknown; projectId?: unknown; scope?: unknown } }>('/api/terminal-tokens', async (req) => {
+    const b = req.body ?? {};
+    if (typeof b.label !== 'string' || !b.label.trim()) throw new ServiceError('label is required', 'invalid', 400);
+    const scope = b.scope === 'user' ? 'user' : 'project';
+    let projectId: string | null = null;
+    let cwd: string | null = null;
+    if (scope === 'project') {
+      if (typeof b.projectId !== 'string') throw new ServiceError('projectId is required for a project token (user-scope tokens are an explicit opt-in: scope "user")', 'invalid', 400);
+      const p = svc(b.projectId);
+      projectId = p.id;
+      cwd = p.root;
+    }
+    const { token: tok, row } = terminalTokens.mint(b.label, projectId);
+    return {
+      token: tok,
+      tokenInfo: tokenView(row),
+      command: claudeMcpAddCommand(deps.port(), tok, scope === 'project' ? 'local' : 'user'),
+      cwd,
+      warning: 'The token is shown once. Running this command stores it in Claude Code’s configuration and in your shell history; revoke it here if it leaks.',
+    };
+  });
+  app.delete<{ Params: { id: string } }>('/api/terminal-tokens/:id', async (req, reply) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || !store.terminalTokens().some((t) => t.id === id)) throw new ServiceError('Token not found.', 'not_found', 404);
+    store.revokeTerminalToken(id);
+    return reply.code(204).send();
+  });
+
+  // ---------------------------------------------------------------- M10: outside sessions (B2, R9-1, R9-14)
+  app.get<{ Params: P }>('/api/projects/:pid/outside', async (req) => {
+    svc(req.params.pid);
+    return { sessions: await outside.list(req.params.pid), adopted: outside.adopted(req.params.pid) };
+  });
+  app.post<{ Params: { pid: string; sid: string }; Body: { text?: unknown; fork?: unknown } }>('/api/projects/:pid/outside/:sid/continue', async (req) => {
+    svc(req.params.pid);
+    const text = req.body?.text;
+    if (typeof text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
+    return { ok: true, ...(await outside.continue(req.params.pid, req.params.sid, { text, fork: req.body?.fork === true })) };
+  });
+  app.post<{ Params: { pid: string; sid: string }; Body: { text?: unknown; title?: unknown; request?: unknown } }>('/api/projects/:pid/outside/:sid/continue-as-task', async (req) => {
+    svc(req.params.pid);
+    const b = req.body ?? {};
+    return {
+      ok: true,
+      ...(await outside.continueAsTask(req.params.pid, req.params.sid, {
+        text: typeof b.text === 'string' ? b.text : '',
+        title: typeof b.title === 'string' ? b.title : undefined,
+        request: typeof b.request === 'string' ? b.request : null,
+      })),
+    };
+  });
+  app.post<{ Params: { pid: string; eid: string }; Body: { text?: unknown } }>('/api/projects/:pid/adopted/:eid/messages', async (req) => {
+    svc(req.params.pid);
+    if (!/^OUT-[0-9a-f]{8}$/.test(req.params.eid)) throw new ServiceError('Not an adopted session.', 'not_found', 404);
+    const text = req.body?.text;
+    if (typeof text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
+    return { delivery: await orchestrator.sendMessage(req.params.pid, req.params.eid, text) };
+  });
+  app.post<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/adopted/:eid/stop', async (req) => {
+    svc(req.params.pid);
+    if (!/^OUT-[0-9a-f]{8}$/.test(req.params.eid)) throw new ServiceError('Not an adopted session.', 'not_found', 404);
+    await orchestrator.stop(req.params.pid, req.params.eid);
     return { ok: true };
   });
 
@@ -531,12 +701,26 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     req.raw.on('close', end);
   });
 
+  // ---------------------------------------------------------------- M10: terminal MCP endpoint
+  // Routed before the static handler; the onRequest hook already checked Host, Origin, the
+  // terminal token, JSON and the rate limit (R5-8, R9-13).
+  // defence in depth: the MCP SDK's own Fastify DNS-rebinding hooks run on the route too (R9-15)
+  app.post('/mcp', { onRequest: [localhostHostValidation(), localhostOriginValidation()] }, async (req, reply) => {
+    const who = mcpCallers.get(req);
+    if (!who) return reply.code(401).send({ error: 'Not authorised.', code: 'unauthorised' });
+    return serveMcp(mcpHandler, req, reply, canonical(), who);
+  });
+  app.addHook('onClose', async () => {
+    gitOps.stopPoller();
+    await mcpHandler.close().catch(() => undefined);
+  });
+
   // ---------------------------------------------------------------- static SPA
   const webRoot = deps.webRoot ?? defaultWebRoot();
   if (fs.existsSync(path.join(webRoot, 'index.html'))) {
     await app.register(fastifyStatic, { root: webRoot, prefix: '/', index: ['index.html'] });
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found', code: 'not_found' });
+      if (req.url.startsWith('/api/') || req.url.startsWith('/mcp')) return reply.code(404).send({ error: 'Not found', code: 'not_found' });
       return reply.type('text/html').sendFile('index.html');
     });
   } else {

@@ -36,6 +36,10 @@ export interface RequestFrontmatter {
   proposal_skipped?: boolean;
   /** who filed the request; absent = user (D-3, D-12) */
   created_by?: Actor;
+  /** M10 (R9-13): 'terminal' = filed by a terminal Claude Code client over /mcp */
+  created_via?: 'terminal';
+  /** M10 (R9-13): the label of the terminal token that filed it */
+  terminal_label?: string;
   /** options from the New request dialog, applied to tasks created for this request (D-13) */
   task_defaults?: TaskDefaults;
   created: string; // ISO 8601 with offset
@@ -297,7 +301,7 @@ export type Column = (typeof COLUMNS)[number];
 export type ReviewStage = 'plan' | 'changes';
 
 /** How a task came to exist (D-3). */
-export const CREATED_VIA = ['user', 'planner', 'todo', 'subtask', 'schedule'] as const;
+export const CREATED_VIA = ['user', 'planner', 'todo', 'subtask', 'schedule', 'adopted'] as const;
 export type CreatedVia = (typeof CREATED_VIA)[number];
 
 /** New-request dialog options stored on the request (D-13). */

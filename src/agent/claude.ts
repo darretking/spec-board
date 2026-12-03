@@ -46,6 +46,8 @@ export interface ClaudeRunnerSettings {
 export interface ClaudeRunnerOptions {
   /** inject the SDK `query` (tests); default: the installed SDK's */
   query?: QueryFn;
+  /** inject the SDK `forkSession` (tests); default: the installed SDK's */
+  forkSession?: (sessionId: string, opts: { dir?: string }) => Promise<{ sessionId: string }>;
   /** SPECBOARD_HOME (secret dir and DB are derived from it) */
   home: string;
   /** current settings (read at each session start) */
@@ -134,6 +136,17 @@ export class ClaudeAgentRunner implements AgentRunner {
     this.started.push(opts);
     return new ClaudeSession(opts, this.cfg);
   }
+
+  /**
+   * M10 review #2: fork a stored session into a new one up front (SDK `forkSession(sessionId,
+   * {dir})` → `{sessionId}`, sdk.d.ts 0.3.335) so a retry never resumes the source.
+   */
+  async fork(sessionId: string, dir: string): Promise<string> {
+    const fn = this.cfg.forkSession ?? (await import('@anthropic-ai/claude-agent-sdk')).forkSession;
+    const r = await fn(sessionId, { dir });
+    if (!r?.sessionId) throw new Error(`Could not fork session ${sessionId}.`);
+    return r.sessionId;
+  }
 }
 
 type Phase = 'running' | 'between';
@@ -200,7 +213,8 @@ class ClaudeSession implements AgentSessionHandle {
     const win = process.platform === 'win32';
     const cwdC = canonical(opts.cwd, opts.cwd, win);
     const rootC = canonical(opts.projectRoot, opts.cwd, win);
-    if (cwdC === rootC || cwdC.startsWith(rootC + '/')) throw new Error(`Refusing to run an agent inside the project checkout (${opts.cwd}).`);
+    const inPlace = opts.readOnlyInPlace === true && opts.role !== 'implementer'; // R9-1: read-only Continue
+    if (!inPlace && (cwdC === rootC || cwdC.startsWith(rootC + '/'))) throw new Error(`Refusing to run an agent inside the project checkout (${opts.cwd}).`);
     this.ctx = {
       cwd: opts.cwd,
       projectRoot: opts.projectRoot,
@@ -269,6 +283,7 @@ class ClaudeSession implements AgentSessionHandle {
     };
     if (typeof model === 'string' && model) options.model = model;
     if (o.resumeSessionId) options.resume = o.resumeSessionId;
+    if (o.resumeSessionId && o.forkSession) options.forkSession = true; // R9-1 / R9-14
     if (o.resumeSessionId && o.resumeAtMessageId) options.resumeSessionAt = o.resumeAtMessageId;
     if (o.resumeSessionId && o.resumeAtMessageId && o.resumeDropsTurn) options.resumeDropsTurn = o.resumeDropsTurn;
     if (o.tools?.length) {
