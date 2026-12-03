@@ -1,58 +1,122 @@
 # Specboard
 
-A local, spec-driven Kanban board that runs complex coding projects end to end with
-**Claude Code** as the agent. You describe what you want; Specboard clarifies it with you, plans
-it into small tasks plus a spec change you approve, runs each task as its own Claude Code session
-in its own git worktree, and keeps one living specification per project.
+Specboard is a local, spec-driven Kanban board that runs your coding work with **Claude Code** as
+the agent. You describe what you want; Specboard clarifies it with you, plans it into small tasks
+with an independent AI review of the plan, runs each task as its own Claude Code session in its own
+git worktree, and keeps one living specification per repository. It is for developers who already
+use Claude Code and want larger changes planned, reviewed and merged step by step, with every
+decision left to them.
 
-- **Intake and clarification** — a clarifier agent asks you questions (in batches of up to 4)
-  until it is at least 90% sure what you want.
-- **Planning** — a planner writes acceptance criteria, a plan, small tasks and **one** spec
-  proposal. You approve plan and spec together.
-- **Running the work** — each task is a Claude Code session in its own worktree and branch, with
-  an optional read-only plan step you confirm, optional AI review rounds, and Merge or Open PR at
-  the end. Only you merge.
-- **One living spec** — `spec/` in your repo is the single source of truth. Agents propose
-  changes; nothing in the spec changes until you accept.
+![The Specboard board: one row per request, columns from Intake to Done, cards that need you and a running task](docs/images/board-light.png)
 
 Everything runs on your machine: a server on `127.0.0.1`, opened in your browser.
 
----
+## What you can do
 
-## Requirements
+- **File a request** and answer the clarifier's questions (up to 4 at a time) until it is at least
+  90% sure what you want.
+- **Approve a plan**: acceptance criteria, small tasks and **one** spec proposal, checked first by
+  an independent plan reviewer. You accept or reject plan and spec together.
+- **Run tasks** in their own worktree and branch: a read-only plan you confirm, the implementation,
+  an optional AI review of the changes, then **Merge** or **Open PR**. Only you merge.
+- **Keep one living spec**: `spec/` in your repo is the source of truth; agents propose changes and
+  nothing changes until you accept.
+- **See what needs you**: a count in the header, the tab title and the favicon, browser
+  notifications, and **J** / **Shift+J** to jump to the next card or project.
+- **Let it run**: **Auto** picks up planned tasks when agent slots are free; **schedules** repeat a
+  task hourly, daily, on weekdays or weekly.
+- **Review and undo**: per-file diffs with **Revert** for a hunk or a file, and **Undo turn**.
+- **Watch the cost**: tokens and estimated cost per task, request and project, plus your Claude
+  plan-limit windows when Claude Code reports them.
+- **Work from your terminal**: connect the Claude Code in your terminal to the board over MCP, and
+  pick up your own Claude Code sessions with **Continue** or **Continue as task**.
+- **Try it safely**: a bundled demo project, safe project removal, light and dark themes.
+
+## How it works
+
+```
+ You                    Agents                                  Your repo
+ ───                    ──────                                  ─────────
+ New request ─────────► Clarifier asks questions (≤4 a round)
+ Answer        ◄──────┘ until it is ≥ 90% sure
+                        Planner: criteria, plan, tasks,
+                        one spec proposal
+                        Plan reviewer (separate session)
+                        checks it; the planner revises
+ Accept and commit ◄─── Proposal with the review attached ────► spec/ commit
+ Start / Auto ────────► Each task: own worktree and branch
+ Confirm plan  ◄─────── Read-only plan (AI plan review)
+                        Implementation, AI review of the changes
+ Merge / Open PR ◄───── Ready for review ─────────────────────► merge or GitHub PR
+```
+
+A task is **Done** when its branch is merged, by **Merge** or by a pull request that GitHub
+reports as merged. A request is Done when all its tasks are.
+
+## Screenshots
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/board-dark.png" alt="The board in the dark theme"><br>The board in the dark theme. Amber cards need you.</td>
+<td width="50%"><img src="docs/images/project-menu.png" alt="The project menu open in the sidebar"><br>The project menu: switch projects, add one, or remove the current one.</td>
+</tr>
+<tr>
+<td><img src="docs/images/request-questions.png" alt="A request panel with three clarifier questions and answer options"><br>A request being clarified: pick an option or type your own answer.</td>
+<td><img src="docs/images/task-plan.png" alt="A task panel on the Plan tab with Confirm plan and Revise buttons"><br>A task's read-only plan, already approved by the AI plan review, waiting for you.</td>
+</tr>
+<tr>
+<td><img src="docs/images/proposal-plan-review.png" alt="The Proposals view with a proposal open, showing its plan review findings"><br>A proposal with its independent plan review: verdict, round and findings by area.</td>
+<td><img src="docs/images/task-review.png" alt="The Review tab of a task with an approved review and two low-severity findings"><br>The AI review of a task's plan and changes, with findings by file and line.</td>
+</tr>
+<tr>
+<td><img src="docs/images/spec.png" alt="The Spec view with a file tree, changed and new badges, and a rendered spec page"><br>The spec: files a pending proposal would change are flagged; each page lists its tasks.</td>
+<td><img src="docs/images/usage.png" alt="The Usage view with totals, plan-limit windows and tokens per day"><br>Usage: tokens and estimated cost, plan-limit windows, per request and per task.</td>
+</tr>
+<tr>
+<td><img src="docs/images/settings-appearance.png" alt="The Settings page with the Appearance section at the top"><br>Settings, with Appearance (theme and density) at the top.</td>
+<td></td>
+</tr>
+</table>
+
+The full guide with more screenshots is [docs/manual.html](docs/manual.html) (download it and open
+it in a browser; it is self-contained).
+
+## Quick start
+
+### Requirements
 
 | Tool | Why | Check |
 |---|---|---|
 | Node.js ≥ 22.13 | runs Specboard (uses the built-in `node:sqlite`) | `node --version` |
 | git | worktrees, branches, commits | `git --version` |
-| Claude Code login | the agents. Specboard uses the Agent SDK's bundled Claude Code and **your own login** — log in once with the `claude` CLI or the Claude desktop app | `specboard doctor` |
+| Claude Code login | the agents. Specboard uses the Agent SDK's bundled Claude Code and **your own login**: log in once with the `claude` CLI or the Claude desktop app | `specboard doctor` |
 | GitHub CLI `gh` (optional) | Open PR / Update PR. Without it the PR buttons are disabled with a reason | `gh auth status` |
 | Git for Windows bash (Windows, optional) | only if your repo uses `.specboard/setup.sh` (`setup.ps1` works without it) | `specboard doctor` |
 
 macOS, Linux and Windows 11 are supported.
 
-## Install
+### Install
 
 ```sh
-git clone <this repo> specboard && cd specboard
+git clone https://github.com/darretking/spec-board.git specboard && cd specboard
 npm install
 npm run build
 npm link            # puts `specboard` on your PATH (or use: node dist/cli/index.js …)
 specboard doctor    # checks node, git, gh, Claude Code, the port and the runtime folder
 ```
 
-`specboard doctor --probe` additionally runs one tiny real Claude Code turn to prove your login
-works (it costs a few cents).
+`specboard doctor --probe` also runs one tiny real Claude Code turn to prove your login works (it
+costs a few cents).
 
-## Quick start
+### Try the demo project
 
-See it first: `specboard start`, then click **Try the demo project** on the welcome screen (or run
+Run `specboard start`, then click **Try the demo project** on the welcome screen (or run
 `specboard demo`). It installs "Dream App", a small app whose request REQ-001 already went through
-the whole flow (clarified, planned, two tasks merged, one ready to start). The demo ships inside
-Specboard as a pinned git bundle — nothing is downloaded — and nothing starts by itself. Remove it
+the whole flow: clarified, planned, two tasks merged and one ready to start. The demo ships inside
+Specboard as a pinned git bundle, so nothing is downloaded, and nothing starts by itself. Remove it
 any time in **Settings → Remove this project** (with its folder, when nothing of yours is in it).
 
-On your own repository:
+### Use it on your own repository
 
 ```sh
 cd path/to/your-project        # a git repository
@@ -60,6 +124,8 @@ specboard init                 # creates board/ and spec/ (idempotent, never ove
 git add board spec && git commit -m "Add Specboard"
 specboard start                # starts the server and opens the board in your browser
 ```
+
+You can also add a repository from the project menu: **Add project…**.
 
 Then in the browser: **+ New request** → describe what you want → answer the clarifier's
 questions → review the proposal (**Accept and commit** or **Reject with reason…**) → start the
@@ -74,17 +140,25 @@ branches. Only the demo's folder can be deleted, after safety checks.
 
 ## The board
 
+- **Sidebar**: the project menu (switch, **Add project…**, **Try the demo project**,
+  **Remove this project…**), then the views grouped as Work (Board, Requests, Proposals, Spec),
+  Activity (Usage, Schedules, Changelog) and Settings. The footer shows the base branch and how
+  many agents are running. **Collapse** shrinks it to icons; on a narrow window it is a drawer.
 - **Swimlanes**: one row per request; columns Intake · Clarifying · Planned · In Progress ·
   Review · Done. Subtasks are nested under their lead card. Your own Claude Code sessions in the
   project appear in an **Outside the board** row.
-- **Card colours**: an orange-red outline means an agent is running; an amber outline means the
-  card **needs you** (a plan to confirm, a question, a proposal, finished work, or an error).
+- **Cards**: a running card shows a dot and what the agent is doing; an amber edge means the card
+  **needs you** (a plan to confirm, a question, a proposal, finished work, or an error); a red edge
+  marks an error or a blocked card, a green edge done work.
 - **Needs you**: the count is in the header, in the tab title (`(3) Specboard`) and on the
   favicon; you get browser notifications while the tab is in the background. Press **J** to open
-  the next card that needs you (oldest first), **Shift+J** for the next project.
+  the next card that needs you (oldest first), **Shift+J** for the next project. The header filter
+  shows All, Needs you, Plan reviews or one request.
 - **Drag** a Planned card to In Progress to start it, or back to Planned to stop it.
 - **Right panel**: task detail (Conversation · Plan · Changes · Review · Usage), request detail
   (questions, clarification log, plan, drafts), or the proposal review with per-file diffs.
+- **Themes**: light and dark, following your system by default. Change the theme and the density
+  (Comfortable or Compact) in **Settings → Appearance**; the choice is stored in your browser.
 
 ### Task actions
 
@@ -92,16 +166,13 @@ branches. Only the demo's folder can be deleted, after safety checks.
 |---|---|
 | Start / Stop | queue the task (Planned → In Progress) or stop its session |
 | Confirm plan / Revise… | approve the read-only plan, or send it back with feedback |
-| Reply box | talk to the agent at any time — while it works ("delivered") or between turns ("queued") |
+| Reply box | talk to the agent at any time: while it works ("delivered") or between turns ("queued") |
 | Undo turn | resets the branch to before the last turn and rewinds the conversation. Anything the agent did outside its worktree is not undone |
 | Changes → Revert | removes one hunk (or a whole file) from the branch in a new commit |
 | Merge | merges the branch into your base branch (squash by default; see `merge_strategy`). Refused if the branch touches `spec/` or `board/`, or if your checkout has conflicting uncommitted changes. On a conflict you can let an agent resolve it on the task branch |
 | Open PR / Update PR | pushes the branch and opens/updates a pull request with `gh` |
 | Open in editor / terminal | opens the task's worktree |
 | Abandon | stops the task and moves it to Done as abandoned (asks before deleting an unmerged branch) |
-
-A task is **Done** only when its branch is merged — by Merge, or by a PR that GitHub reports as
-merged.
 
 ## What lives where
 
@@ -156,31 +227,34 @@ plan_review:
 
 Every plan an agent writes is checked by a **different agent** before it reaches you: a separate
 Claude Code session with its own role, read-only, that never resumes or forks the author's session
-and never sees its conversation — only the request, the plan, the draft tasks, the staged spec
+and never sees its conversation, only the request, the plan, the draft tasks, the staged spec
 proposal and the spec. It records a verdict (approve / changes requested, with findings); it never
 approves anything for you.
 
 - **Request plans**: after the planner finishes, the card shows *Reviewing the plan · round n/N*.
   Changes requested with reviews left → the planner revises in the same round and submits again.
-  The proposal dock then shows a **Plan review** section (verdict, round, findings grouped by area,
-  open findings flagged when the reviews ran out). **Retry plan review**, **Skip plan review** and
-  **Propose last plan** appear when a review or revision stops. `plan_review.rounds` is the maximum
-  number of reviews per plan (default 2, so one revision can happen); `0` turns it off. A project
-  without the key reviews plans (it is on by default); change it on the Settings page.
+  The proposal panel then shows a **Plan review** section (verdict, round, findings grouped by
+  area, open findings flagged when the reviews ran out). **Retry plan review**, **Skip plan
+  review** and **Propose last plan** appear when a review or revision stops. `plan_review.rounds`
+  is the maximum number of reviews per plan (default 2, so one revision can happen); `0` turns it
+  off. A project without the key reviews plans (it is on by default); change it on the Settings
+  page.
 - **Task plans**: with `plan_review.tasks` on, a task that plans first gets an AI plan review
   (`review_at` gains `plan`, at least one round); the changes review stays as configured.
 - Setting `model_plan_reviewer` runs the plan reviewer on another model than the planner.
 
-**Settings** page (global): max concurrent agents (default 3), port (4317), editor and terminal
-commands (JSON argv arrays containing `{path}`), Claude model (optional, per role too, and for the
-plan reviewer), per-project independent plan review, setup
-timeout, reviewer's allowed test commands, notifications, `gh` command, terminal tokens, and a
-**Clean up** list of stale worktrees.
+### Settings
+
+The **Settings** page applies to all projects: Appearance (theme and density, stored in this
+browser), max concurrent agents (default 3), port (4317), editor and terminal commands (JSON argv
+arrays containing `{path}`), Claude model (optional, per role too, and for the plan reviewer),
+per-project independent plan review, setup timeout, reviewer's allowed test commands,
+notifications, `gh` command, terminal tokens, and a **Clean up** list of stale worktrees.
 
 ### Worktree setup
 
-When a task's worktree is created, Specboard copies ignored files git leaves behind — `.env*` by
-default plus anything matched by `.worktreeinclude` (e.g. `node_modules/`) — and then runs
+When a task's worktree is created, Specboard copies ignored files git leaves behind (`.env*` by
+default plus anything matched by `.worktreeinclude`, e.g. `node_modules/`) and then runs
 `.specboard/setup.ps1` (Windows, PowerShell) or `.specboard/setup.sh` (bash) from your **base
 branch** with `SPECBOARD_SOURCE` (your checkout), `SPECBOARD_WORKTREE` and `SPECBOARD_TASK` set.
 Its output appears in the task's conversation; a failure shows an error card with **Retry setup**.
@@ -194,7 +268,7 @@ when it starts again. Manage them in **Schedules**.
 ### Usage
 
 **Usage** shows tokens and estimated cost per task, request and project over time, plus your
-Claude plan-limit windows when Claude Code reports them (otherwise "not available" — never an
+Claude plan-limit windows when Claude Code reports them (otherwise "not available", never an
 estimate).
 
 ## Use from your terminal
@@ -207,7 +281,8 @@ claude mcp add --transport http --scope local specboard http://127.0.0.1:4317/mc
 ```
 
 Run it in the project folder. Claude Code in that terminal can then file requests and tasks on
-the board, list them, wait for them and message them. The command contains the token — it will be
+the board, list them, wait for them and message them. It cannot confirm plans, accept proposals,
+merge or change settings; those stay on the board. The command contains the token, so it will be
 in your shell history; revoke tokens in Settings.
 
 **Outside sessions**: Claude Code sessions you run yourself in a registered project appear in
@@ -227,12 +302,12 @@ the "Outside the board" row. **Continue** talks to such a session read-only from
 | `specboard doctor [--probe]` | check git, gh, Claude Code, Node, the port and the runtime folder |
 | `specboard demo-seed <dir>` | create the sample Dream App repo |
 
-## Safety model
+## Safety and privacy
 
 - The server listens on `127.0.0.1` only, protected by a random token (cookie for the browser,
   bearer for the CLI), with Host/Origin checks and a strict Content-Security-Policy.
 - Agents never run in your checkout: every session works in its own worktree. Clarifier, planner
-  and reviewer are read-only. A tool policy (enforced in a Claude Code PreToolUse hook) blocks
+  and reviewers are read-only. A tool policy (enforced in a Claude Code PreToolUse hook) blocks
   writes outside the worktree, edits to `spec/`, `board/`, `.git`, `.claude` and similar, git
   commands that move branches or refs, and reads of Specboard's own secrets.
 - Agents cannot confirm their own plans, accept proposals, or merge into your base branch; those
@@ -241,6 +316,8 @@ the "Outside the board" row. **Continue** talks to such a session read-only from
   re-checks everything that matters (diffs, branch tips, paths) before acting on it.
 - Specboard makes no network calls of its own other than Claude Code's and `gh`'s. The demo project
   is bundled (a pinned git bundle in `assets/demo/`), not downloaded.
+- Runtime data (conversations, usage, settings, tokens) stays in `~/.specboard` on your machine;
+  the appearance choice is kept in your browser's local storage.
 
 ## Restarting
 
@@ -266,4 +343,5 @@ points an install at another bundle file (tests).
 
 Design documents: `docs/brief.md` (requirements), `docs/design/architecture.md`, the per-milestone
 contracts `docs/design/m*-contracts.md`, and every design-review decision recorded at the end of
-those files.
+those files. The user manual is `docs/manual.html`; its screenshots are embedded, and the source
+images are in `docs/manual-img/`.
