@@ -160,6 +160,49 @@ describe('shell (Bash and PowerShell alike, R4-3)', () => {
     ok(decide('reviewer', 'edit', 'Bash', { command: 'make check' }, { ...ctx, reviewerBashAllow: ['make check'] }));
   });
 
+  it('reviewer (dry-run fix): the forms Claude Code really sends — cd into the worktree, 2>&1, node --test, git ranges and paths — are accepted; everything else is still rejected', () => {
+    // a real worktree layout: <wt>/.git file, the project in a subfolder
+    const w = tmpDir('sb-pol-wt-');
+    fs.writeFileSync(path.join(w, '.git'), 'gitdir: elsewhere\n');
+    fs.mkdirSync(path.join(w, 'app', 'src'), { recursive: true });
+    const c: PolicyContext = { ...ctx, cwd: path.join(w, 'app') };
+    const fwd = (p: string) => p.replace(/\\/g, '/');
+    for (const t of ['Bash', 'PowerShell']) {
+      ok(decide('reviewer', 'edit', t, { command: 'npm test 2>&1' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'npm run test -- --run 2>&1' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'node --test' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'node --test test/a.test.js 2>&1' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'git diff main...HEAD' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'git diff origin/main...HEAD -- src/a.ts spec/x.md' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'git diff main..HEAD --stat' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'git log main...HEAD --oneline -- src/' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'git show HEAD~1 -- src/a.ts' }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'git diff HEAD^ 2>&1' }, c));
+      ok(decide('reviewer', 'edit', t, { command: `cd ${fwd(path.join(w, 'app'))} && npm test` }, c));
+      ok(decide('reviewer', 'edit', t, { command: `cd "${fwd(w)}" && npm test 2>&1` }, c));
+      ok(decide('reviewer', 'edit', t, { command: `cd ${path.join(w, 'app', 'src')} && git diff main...HEAD` }, c));
+      ok(decide('reviewer', 'edit', t, { command: 'cd src && node --test' }, c));
+      // still rejected
+      no(decide('reviewer', 'edit', t, { command: `cd ${fwd(root)} && npm test` }, c)); // outside the worktree (the user's checkout)
+      no(decide('reviewer', 'edit', t, { command: `cd ${fwd(home)} && ls` }, c));
+      no(decide('reviewer', 'edit', t, { command: 'cd .. && cd .. && ls' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'cd $HOME && ls' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'cd src && npm install' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'cd src && npm test && curl x' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'cd src; npm test' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'npm test 2>&1 | tee out.txt' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'npm test > out.txt 2>&1' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'npm test 2>out.txt' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'npm test 2>&1 && rm -rf x' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'node --eval "x"' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'node script.js' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'git diff main...HEAD --output=x' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'git diff @{u}' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'git checkout main~1' }, c));
+      no(decide('reviewer', 'edit', t, { command: 'cat ~/.ssh/id_rsa' }, c));
+    }
+  });
+
   it('plan mode: every role uses the read-only allowlist (R4-5)', () => {
     ok(decide('implementer', 'plan', 'Bash', { command: 'git status' }, ctx));
     no(decide('implementer', 'plan', 'Bash', { command: 'npm install' }, ctx));

@@ -19,7 +19,7 @@ export type { QueueKind };
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
 import type { ProjectService } from '../core/project-service.js';
-import { isDeferrable, RepoStateError, ServiceError } from '../core/project-service.js';
+import { isDeferrable, RepoStateError, ServiceError, WAIT_PULL_PREFIX } from '../core/project-service.js';
 import type { Actor, EntityId, RequestDoc, RequestEvent, TaskDoc, TaskStatus } from '../model/types.js';
 import { getSection } from '../model/markdown.js';
 import { entityWorkdir } from '../config/paths.js';
@@ -317,8 +317,13 @@ export class Orchestrator {
       while (list.length) {
         const tid = list.shift()!;
         try {
-          const r = this.o.registry.get(p.id).taskEvent('system', tid, { type: 'start' });
-          if (!r.ok) continue; // e.g. dependencies not done
+          const svc = this.o.registry.get(p.id);
+          const r = svc.taskEvent('system', tid, { type: 'start' });
+          if (!r.ok) {
+            // a dependency merged on GitHub is missing from the local base: wait for the pull
+            if (r.code === 'base_behind') this.notePull(svc, tid);
+            continue; // e.g. dependencies not done
+          }
           store.enqueue(p.id, tid, 'implementer', 'start');
           this.emitBoard(p.id, [tid]);
           took = true;
@@ -334,6 +339,14 @@ export class Orchestrator {
       } else idle++;
     }
     return started;
+  }
+
+  /** Card note of a task auto pickup skipped because the user's base lacks a PR-merged dependency. */
+  private notePull(svc: ProjectService, tid: string): void {
+    const missing = svc.depsMissingFromBase(svc.getTask(tid).frontmatter);
+    if (!missing.length) return;
+    const text = `${WAIT_PULL_PREFIX} ${missing[0]!.base} (${missing.map((m) => m.taskId).join(', ')} merged on GitHub)`;
+    if (this.o.store.statusLines(svc.id).get(tid) !== text) svc.setStatusLine(tid, text);
   }
 
   private failLaunch(projectId: string, entityId: string, e: unknown): void {
@@ -361,12 +374,12 @@ export class Orchestrator {
   }
 
   /** The session cwd: test seam, else a task/request worktree, else a scratch dir (non-git projects). */
-  private async workdirFor(svc: ProjectService, entityId: string): Promise<{ cwd: string; commits: boolean }> {
+  private async workdirFor(svc: ProjectService, entityId: string, opts: { recut?: boolean } = {}): Promise<{ cwd: string; commits: boolean }> {
     if (this.o.workdir) return { cwd: await this.o.workdir(svc, entityId), commits: !!this.o.commitTurn && entityId.startsWith('TASK-') };
     const wm = this.o.worktrees;
     if (wm && (await wm.repoInfo(svc.root))) {
       if (entityId.startsWith('REQ-')) return { cwd: (await wm.ensureRequest(svc, entityId)).cwd, commits: false };
-      return { cwd: (await wm.ensureTask(svc, entityId)).cwd, commits: true };
+      return { cwd: (await wm.ensureTask(svc, entityId, opts)).cwd, commits: true };
     }
     return { cwd: this.scratchDir(svc.id, entityId), commits: !!this.o.commitTurn && entityId.startsWith('TASK-') };
   }
@@ -419,7 +432,8 @@ export class Orchestrator {
     const mode: AgentMode = status === 'planning' || status === 'awaiting_plan_confirm' || status === 'ai_review_plan' ? 'plan' : 'edit';
     // (no await on the plain scratch-dir path: the M2 launch stays synchronous up to runner.start)
     const { cwd, commits } =
-      this.o.workdir || this.o.worktrees ? await this.workdirFor(svc, entityId) : { cwd: this.scratchDir(projectId, entityId), commits: !!this.o.commitTurn && entityId.startsWith('TASK-') };
+      // a (re)start re-cuts a commitless branch from a moved base; resumes keep the branch as is
+      this.o.workdir || this.o.worktrees ? await this.workdirFor(svc, entityId, { recut: kind === 'start' }) : { cwd: this.scratchDir(projectId, entityId), commits: !!this.o.commitTurn && entityId.startsWith('TASK-') };
     // Stopped/abandoned while the workdir was being prepared: bail out before anything starts.
     // R4-7: commit_before = HEAD captured before runner.start
     const commitBefore = commits ? await this.headOf(cwd, commits) : null;

@@ -14,7 +14,7 @@ import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../mode
 import { ModelError } from '../model/errors.js';
 import { changelog, listProposals, proposalDetail, specFile, specTree } from '../core/spec-reads.js';
 import { Scheduler, normalizeRule } from '../orchestrator/scheduler.js';
-import { usageReport } from '../core/usage.js';
+import { requestUsage, usageReport } from '../core/usage.js';
 import type { ScheduleTemplate } from '../db/store.js';
 import type { WorktreeManager } from '../git/worktree.js';
 import { TaskGitOps } from '../core/git-ops.js';
@@ -609,6 +609,18 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       if (q[k] !== undefined && Number.isNaN(new Date(q[k]!).getTime())) throw new ServiceError(`${k} must be a date`, 'invalid', 400);
     }
     return usageReport(store, registry, { projectId: q.project || undefined, from: q.from || undefined, to: q.to || undefined });
+  });
+
+  // The request detail's usage line: its clarifier/planner sessions plus its tasks' turns.
+  app.get<{ Params: PR }>('/api/projects/:pid/requests/:rid/usage', async (req) => {
+    const p = svc(req.params.pid);
+    const rid = req.params.rid;
+    p.getRequest(rid);
+    const taskIds = p.repo
+      .listTasks()
+      .filter((t) => t.frontmatter.parent === rid)
+      .map((t) => t.frontmatter.id);
+    return requestUsage(store, p.id, rid, taskIds);
   });
 
   app.get<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/entities/:eid/messages', async (req) => {

@@ -156,6 +156,55 @@ export const git = {
   },
 
   /**
+   * The sha a local branch points at, read from the ref files (loose ref, then packed-refs) so it
+   * is cheap enough for sync mutators and snapshots; falls back to `git rev-parse`. Null if absent.
+   */
+  branchTipSync(root: string, branch: string, cachedGitDir?: string | null): string | null {
+    const gitDir = cachedGitDir ?? resolveGitDir(root);
+    if (!gitDir) return null;
+    let common = gitDir;
+    try {
+      common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim());
+    } catch {
+      /* not a linked worktree */
+    }
+    const ref = `refs/heads/${branch}`;
+    try {
+      const v = fs.readFileSync(path.join(common, ...ref.split('/')), 'utf8').trim();
+      if (/^[0-9a-f]{40,64}$/.test(v)) return v;
+    } catch {
+      /* packed or missing */
+    }
+    try {
+      for (const line of fs.readFileSync(path.join(common, 'packed-refs'), 'utf8').split('\n')) {
+        const m = /^([0-9a-f]{40,64}) (.+)$/.exec(line.trim());
+        if (m && m[2] === ref) return m[1]!;
+      }
+    } catch {
+      /* no packed-refs */
+    }
+    try {
+      const out = execFileSync('git', ['rev-parse', '-q', '--verify', `${ref}^{commit}`], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      return String(out).trim() || null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * `git merge-base --is-ancestor <sha> <of>` (synchronous, fetch-free). A commit the local repo
+   * does not have (not fetched yet) is not an ancestor.
+   */
+  isAncestorSync(root: string, sha: string, of: string): boolean {
+    try {
+      execFileSync('git', ['merge-base', '--is-ancestor', sha, of], { cwd: root, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, timeout: 10_000 });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  /**
    * Checkout guard (architecture.md, D-27, R2-6). Reads files only — no git process — so
    * ProjectService mutators stay synchronous and cheap. Non-git folders report 'not_repo'
    * (which callers treat as writable).

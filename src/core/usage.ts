@@ -235,3 +235,40 @@ export function usageReport(store: Store, registry: ProjectRegistry, opts: { pro
     generatedAt: new Date().toISOString(),
   };
 }
+
+/** The request detail's usage line: the request's own sessions (clarifier/planner) plus its tasks'. */
+export interface RequestUsage {
+  requestId: string;
+  totals: UsageTotals;
+  /** clarifier / planner sessions (entity_id = the request) */
+  own: UsageTotals;
+  /** implementer / reviewer sessions of the request's tasks (subtasks included) */
+  tasks: UsageTotals;
+}
+
+/**
+ * Usage of one request (R6-15 rules: ended turns of any status, running turns excluded, board
+ * sessions only): sessions whose entity is the request, or one of its tasks, or that carry the
+ * request id.
+ */
+export function requestUsage(store: Store, projectId: string, requestId: string, taskIds: string[]): RequestUsage {
+  const ids = [...new Set(taskIds)];
+  const rows = store.db.all<Row>(
+    `SELECT s.project_id, s.entity_id, s.request_id, s.origin, '' AS day,
+            t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.cost_usd
+     FROM turns t JOIN sessions s ON s.id = t.session_id
+     WHERE t.ended_at IS NOT NULL AND t.status <> 'running' AND s.project_id = ? AND s.origin = 'board'
+       AND (s.entity_id = ? OR s.request_id = ?${ids.length ? ` OR s.entity_id IN (${ids.map(() => '?').join(',')})` : ''})`,
+    projectId,
+    requestId,
+    requestId,
+    ...ids,
+  );
+  let own = zeroTotals();
+  let tasks = zeroTotals();
+  for (const r of rows) {
+    if (r.entity_id === requestId) own = add(own, rowTotals(r));
+    else tasks = add(tasks, rowTotals(r));
+  }
+  return { requestId, totals: add(own, tasks), own, tasks };
+}

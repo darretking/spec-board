@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { initProject } from '../init/init.js';
+import { serializeConfig } from '../model/config.js';
 import { BoardRepo } from '../model/repo.js';
 import { newRequest } from '../model/request.js';
 import { newTask } from '../model/task.js';
@@ -113,6 +114,11 @@ export function seedDemo(root: string): SeedResult {
   git('config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(root, 'README.md'), '# Dream App\n\nA sample app for trying Specboard.\n');
   initProject(root, { name: 'Dream App', baseBranch: 'main', now: at('2026-11-20T09:00:00Z') });
+  // The demo board must start as seeded: no clarifier on the seeded intake request (REQ-015).
+  {
+    const repo = new BoardRepo(root);
+    fs.writeFileSync(path.join(root, 'board', 'config.yml'), serializeConfig({ ...repo.readConfig(), auto_clarify: false }));
+  }
   fs.writeFileSync(path.join(root, 'spec', 'data-model.md'), DATA_MODEL);
   fs.writeFileSync(path.join(root, 'spec', 'api.md'), API);
   fs.writeFileSync(path.join(root, 'spec', 'features', 'auth.md'), AUTH);
@@ -215,7 +221,8 @@ export function seedDemo(root: string): SeedResult {
     task('TASK-030', 'REQ-011', 'Welcome screens', 'review', 3, '2026-11-26T09:10:00Z'),
     task('TASK-031', 'REQ-012', 'Login form UI', 'done', 1, '2026-11-27T10:00:00Z', { spec: ['features/auth.md'], updated: '2026-11-30T16:00:00Z' }),
     task('TASK-032', 'REQ-012', 'Auth API endpoint', 'done', 2, '2026-11-27T10:05:00Z', { spec: ['features/auth.md', 'api.md'], updated: '2026-12-01T16:00:00Z' }),
-    task('TASK-033', 'REQ-012', 'Session tokens and refresh', 'in_progress', 3, '2026-11-27T10:10:00Z', { spec: ['features/auth.md'] }),
+    // planned, not in_progress: an in_progress task without a session is stranded on server start (R4-10)
+    task('TASK-033', 'REQ-012', 'Session tokens and refresh', 'planned', 3, '2026-11-27T10:10:00Z', { spec: ['features/auth.md'] }),
     task('TASK-034', 'REQ-012', 'Password reset email flow', 'planned', 4, '2026-11-27T10:15:00Z', { spec: ['features/auth.md'] }),
     task('TASK-035', 'REQ-012', 'Rate-limit login attempts', 'planned', 5, '2026-11-27T10:20:00Z', { spec: ['features/auth.md'] }),
     task('TASK-036', 'REQ-013', 'Profile data model migration', 'draft', 1, '2026-12-01T11:00:00Z', { spec: ['data-model.md'] }),
@@ -267,7 +274,7 @@ export function seedDemo(root: string): SeedResult {
       { entityId: 'REQ-014', round: 2, text: 'How should several notifications in a row be grouped?', options: null },
     ],
     statusLines: [
-      { entityId: 'TASK-033', text: 'Claude working · 12 min' },
+      { entityId: 'TASK-033', text: 'Next up — start it to run its agent' },
       { entityId: 'TASK-030', text: 'Needs your OK' },
       { entityId: 'REQ-014', text: 'Clarifying · 72% sure' },
       { entityId: 'REQ-013', text: 'Reviewing PROP-007 →' },

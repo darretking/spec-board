@@ -532,7 +532,9 @@ export function readOnlyCommandAllowed(cmd: string, allowList: string[]): boolea
   if (/[\r\n]/.test(raw)) return false;
   const tokens = raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
   if (!tokens.length) return false;
+  const gitRead = tokens[0] === 'git' && ['diff', 'log', 'show'].includes(tokens[1] ?? '');
   for (const t of tokens) {
+    if (gitRead && GIT_REV_TOKEN.test(t)) continue;
     if (/^["']/.test(t)) {
       if (!SAFE_QUOTED.test(t)) return false;
     } else if (!SAFE_TOKEN.test(t) || UNSAFE_CHARS.test(t)) return false;
@@ -545,7 +547,41 @@ export function readOnlyCommandAllowed(cmd: string, allowList: string[]): boolea
   }
   return false;
 }
-const READONLY_BASE = ['git status', 'git diff', 'git log', 'git show', 'ls', 'cat', 'pwd'];
+const READONLY_BASE = ['git status', 'git diff', 'git log', 'git show', 'ls', 'cat', 'pwd', 'node --test'];
+
+/** The worktree (or checkout) root of a session cwd: the nearest ancestor with a `.git` entry. */
+function worktreeRootOf(cwd: string): string {
+  let d = path.resolve(cwd);
+  for (;;) {
+    if (fs.existsSync(path.join(d, '.git'))) return d;
+    const up = path.dirname(d);
+    if (up === d) return path.resolve(cwd);
+    d = up;
+  }
+}
+
+/**
+ * Dry-run fix: the harmless wrappers Claude Code puts around read-only commands, removed before
+ * the allowlist check — a leading `cd <path inside the session's worktree> &&` and a trailing
+ * `2>&1`. Returns null when the cd leaves the worktree (or uses expansions). Anything else
+ * (other operators, pipes, redirections) is left in place and rejected by the allowlist.
+ */
+export function readOnlyCore(cmd: string, ctx: PolicyContext, home: string, win: boolean): string | null {
+  let c = cmd.trim();
+  const m = /^cd\s+("[^"$`\\]*"|'[^']*'|[^\s"'`$;&|<>()]+)\s*&&\s*([^\r\n]+)$/.exec(c);
+  if (m) {
+    const p = m[1]!.replace(/^["']|["']$/g, '');
+    if (!p || /[$`%!*?]/.test(p)) return null;
+    const target = canonical(expandHome(p, home), ctx.cwd, win);
+    const root = canonical(worktreeRootOf(ctx.cwd), ctx.cwd, win);
+    if (!inside(target, root)) return null;
+    c = m[2]!.trim();
+  }
+  return c.replace(/\s+2>&1$/, '');
+}
+
+/** git revisions (`HEAD~2`, `main^`, `origin/main...HEAD`) are harmless in git diff/log/show. */
+const GIT_REV_TOKEN = /^[\w./-]+(?:[~^]\d*)*(?:\.{2,3}[\w./-]+(?:[~^]\d*)*)?$/;
 
 function commandNames(cmd: string, needle: string, win: boolean): boolean {
   const c = win ? cmd.toLowerCase() : cmd;
@@ -602,7 +638,8 @@ function shellDecision(role: AgentRole, mode: AgentMode, cmd: string, ctx: Polic
   }
 
   if (role === 'reviewer' || mode === 'plan') {
-    if (readOnlyCommandAllowed(cmd, ctx.reviewerBashAllow ?? DEFAULT_REVIEWER_BASH_ALLOW)) return allow;
+    const inner = readOnlyCore(cmd, ctx, home, win);
+    if (inner !== null && readOnlyCommandAllowed(inner, ctx.reviewerBashAllow ?? DEFAULT_REVIEWER_BASH_ALLOW)) return allow;
     return deny(
       mode === 'plan'
         ? 'Plan mode is read-only: only simple read-only commands (git status/diff/log/show, ls, cat, test runners) are allowed.'

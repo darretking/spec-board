@@ -161,7 +161,7 @@ export class WorktreeManager {
    * Create or reuse the task worktree (§3, R4-9) and prepare it if it is not prepared yet (R4-10).
    * Returns the session cwd (the project folder inside the worktree).
    */
-  async ensureTask(svc: ProjectService, taskId: string): Promise<{ path: string; cwd: string; branch: string }> {
+  async ensureTask(svc: ProjectService, taskId: string, opts: { recut?: boolean } = {}): Promise<{ path: string; cwd: string; branch: string }> {
     const info = await this.repoInfo(svc.root);
     if (!info) throw new ServiceError(`${svc.root} is not a git repository.`, 'not_repo');
     const task = svc.getTask(taskId).frontmatter;
@@ -177,15 +177,39 @@ export class WorktreeManager {
     fs.mkdirSync(path.dirname(wt), { recursive: true });
 
     let added = false;
+    let recut: string | null = null;
+    /**
+     * A branch with no commits of its own (its tip is an ancestor of the base) is re-cut from the
+     * current base tip when the base has moved — e.g. the user pulled a dependency merged on
+     * GitHub after the branch was first cut. Only with a clean worktree; otherwise left alone.
+     */
+    const recutFromBase = async (dir: string | null): Promise<void> => {
+      if (!opts.recut || task.parent_task) return; // only on a (re)start; subtasks fork from a lead checkpoint on purpose (R6-10)
+      const tip = (await g(info.top, ['rev-parse', '-q', '--verify', `refs/heads/${branch}^{commit}`])).stdout.trim();
+      const baseTip = (await g(info.top, ['rev-parse', '-q', '--verify', `refs/heads/${base}^{commit}`])).stdout.trim();
+      if (!tip || !baseTip || tip === baseTip) return;
+      if ((await g(info.top, ['merge-base', '--is-ancestor', tip, baseTip])).code !== 0) return; // has own commits
+      if (dir) {
+        const st = await g(dir, ['status', '--porcelain']);
+        if (st.code !== 0 || st.stdout.trim()) return;
+        if ((await g(dir, ['reset', '-q', '--hard', baseTip])).code !== 0) return;
+      } else if ((await g(info.top, ['branch', '-f', branch, baseTip])).code !== 0) return;
+      recut = baseTip;
+    };
     await git.serial(info.top, async () => {
       await g(info.top, ['worktree', 'prune']);
       const list = parseWorktreeList((await g(info.top, ['worktree', 'list', '--porcelain'])).stdout);
       const mine = list.find((e) => norm(e.path) === norm(wt));
-      if (mine && mine.branch === `refs/heads/${branch}` && fs.existsSync(path.join(wt, '.git'))) return; // reuse
+      if (mine && mine.branch === `refs/heads/${branch}` && fs.existsSync(path.join(wt, '.git'))) {
+        await recutFromBase(wt);
+        return; // reuse
+      }
       added = true;
       if (mine) await g(info.top, ['worktree', 'remove', '--force', wt]);
       if (fs.existsSync(wt)) fs.renameSync(wt, `${wt}.stale-${Date.now()}`);
       const exists = (await g(info.top, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0;
+      // not checked out anywhere else (the add below fails cleanly if it is)
+      if (exists && !list.some((e) => e.branch === `refs/heads/${branch}`)) await recutFromBase(null);
       const args = exists ? ['worktree', 'add', wt, branch] : ['worktree', 'add', '-b', branch, wt, start];
       const r = await g(info.top, args);
       if (r.code !== 0) {
@@ -204,6 +228,9 @@ export class WorktreeManager {
       this.store.setWorktreeCopies(svc.id, taskId, []);
     }
     if (!task.branch) svc.setTaskBranch(taskId, branch);
+    if (recut) {
+      svc.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: `${base} moved since ${branch} was cut and the branch had no commits yet, so it was re-cut from ${base} (${String(recut).slice(0, 7)}).` } });
+    }
     if (this.store.getWorktree(svc.id, taskId)?.setupStatus !== 'ok') await this.prepare(svc, taskId, info, wt, base);
     return { path: wt, cwd: info.prefix ? path.join(wt, info.prefix) : wt, branch };
   }

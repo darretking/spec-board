@@ -289,7 +289,8 @@ export type TransitionResult<S> =
 export type TransitionErrorCode =
   | 'invalid_transition' // event not allowed from this state
   | 'forbidden_actor' // actor may not perform this event
-  | 'guard_failed'; // event allowed but a guard rejected it (e.g. dependencies, confidence, merge target)
+  | 'guard_failed' // event allowed but a guard rejected it (e.g. dependencies, confidence, merge target)
+  | 'base_behind'; // start: a dependency was merged on GitHub and the local base branch does not have it yet
 
 /** Six board columns, in order. */
 export const COLUMNS = ['intake', 'clarifying', 'planned', 'in_progress', 'review', 'done'] as const;

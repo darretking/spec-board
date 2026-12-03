@@ -2,6 +2,7 @@
 // toggle, Run now, delete, and "switch to current tz".
 import { useEffect, useState } from 'preact/hooks';
 import { api, type ScheduleView } from './api';
+import { askConfirm } from './ConfirmDialog';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -106,8 +107,9 @@ export function ScheduleList({ list, pid, act, localTz = Intl.DateTimeFormat().r
               </button>
               <button
                 class="btn danger"
-                onClick={() => {
-                  if (confirm(`Delete the schedule "${s.template.title}"? Tasks it already created stay.`)) act(() => api.deleteSchedule(pid, s.id), 'Schedule deleted');
+                onClick={async () => {
+                  if (await askConfirm({ title: `Delete the schedule “${s.template.title}”?`, message: 'Tasks it already created stay.', confirmLabel: 'Delete schedule', destructive: true }))
+                    act(() => api.deleteSchedule(pid, s.id), 'Schedule deleted');
                 }}
               >
                 Delete

@@ -9,6 +9,7 @@ import { UsageView } from './UsageView';
 import { SchedulesView } from './SchedulesView';
 import { AdoptedDock, OutsideDock, OutsideRow, type OutsideSel } from './Outside';
 import { CleanupSection, TerminalSection } from './SettingsExtra';
+import { boardRefetcher, isTurnBoundary, patchStatusLine, useOnScreen, visibleInterval } from './live';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
 const NAV: { id: View; label: string; milestone?: number }[] = [
@@ -120,13 +121,13 @@ export function App() {
     }
   }, [pid, loadBoard]);
 
-  // Live updates (D-37): refetch on every (re)connect; debounce board refetches.
+  // Live updates (D-37): refetch on every (re)connect. Only board-level events refetch the
+  // snapshot, debounced and coalesced (boardRefetcher); `message` events only append to the open
+  // conversation and `status_line` events patch the card in place — an agent turn streams
+  // hundreds of those. Nothing is fetched while the tab is hidden; one refetch follows on return.
   useEffect(() => {
-    let timer: number | undefined;
-    const refetch = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void loadBoard(), 150);
-    };
+    const board = boardRefetcher(loadBoard);
+    const refetch = board.schedule;
     const off = connectEvents(
       (e) => {
         if (e.type === 'projects_changed') void loadProjects();
@@ -140,7 +141,17 @@ export function App() {
         // other projects' counts feed Shift+J
         if (e.type === 'needs_you' && e.projectId !== pidRef.current) void loadProjects();
         if (!('projectId' in e) || e.projectId !== pidRef.current) return;
-        if (e.type === 'message') setLiveMsgs((m) => [...m.slice(-500), e.message]);
+        if (e.type === 'message') {
+          setLiveMsgs((m) => [...m.slice(-500), e.message]);
+          return; // the conversation shows it; the board does not change
+        }
+        // a continued (adopted) session's turn ended: its row card changes
+        if (e.type === 'board_changed' && e.entityIds.some((id) => id.startsWith('OUT-'))) setOutsideGen((g) => g + 1);
+        if (e.type === 'status_line') {
+          const { entityId, text } = e;
+          setSnap((s) => (s && s.project.id === e.projectId ? patchStatusLine(s, entityId, text) : s));
+          return;
+        }
         if (e.type === 'needs_you' && e.reason && notifyRef.current) {
           const s = snapRef.current;
           const title = s?.tasks.find((t) => t.id === e.entityId)?.title ?? s?.requests.find((r) => r.id === e.entityId)?.title ?? '';
@@ -162,36 +173,50 @@ export function App() {
     );
     return () => {
       off();
-      window.clearTimeout(timer);
+      board.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadBoard, loadProjects]);
 
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(t);
-  }, []);
+  // the "updated n min ago" clock (paused while the tab is hidden)
+  useEffect(() => visibleInterval(() => setNow(Date.now()), 30_000), []);
 
+  // M10 (B2): outside sessions — loaded when the board opens, then polled every 30 s only while
+  // the "Outside the board" row is on screen and the tab is visible.
+  const outsideRef = useRef<HTMLDivElement>(null);
+  const outsideOnScreen = useOnScreen(outsideRef, view === 'board' && !!snap);
   useEffect(() => {
     if (!pid || view !== 'board') return;
     let live = true;
-    const load = () =>
-      api
-        .outside(pid)
-        .then((o) => live && setOutside(o))
-        .catch(() => undefined);
-    void load();
-    const t = window.setInterval(load, 30_000);
+    void api
+      .outside(pid)
+      .then((o) => live && setOutside(o))
+      .catch(() => undefined);
     return () => {
       live = false;
-      window.clearInterval(t);
     };
   }, [pid, view, outsideGen]);
-  // a continued session's status changes with its messages
-  const adoptedMsgCount = liveMsgs.filter((m) => m.entityId.startsWith('OUT-')).length;
   useEffect(() => {
-    if (adoptedMsgCount) setOutsideGen((g) => g + 1);
-  }, [adoptedMsgCount]);
+    if (!pid || view !== 'board' || !outsideOnScreen) return;
+    let live = true;
+    const stop = visibleInterval(
+      () =>
+        void api
+          .outside(pid)
+          .then((o) => live && setOutside(o))
+          .catch(() => undefined),
+      30_000,
+    );
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [pid, view, outsideOnScreen]);
+  // a continued session's status changes at its turn boundaries (not with every streamed message)
+  const adoptedTurnMarks = liveMsgs.filter((m) => m.entityId.startsWith('OUT-') && isTurnBoundary(m)).length;
+  useEffect(() => {
+    if (adoptedTurnMarks) setOutsideGen((g) => g + 1);
+  }, [adoptedTurnMarks]);
 
   const needsCount = snap?.needsYou.length ?? 0;
   useEffect(() => setNeedsYouCount(needsCount), [needsCount]);
@@ -280,6 +305,8 @@ export function App() {
   const openProposalRequest = proposalId ? (snap?.proposals.find((p) => p.id === proposalId)?.request ?? null) : null;
   /** changes on every board change and reconnect: views and the proposal dock refetch on it */
   const refreshKey = `${snap?.generatedAt ?? ''}:${connGen}`;
+  /** proposal statuses (an accept may supersede or stale others): the open proposal dock refetches on it */
+  const proposalsKey = snap?.proposals.map((p) => `${p.id}=${p.status}`).join(',') ?? '';
   const agentInfo = agents ?? snap?.agents ?? null;
 
   const summary = useMemo(() => {
@@ -402,6 +429,7 @@ export function App() {
                   : `Your checkout is on “${snap.repoState.branch ?? 'a detached HEAD'}”; the board is read-only until you switch back to “${snap.config.base_branch}”.`}
               </div>
             )}
+            {snap && snap.baseBehind?.length > 0 && <BaseBehindBanner entries={snap.baseBehind} />}
             {snap ? (
               <Board
                 snap={snap}
@@ -421,15 +449,17 @@ export function App() {
               <div class="placeholder">Loading board…</div>
             )}
             {snap && (
-              <OutsideRow
-                data={outside}
-                selected={outsideSel}
-                onOpen={(s) => {
-                  setSelected(null);
-                  setProposalId(null);
-                  setOutsideSel(s);
-                }}
-              />
+              <div ref={outsideRef} class="outside-sentinel">
+                <OutsideRow
+                  data={outside}
+                  selected={outsideSel}
+                  onOpen={(s) => {
+                    setSelected(null);
+                    setProposalId(null);
+                    setOutsideSel(s);
+                  }}
+                />
+              </div>
             )}
           </>
         ) : view === 'settings' ? (
@@ -504,7 +534,21 @@ export function App() {
         />
       )}
       {pid && proposalId && view !== 'settings' && (
-        <ProposalDock pid={pid} id={proposalId} refreshKey={refreshKey} onClose={() => setProposalId(null)} toast={toast} />
+        <ProposalDock
+          pid={pid}
+          id={proposalId}
+          status={snap?.proposals.find((p) => p.id === proposalId)?.status ?? null}
+          refreshKey={`${connGen}:${proposalsKey}`}
+          onClose={() => setProposalId(null)}
+          onResolved={(r) => {
+            // the dock closes (the lane highlight goes with it); on the board the request detail
+            // shows the result (accepted → active with its tasks, rejected → clarifying again)
+            setProposalId(null);
+            void loadBoard();
+            if (view === 'board') setSelected({ kind: 'request', id: r.request });
+          }}
+          toast={toast}
+        />
       )}
 
       {dialog === 'new' && pid && (
@@ -543,6 +587,17 @@ export function App() {
           {toastMsg.text}
         </div>
       )}
+    </div>
+  );
+}
+
+/** "Base is behind origin" (R9-11): PRs merged on GitHub that the local base does not have yet. */
+export function BaseBehindBanner({ entries }: { entries: BoardSnapshot['baseBehind'] }) {
+  const base = entries[0]!.base;
+  const what = entries.map((e) => `${e.taskId} (PR #${e.prNumber})`).join(', ');
+  return (
+    <div class="banner base-behind" role="status">
+      Your {base} is behind origin: {what} {entries.length === 1 ? 'was' : 'were'} merged on GitHub. Tasks that depend on {entries.length === 1 ? 'it' : 'them'} wait until you pull — run <code>git pull</code> on {base} in your checkout.
     </div>
   );
 }

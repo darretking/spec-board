@@ -2,7 +2,7 @@
 import type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView } from '../../src/core/project-service';
 import type { MessageView, Settings, TurnRow, ReviewRow, ScheduleRunRow } from '../../src/db/store';
 import type { ScheduleView } from '../../src/orchestrator/scheduler';
-import type { UsageReport } from '../../src/core/usage';
+import type { RequestUsage, UsageReport } from '../../src/core/usage';
 import type { SeqEvent } from '../../src/server/events';
 import type { ReviewStage } from '../../src/model/types';
 import type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView } from '../../src/core/spec-reads';
@@ -13,7 +13,7 @@ import type { OutsideView, AdoptedView } from '../../src/core/outside';
 
 export type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
 export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
-export type { ReviewRow, ScheduleView, ScheduleRunRow, UsageReport };
+export type { ReviewRow, ScheduleView, ScheduleRunRow, UsageReport, RequestUsage };
 export type { ChangesView, MergeResult, PrInfo, StaleWorktree, FileChange, OutsideView, AdoptedView };
 
 /** M6 (A2): what the Review tab shows. */
@@ -135,6 +135,7 @@ export const api = {
     const qs = new URLSearchParams(Object.entries(q).filter(([, v]) => !!v) as [string, string][]).toString();
     return call<UsageReport>('GET', `/api/usage${qs ? `?${qs}` : ''}`);
   },
+  requestUsage: (pid: string, rid: string) => call<RequestUsage>('GET', `/api/projects/${pid}/requests/${rid}/usage`),
   sendMessage: (pid: string, tid: string, text: string) =>
     call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/tasks/${tid}/messages`, { text }),
   undoTurn: (pid: string, tid: string) =>

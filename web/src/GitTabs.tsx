@@ -3,6 +3,7 @@
 // Every path and line here is repo-derived text: rendered through text interpolation only (D-36).
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ChangesView, type FileChange, type PrInfo, type TaskView } from './api';
+import { askConfirm } from './ConfirmDialog';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -42,7 +43,7 @@ export function ChangesTab({ pid, task, refreshKey, toast }: { pid: string; task
 
   const revert = async (f: FileChange, hunkIndex: number | null) => {
     const what = hunkIndex === null ? `all changes to ${f.path}` : `this change in ${f.path}`;
-    if (!confirm(`Revert ${what}? A new commit removes it from the branch (Undo turn takes it back).`)) return;
+    if (!(await askConfirm({ title: `Revert ${what}?`, message: 'A new commit removes it from the branch (Undo turn takes it back).', confirmLabel: 'Revert', destructive: true }))) return;
     setBusy(true);
     try {
       await api.revertChange(pid, task.id, { path: f.path, hunkIndex, headSha: view.head! });
@@ -166,14 +167,20 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
   const hasWorktree = !['draft', 'planned'].includes(task.status) || !!task.branch;
 
   const merge = async () => {
-    if (!confirm(`Merge ${task.id} into ${target}?`)) return;
+    if (!(await askConfirm({ title: `Merge ${task.id} into ${target}?`, confirmLabel: 'Merge' }))) return;
     setBusy(true);
     try {
       const r = await api.merge(pid, task.id);
       toast(`Merged into ${r.target} (${r.strategy})${r.notes.length ? ` — ${r.notes.join(' ')}` : ''}`);
     } catch (e) {
       if (e instanceof ApiError && (e.code === 'merge_conflict' || e.code === 'rebase_conflict')) {
-        if (confirm(`${e.message}\n\nResolve with agent? Specboard merges ${target} into the task branch and asks the agent to resolve the conflicts.`)) {
+        if (
+          await askConfirm({
+            title: 'Resolve with agent?',
+            message: `${e.message}\n\nSpecboard merges ${target} into the task branch and asks the agent to resolve the conflicts.`,
+            confirmLabel: 'Resolve with agent',
+          })
+        ) {
           await run(async () => {
             const r = await api.resolveConflicts(pid, task.id);
             toast(r.started ? `The agent is resolving ${r.conflicts.join(', ')}` : 'Merged without conflicts; try Merge again.');
@@ -181,7 +188,13 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
         }
       } else if (e instanceof ApiError && e.code === 'checkout_conflict') {
         const paths = (e.data?.paths as { path: string; why: string }[] | undefined) ?? [];
-        alert(`Merge refused — your checkout has local files the merge would overwrite:\n\n${paths.map((p) => `${p.path} (${p.why})`).join('\n')}\n\nCommit, stash or move them, then merge again.`);
+        await askConfirm({
+          title: 'Merge refused',
+          message: 'Your checkout has local files the merge would overwrite. Commit, stash or move them, then merge again.',
+          items: paths.map((p) => `${p.path} (${p.why})`),
+          confirmLabel: 'OK',
+          cancelLabel: null,
+        });
       } else toast(errMsg(e), true);
     } finally {
       setBusy(false);
@@ -224,7 +237,16 @@ export function GitActions({ pid, task, target, refreshKey, toast }: { pid: stri
 
 /** A5: remove the worktree; for an abandoned task ask about the unmerged branch (default keep). */
 export async function cleanup(pid: string, task: TaskView, toast: Toast, setBusy: (b: boolean) => void = () => undefined): Promise<void> {
-  const delBranch = task.status === 'abandoned' && !!task.branch ? confirm(`Delete the unmerged branch ${task.branch} too?\n\nOK deletes it; Cancel keeps it.`) : false;
+  const delBranch =
+    task.status === 'abandoned' && !!task.branch
+      ? await askConfirm({
+          title: `Delete the unmerged branch ${task.branch} too?`,
+          message: 'The worktree is removed either way; keeping the branch keeps its commits.',
+          confirmLabel: 'Delete branch',
+          cancelLabel: 'Keep branch',
+          destructive: true,
+        })
+      : false;
   setBusy(true);
   try {
     let r;
@@ -232,7 +254,7 @@ export async function cleanup(pid: string, task: TaskView, toast: Toast, setBusy
       r = await api.cleanupTask(pid, task.id, delBranch);
     } catch (e) {
       if (!(e instanceof ApiError) || e.code !== 'dirty_worktree') throw e;
-      if (!confirm(`${e.message}\n\nRemove the worktree anyway (its uncommitted changes are lost)?`)) return;
+      if (!(await askConfirm({ title: 'Remove the worktree anyway?', message: `${e.message}\n\nIts uncommitted changes are lost.`, confirmLabel: 'Remove worktree', destructive: true }))) return;
       r = await api.cleanupTask(pid, task.id, delBranch, true);
     }
     toast(`${r.removedWorktree ? 'Worktree removed' : 'No worktree to remove'}${r.deletedBranch ? '; branch deleted' : ''}`);

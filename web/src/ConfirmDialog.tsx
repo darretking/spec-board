@@ -1,0 +1,121 @@
+// In-app confirm dialog (replaces window.confirm / window.prompt). Accessible: role alertdialog,
+// labelled and described, focus moves into it and is trapped there, Escape cancels, Enter confirms
+// (unless the Cancel button has focus), focus returns where it was. Destructive actions use the
+// Bacchic Burgundy danger style. The message is untrusted-safe: rendered as text, never HTML.
+import { render } from 'preact';
+import { useLayoutEffect, useRef } from 'preact/hooks';
+
+export interface ConfirmOptions {
+  title: string;
+  /** plain text; line breaks are kept */
+  message?: string;
+  /** an optional list shown under the message (e.g. subtasks, files) — rendered as text */
+  items?: string[];
+  confirmLabel?: string;
+  /** null: an information dialog with a single button (replaces window.alert) */
+  cancelLabel?: string | null;
+  /** destructive action: the confirm button uses the danger (burgundy) style */
+  destructive?: boolean;
+}
+
+let seq = 0;
+
+export function ConfirmDialog({ title, message, items, confirmLabel = 'OK', cancelLabel = 'Cancel', destructive = false, onResult }: ConfirmOptions & { onResult: (ok: boolean) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const okRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const id = useRef(`confirm-${++seq}`).current;
+  useLayoutEffect(() => {
+    okRef.current?.focus();
+  }, []);
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onResult(false);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      onResult(document.activeElement !== cancelRef.current);
+      return;
+    }
+    if (e.key === 'Tab') {
+      // focus trap: cycle between the dialog's focusable elements
+      const els = [...(ref.current?.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])].filter((x) => !x.hasAttribute('disabled'));
+      if (!els.length) return;
+      // focus moves only between the dialog's own controls (wrapping at both ends)
+      e.preventDefault();
+      const i = els.indexOf(document.activeElement as HTMLElement);
+      const next = i < 0 ? (e.shiftKey ? els.length - 1 : 0) : (i + (e.shiftKey ? -1 : 1) + els.length) % els.length;
+      els[next]!.focus();
+    }
+  };
+  return (
+    <div class="backdrop confirm-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onResult(false)}>
+      <div
+        class="dialog confirm-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={`${id}-title`}
+        aria-describedby={message || items?.length ? `${id}-msg` : undefined}
+        ref={ref}
+        onKeyDown={onKeyDown}
+      >
+        <h2 id={`${id}-title`}>{title}</h2>
+        {(message || items?.length) && (
+          <div id={`${id}-msg`} class="confirm-message">
+            {message && <p style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{message}</p>}
+            {items && items.length > 0 && (
+              <ul class="confirm-items">
+                {items.map((x, i) => (
+                  <li key={i} class="mono">
+                    {x}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        <div class="actions">
+          <button ref={okRef} type="button" class={`btn big ${destructive ? 'danger destructive' : 'primary'}`} onClick={() => onResult(true)}>
+            {confirmLabel}
+          </button>
+          {cancelLabel !== null && (
+            <button ref={cancelRef} type="button" class="btn big" onClick={() => onResult(false)}>
+              {cancelLabel}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Ask the user to confirm; resolves true on confirm, false on cancel/Escape/backdrop. Mounts its
+ * own dialog (works from any component, no provider needed) and restores focus when it closes.
+ */
+export function askConfirm(opts: ConfirmOptions): Promise<boolean> {
+  return new Promise((resolve) => {
+    const prev = document.activeElement as HTMLElement | null;
+    const host = document.createElement('div');
+    host.setAttribute('data-confirm-host', '');
+    document.body.appendChild(host);
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      render(null, host);
+      host.remove();
+      try {
+        prev?.focus?.();
+      } catch {
+        /* element gone */
+      }
+      resolve(ok);
+    };
+    render(<ConfirmDialog {...opts} onResult={finish} />, host);
+  });
+}

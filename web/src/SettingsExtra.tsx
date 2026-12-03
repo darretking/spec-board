@@ -2,6 +2,7 @@
 // (stale worktrees with sizes, R9-11).
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ProjectSummary, type StaleWorktree, type TerminalTokenView } from './api';
+import { askConfirm } from './ConfirmDialog';
 
 type Toast = (msg: string, error?: boolean) => void;
 const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
@@ -119,8 +120,8 @@ export function TerminalSection({ projects, toast }: { projects: ProjectSummary[
                   {!t.revokedAt && (
                     <button
                       class="btn danger small"
-                      onClick={() => {
-                        if (!confirm(`Revoke the token "${t.label}"? Terminals using it stop working.`)) return;
+                      onClick={async () => {
+                        if (!(await askConfirm({ title: `Revoke the token “${t.label}”?`, message: 'Terminals using it stop working.', confirmLabel: 'Revoke', destructive: true }))) return;
                         void api
                           .revokeTerminalToken(t.id)
                           .then(load)
@@ -228,8 +229,8 @@ export function CleanupSection({ projects, toast }: { projects: ProjectSummary[]
             <button
               class="btn danger"
               disabled={busy || picked.size === 0}
-              onClick={() => {
-                if (!confirm(`Remove ${picked.size} worktree(s)? Their branches are kept.`)) return;
+              onClick={async () => {
+                if (!(await askConfirm({ title: `Remove ${picked.size} worktree(s)?`, message: 'Their branches are kept.', confirmLabel: 'Remove', destructive: true }))) return;
                 setBusy(true);
                 const items = list.filter((w) => picked.has(key(w))).map((w) => ({ projectId: w.projectId, entityId: w.entityId, force: forced.has(key(w)) }));
                 api

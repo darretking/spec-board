@@ -5,6 +5,8 @@ import { allowedTaskEvents } from '../../src/state/machine';
 import { taskContextFor } from './Board';
 import { ReviewTab } from './Review';
 import { ChangesTab, cleanup, GitActions } from './GitTabs';
+import { askConfirm } from './ConfirmDialog';
+import { isTurnBoundary } from './live';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -66,10 +68,11 @@ export function TaskDetail({
   const [busy, setBusy] = useState(false);
 
   // turns: usage tab and undone-turn styling (refetched when the task file or the convo changes)
-  const liveForTask = liveMessages.filter((m) => m.entityId === task.id);
+  // Refetch at turn boundaries and state changes, not on every streamed message (dry-run fix #5).
+  const turnMarks = liveMessages.filter((m) => m.entityId === task.id && isTurnBoundary(m)).length;
   useEffect(() => {
     api.turns(pid, task.id).then(setTurns).catch(() => undefined);
-  }, [tab, pid, task.id, task.updated, reconnect, liveForTask.length]);
+  }, [tab, pid, task.id, task.updated, task.status, task.running, reconnect, turnMarks]);
 
   const undone = new Set(turns.filter((t) => t.status === 'undone').map((t) => t.id));
   const canUndo = task.status === 'review' && !task.running && turns.some((t) => t.status === 'done' && t.commitBefore);
@@ -134,8 +137,8 @@ export function TaskDetail({
             class="btn undo"
             disabled={busy || !canUndo}
             title={canUndo ? 'Reset the worktree to before the last turn' : 'No finished turn to undo'}
-            onClick={() => {
-              if (confirm(UNDO_WARNING)) void run(() => api.undoTurn(pid, task.id), 'Last turn undone');
+            onClick={async () => {
+              if (await askConfirm({ title: 'Undo the last turn?', message: UNDO_WARNING, confirmLabel: 'Undo turn', destructive: true })) void run(() => api.undoTurn(pid, task.id), 'Last turn undone');
             }}
           >
             Undo turn
@@ -145,8 +148,8 @@ export function TaskDetail({
           <button
             class="btn danger"
             disabled={busy}
-            onClick={() => {
-              if (!confirm(`Abandon ${task.id}? Its session stops and the task moves to Done as abandoned.`)) return;
+            onClick={async () => {
+              if (!(await askConfirm({ title: `Abandon ${task.id}?`, message: 'Its session stops and the task moves to Done as abandoned.', confirmLabel: 'Abandon', destructive: true }))) return;
               void run(async () => {
                 try {
                   await api.abandonTask(pid, task.id);
@@ -154,12 +157,19 @@ export function TaskDetail({
                   // R6-11: a lead with open subtasks — confirm the list, then abandon them all
                   if (!(e instanceof ApiError) || e.code !== 'has_open_subtasks') throw e;
                   const list = (e.data?.subtasks as { id: string; title: string }[] | undefined) ?? [];
-                  const subs = list.map((x) => `${x.id} ${x.title}`).join('\n');
-                  if (!confirm(`${task.id} has open subtasks. Abandoning it also abandons:\n${subs}`)) return;
+                  const ok = await askConfirm({
+                    title: `${task.id} has open subtasks`,
+                    message: 'Abandoning it also abandons:',
+                    items: list.map((x) => `${x.id} ${x.title}`),
+                    confirmLabel: 'Abandon all',
+                    destructive: true,
+                  });
+                  if (!ok) return;
                   await api.abandonTask(pid, task.id, list.map((x) => x.id));
                 }
                 // A5: abandoned work — offer to clean up (the unmerged branch is kept unless confirmed)
-                if (task.branch && confirm(`Remove ${task.id}'s worktree now?`)) await cleanup(pid, { ...task, status: 'abandoned' }, toast);
+                if (task.branch && (await askConfirm({ title: `Remove ${task.id}'s worktree now?`, confirmLabel: 'Remove worktree', cancelLabel: 'Keep it', destructive: true })))
+                  await cleanup(pid, { ...task, status: 'abandoned' }, toast);
               }, `${task.id} abandoned`);
             }}
           >
@@ -236,8 +246,8 @@ export function TaskDetail({
         </div>
       )}
 
-      {tab === 'changes' && <ChangesTab pid={pid} task={task} refreshKey={`${task.updated}:${reconnect}:${liveForTask.length}`} toast={toast} />}
-      {tab === 'review' && <ReviewTab pid={pid} taskId={task.id} statusLine={task.statusLine} refreshKey={`${task.updated}:${task.status}:${reconnect}:${liveForTask.length}`} />}
+      {tab === 'changes' && <ChangesTab pid={pid} task={task} refreshKey={`${task.updated}:${task.running}:${reconnect}:${turnMarks}`} toast={toast} />}
+      {tab === 'review' && <ReviewTab pid={pid} taskId={task.id} statusLine={task.statusLine} refreshKey={`${task.updated}:${task.status}:${task.running}:${reconnect}:${turnMarks}`} />}
       {tab === 'usage' && <UsageTable turns={turns} />}
 
       <dl class="kv">
@@ -750,9 +760,15 @@ export function RequestDetail({
           <button
             class="btn danger"
             disabled={busy}
-            onClick={() => {
-              if (confirm(`Cancel ${request.id}? Its open tasks are stopped and abandoned, and drafts are deleted.`))
-                void run(() => api.requestEvent(pid, request.id, { type: 'cancel' }), `${request.id} cancelled`);
+            onClick={async () => {
+              const ok = await askConfirm({
+                title: `Cancel ${request.id}?`,
+                message: 'Its open tasks are stopped and abandoned, and drafts are deleted.',
+                confirmLabel: 'Cancel request',
+                cancelLabel: 'Keep it',
+                destructive: true,
+              });
+              if (ok) void run(() => api.requestEvent(pid, request.id, { type: 'cancel' }), `${request.id} cancelled`);
             }}
           >
             Cancel request
@@ -827,7 +843,7 @@ export function RequestDetail({
 
       {tab === 'overview' && (
         <>
-          <RequestUsageLine pid={pid} requestId={request.id} refreshKey={`${request.updated}:${reconnect}`} />
+          <RequestUsageLine pid={pid} requestId={request.id} refreshKey={requestUsageKey(request, tasks, reconnect)} />
           {request.status === 'proposed' && proposal && (
             <div class="section">
               <h3>Proposal {proposal.id}</h3>
@@ -902,7 +918,14 @@ export function RequestDetail({
                         >
                           ✎
                         </button>
-                        <button class="icon-btn" aria-label={`Delete draft ${t.id}`} disabled={busy} onClick={() => run(() => api.deleteTask(pid, t.id), `${t.id} deleted`)}>
+                        <button
+                          class="icon-btn"
+                          aria-label={`Delete draft ${t.id}`}
+                          disabled={busy}
+                          onClick={async () => {
+                            if (await askConfirm({ title: `Delete draft ${t.id}?`, message: t.title, confirmLabel: 'Delete draft', destructive: true })) void run(() => api.deleteTask(pid, t.id), `${t.id} deleted`);
+                          }}
+                        >
                           🗑
                         </button>
                       </>
@@ -993,17 +1016,29 @@ function AddTaskForm({
   );
 }
 
-/** M8 (C3): the request detail's usage line (tokens and est. cost of every session of the request). */
+/**
+ * What changes when a turn of the request or of one of its tasks ends: the request file, its
+ * session (clarifier/planner turn end → status/round/running), and each task's status/running.
+ */
+export function requestUsageKey(request: RequestView, tasks: TaskView[], reconnect: number): string {
+  const sess = request.session ? `${request.session.role}/${request.session.round}/${request.session.status}` : '-';
+  return [request.updated, request.running, sess, request.needsYou ?? '-', reconnect, ...tasks.map((t) => `${t.id}:${t.updated}:${t.status}:${t.running}`)].join('|');
+}
+
+/**
+ * M8 (C3): the request detail's usage line — the request's own clarifier/planner sessions plus
+ * its tasks' turns (GET /requests/:rid/usage).
+ */
 export function RequestUsageLine({ pid, requestId, refreshKey }: { pid: string; requestId: string; refreshKey: string }) {
   const [line, setLine] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     api
-      .usage({ project: pid })
+      .requestUsage(pid, requestId)
       .then((u) => {
         if (!live) return;
-        const r = u.byRequest.find((x) => x.requestId === requestId);
-        setLine(r ? `Usage: ${(r.inputTokens + r.outputTokens).toLocaleString()} tokens · $${r.costUsd.toFixed(2)} est. · ${r.turns} turn${r.turns === 1 ? '' : 's'}` : 'Usage: no turns yet');
+        const r = u.totals;
+        setLine(r.turns ? `Usage: ${(r.inputTokens + r.outputTokens).toLocaleString()} tokens · $${r.costUsd.toFixed(2)} est. · ${r.turns} turn${r.turns === 1 ? '' : 's'}` : 'Usage: no turns yet');
       })
       .catch(() => live && setLine(null));
     return () => {

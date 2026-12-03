@@ -4,7 +4,7 @@
 // row (untrusted text rendered as text) and the terminal-token section (command shown once with the
 // shell-history warning).
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/preact';
+import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/preact';
 import { ChangesTab } from '../web/src/GitTabs';
 import { OutsideRow } from '../web/src/Outside';
 import { TerminalSection } from '../web/src/SettingsExtra';
@@ -59,7 +59,6 @@ describe('Changes tab (A1)', () => {
       'GET /api/projects/p/tasks/TASK-001/changes': () => changes,
       'POST /api/projects/p/tasks/TASK-001/changes/revert': () => ({ ok: true, commit: 'c', turnId: 1 }),
     });
-    vi.stubGlobal('confirm', () => true);
     const toasts: string[] = [];
     const { container } = render(<ChangesTab pid="p" task={task} refreshKey="1" toast={(m) => toasts.push(m)} />);
     await waitFor(() => expect(screen.getAllByText(/src\/app\.ts/).length).toBeGreaterThan(0));
@@ -68,6 +67,9 @@ describe('Changes tab (A1)', () => {
     expect(container.querySelector('b')).toBeNull();
     expect(screen.getByText('old <b>line</b>')).toBeTruthy();
     fireEvent.click(screen.getAllByText('Revert')[0]!);
+    // the in-app confirm dialog (no window.confirm)
+    const dlg = await screen.findByRole('alertdialog');
+    fireEvent.click(within(dlg).getByRole('button', { name: 'Revert' }));
     await waitFor(() => expect(calls.some((c) => c.method === 'POST')).toBe(true));
     expect(calls.find((c) => c.method === 'POST')!.body).toEqual({ path: 'src/app.ts', hunkIndex: 0, headSha: 'a'.repeat(40) });
     await waitFor(() => expect(toasts).toContain('Change reverted'));

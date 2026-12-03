@@ -183,7 +183,7 @@ describe('routes', () => {
     const { app, rt } = await setup();
     const { rid, tid } = await activeTask(app, rt.pid);
     const snap = (await app.inject({ url: `/api/projects/${rt.pid}/board`, headers: auth })).json();
-    expect(Object.keys(snap).sort()).toEqual(['agents', 'config', 'generatedAt', 'needsYou', 'project', 'proposals', 'questions', 'repoState', 'requests', 'tasks'].sort());
+    expect(Object.keys(snap).sort()).toEqual(['agents', 'baseBehind', 'config', 'generatedAt', 'needsYou', 'project', 'proposals', 'questions', 'repoState', 'requests', 'tasks'].sort());
     expect(snap.project).toMatchObject({ id: rt.pid, autoPickup: false, needsYou: 0, running: 0 });
     expect(snap.config.base_branch).toBe('main');
     expect(snap.repoState).toEqual({ state: 'ok', branch: 'main' });

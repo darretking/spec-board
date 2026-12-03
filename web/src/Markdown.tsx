@@ -5,11 +5,18 @@ import DOMPurify from 'dompurify';
 import { isSafeHref } from './links';
 
 const marked = new Marked({ gfm: true, breaks: false });
-// Raw HTML in markdown is rendered as escaped text, never as HTML.
+// Raw HTML in markdown is rendered as escaped text, never as HTML. HTML comments (e.g. the init
+// templates' <!-- guidance --> lines) are dropped; html tokens never come from code blocks/spans,
+// so comments shown as code stay visible.
+export function stripHtmlComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, '');
+}
 marked.use({
   renderer: {
     html({ text }: { text: string }) {
-      return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const rest = stripHtmlComments(text);
+      if (!rest.trim()) return '';
+      return rest.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     },
   },
 });

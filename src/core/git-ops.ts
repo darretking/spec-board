@@ -841,6 +841,9 @@ export class TaskGitOps {
       return;
     }
     await this.o.orchestrator.stop(pid, tid).catch(() => undefined);
+    // The merge commit is recorded before the transition: pr_merged may wake auto pickup at once,
+    // and dependants must see that this merge is not in the local base yet (base_behind).
+    if (e.mergeCommit?.oid) this.o.store.updatePr(pid, tid, { mergedSha: e.mergeCommit.oid });
     let r;
     try {
       r = svc.taskEvent('system', tid, { type: 'pr_merged', into: target, prNumber: row.number, headSha: head });

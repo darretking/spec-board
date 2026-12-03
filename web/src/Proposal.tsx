@@ -2,6 +2,7 @@
 // All proposal and spec text renders as text; nothing here renders HTML.
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError, type ProposalDetail } from './api';
+import { askConfirm } from './ConfirmDialog';
 
 type Toast = (msg: string, error?: boolean) => void;
 type FileDiff = ProposalDetail['files'][number];
@@ -18,15 +19,21 @@ export function fileTabLabel(f: Pick<FileDiff, 'path' | 'change' | 'additions' |
 export function ProposalDock({
   pid,
   id,
+  status,
   refreshKey,
   onClose,
+  onResolved,
   toast,
 }: {
   pid: string;
   id: string;
-  /** changes whenever the board changes or the event stream reconnects (refetch) */
+  /** the proposal's status on the board snapshot: a change (e.g. via SSE) refetches the detail */
+  status?: string | null;
+  /** changes when the event stream reconnects (refetch) */
   refreshKey: string;
   onClose: () => void;
+  /** this dock accepted or rejected the proposal: the app closes the dock (and clears the lane highlight) */
+  onResolved?: (r: { id: string; request: string; status: 'accepted' | 'rejected' }) => void;
   toast: Toast;
 }) {
   const [detail, setDetail] = useState<ProposalDetail | null>(null);
@@ -48,7 +55,7 @@ export function ProposalDock({
     return () => {
       off = true;
     };
-  }, [pid, id, refreshKey]);
+  }, [pid, id, refreshKey, status]);
   useEffect(() => {
     setTab(0);
     setRejecting(null);
@@ -70,7 +77,8 @@ export function ProposalDock({
   }
 
   const fm = detail.frontmatter;
-  const pending = fm.status === 'pending';
+  // read-only as soon as the board says it is no longer pending (the refetch follows)
+  const pending = fm.status === 'pending' && (status == null || status === 'pending');
   const planning = fm.origin_task === null;
   const stale = detail.stale;
   const file = detail.files[Math.min(tab, detail.files.length - 1)];
@@ -91,9 +99,13 @@ export function ProposalDock({
       if (fresh.frontmatter.status !== 'pending') return;
       confirmed = fresh.stale;
       if (confirmed.length) {
-        const ok = confirm(
-          `The spec changed since ${fm.id} was written:\n\n${confirmed.map((s) => `  spec/${s}`).join('\n')}\n\nAccepting overwrites those files with the proposed content. Accept anyway?`,
-        );
+        const ok = await askConfirm({
+          title: `Accept ${fm.id} anyway?`,
+          message: `The spec changed since ${fm.id} was written. Accepting overwrites these files with the proposed content:`,
+          items: confirmed.map((s) => `spec/${s}`),
+          confirmLabel: 'Accept anyway',
+          destructive: true,
+        });
         if (!ok) return;
       }
     }
@@ -101,7 +113,8 @@ export function ProposalDock({
     try {
       const r = await api.acceptProposal(pid, fm.id, confirmed);
       toast(r.commit ? `${fm.id} accepted · committed ${r.commit.slice(0, 7)}` : `${fm.id} accepted`);
-      setDetail(await api.proposal(pid, fm.id));
+      if (onResolved) onResolved({ id: fm.id, request: fm.request, status: 'accepted' });
+      else setDetail(await api.proposal(pid, fm.id));
     } catch (e) {
       if (e instanceof ApiError && e.code === 'proposal_stale') {
         // It went stale after we loaded it: show the banner and the confirm button.
@@ -121,7 +134,8 @@ export function ProposalDock({
       await api.rejectProposal(pid, fm.id, reason);
       toast(`${fm.id} rejected`);
       setRejecting(null);
-      setDetail(await api.proposal(pid, fm.id));
+      if (onResolved) onResolved({ id: fm.id, request: fm.request, status: 'rejected' });
+      else setDetail(await api.proposal(pid, fm.id));
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), true);
     } finally {

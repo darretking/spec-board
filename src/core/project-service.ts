@@ -238,10 +238,24 @@ export type TaskView = TaskDoc['frontmatter'] & {
   needsYou: NeedsYouReason | null;
 };
 
+/** A PR merged on GitHub whose merge commit the local base branch does not contain yet. */
+export interface BaseBehindEntry {
+  taskId: string;
+  prNumber: number;
+  /** the PR's merge commit (prs.merged_sha) */
+  sha: string;
+  base: string;
+}
+
+/** Card note of a task auto pickup skips until the user pulls (base_behind). */
+export const WAIT_PULL_PREFIX = 'Waiting for you to pull';
+
 export interface BoardSnapshot {
   project: ProjectSummary;
   config: ProjectConfig;
   repoState: RepoState;
+  /** PR merges missing from the local base branch ("base is behind origin", R9-11): pull to get them */
+  baseBehind: BaseBehindEntry[];
   requests: RequestView[];
   tasks: TaskView[];
   proposals: { id: string; request: string; originTask: string | null; status: string; summary: string; files: number }[];
@@ -316,6 +330,12 @@ export class ProjectService {
   private acceptInFlight = false;
   /** an acceptProposal call is between its pre-check and its result */
   private accepting = false;
+  /** PR merge commits known to be in the base branch (the base only moves forward) */
+  private inBase = new Set<string>();
+  /** PR merge commit → the base tip it was found missing from (re-checked when the base moves) */
+  private missingAt = new Map<string, string>();
+  /** the last base-behind set computed (the HEAD watch re-pumps and refetches when it changes) */
+  private lastBehindKey = '';
 
   constructor(
     readonly id: string,
@@ -349,7 +369,8 @@ export class ProjectService {
     try {
       this.watcher = fs.watch(this.gitDir, { persistent: false }, (_ev, file) => {
         const f = String(file ?? '');
-        if (f && !/^(HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|SQUASH_MSG|rebase-merge|rebase-apply)$/.test(f)) return;
+        // ORIG_HEAD / FETCH_HEAD / refs: a pull moves the base without touching HEAD (base-behind banner)
+        if (f && !/^(HEAD|ORIG_HEAD|FETCH_HEAD|packed-refs|refs|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|SQUASH_MSG|rebase-merge|rebase-apply)$/.test(f)) return;
         if (this.watchTimer) clearTimeout(this.watchTimer);
         this.watchTimer = setTimeout(() => {
           this.watchTimer = null;
@@ -383,7 +404,14 @@ export class ProjectService {
       await this.committer.flush().catch(() => undefined); // keeps its summaries while off base
       return;
     }
+    // A pull that brought in PR merges: the banner goes away and tasks waiting for it can start.
+    const seen = this.lastBehindKey;
+    const behindChanged = this.baseBehindKey() !== seen;
     if (prev !== 'ok' || this.deferred.length) await this.backOnBase();
+    else if (behindChanged) {
+      this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [] });
+      this.hooks.onBackOnBase?.(this.id);
+    }
   }
 
   private async backOnBase(): Promise<void> {
@@ -433,6 +461,55 @@ export class ProjectService {
 
   repoState(): RepoState {
     return git.repoStateSync(this.root, this.config().base_branch, this.gitDir);
+  }
+
+  /**
+   * PR merges (prs.merged_sha of done tasks) the local base branch does not contain yet — the
+   * user's base is behind origin after a GitHub merge (R9-11, no auto-pull). Fetch-free:
+   * `git merge-base --is-ancestor <mergedSha> <base>`; a commit not fetched yet counts as missing.
+   * Synchronous (sync mutators use it); cached per base tip.
+   */
+  baseBehind(): BaseBehindEntry[] {
+    const out = this.computeBaseBehind();
+    this.lastBehindKey = out.map((b) => b.sha).join(',');
+    return out;
+  }
+
+  /** The base-behind set as a comparable key (also remembered as the last one seen). */
+  private baseBehindKey(): string {
+    this.baseBehind();
+    return this.lastBehindKey;
+  }
+
+  private computeBaseBehind(): BaseBehindEntry[] {
+    if (!this.gitDir) return [];
+    const base = this.config().base_branch;
+    const rows = this.store.prs({ projectId: this.id }).filter((r) => r.mergedSha && r.base === base && !this.inBase.has(r.mergedSha));
+    if (!rows.length) return [];
+    const tip = git.branchTipSync(this.root, base, this.gitDir);
+    if (!tip) return [];
+    const out: BaseBehindEntry[] = [];
+    for (const r of rows) {
+      const sha = r.mergedSha!;
+      if (this.repo.readTask(r.taskId)?.frontmatter.status !== 'done') continue;
+      if (this.missingAt.get(sha) !== tip) {
+        if (git.isAncestorSync(this.root, sha, tip)) {
+          this.inBase.add(sha);
+          this.missingAt.delete(sha);
+          continue;
+        }
+        this.missingAt.set(sha, tip);
+      }
+      out.push({ taskId: r.taskId, prNumber: r.number, sha, base });
+    }
+    return out;
+  }
+
+  /** The dependencies of a task that were merged on GitHub but are not in the local base yet. */
+  depsMissingFromBase(task: TaskDoc['frontmatter']): BaseBehindEntry[] {
+    if (!task.depends_on.length) return [];
+    const deps = new Set(task.depends_on);
+    return this.baseBehind().filter((b) => deps.has(b.taskId));
   }
 
   summary(): ProjectSummary {
@@ -488,6 +565,7 @@ export class ProjectService {
       project: summary,
       config: this.config(),
       repoState: this.repoState(),
+      baseBehind: this.baseBehind(),
       requests: requestViews,
       tasks: taskViews,
       proposals: proposals.map((p) => ({
@@ -943,6 +1021,22 @@ export class ProjectService {
     const doc = this.getTask(taskId);
     const res = transitionTask(this.taskContext(actor, doc.frontmatter, callerTaskId), event);
     if (!res.ok) return res;
+    if (event.type === 'start') {
+      // A dependency merged on GitHub is not in the local base yet: the branch would be cut
+      // without its code. Manual and auto starts wait until the user pulls.
+      const missing = this.depsMissingFromBase(doc.frontmatter);
+      if (missing.length) {
+        const ids = missing.map((m) => m.taskId);
+        const list = ids.length === 1 ? ids[0]! : `${ids.slice(0, -1).join(', ')} and ${ids[ids.length - 1]}`;
+        const one = ids.length === 1;
+        return {
+          ok: false,
+          from: res.from,
+          code: 'base_behind',
+          reason: `${list} ${one ? 'was' : 'were'} merged on GitHub but your ${missing[0]!.base} doesn't have ${one ? 'it' : 'them'} yet — pull, then start.`,
+        };
+      }
+    }
     const ts = new Date().toISOString();
     if (event.type === 'confirm_plan') doc.frontmatter.plan_confirmed_at = ts;
     if (event.type === 'revise_plan') doc.frontmatter.plan_confirmed_at = null;
@@ -973,6 +1067,7 @@ export class ProjectService {
         }
       }
     }
+    if (event.type === 'start' && this.store.statusLines(this.id).get(taskId)?.startsWith(WAIT_PULL_PREFIX)) this.setStatusLine(taskId, '');
     this.changed(touched, `${taskId} ${event.type.replace(/_/g, ' ')}`);
     this.hooks.onTaskEvent?.(this.id, taskId, event, actor, { from: res.from, to: res.to });
     return res;

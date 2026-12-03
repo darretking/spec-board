@@ -358,3 +358,11 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.5; }
 .token-form { display: flex; flex-direction: column; gap: 8px; }
 .token-once { color: var(--ink); background: var(--white); border-color: var(--fire); display: flex; flex-direction: column; gap: 6px; }
 .command { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--chefs-hat); padding: 8px 10px; border-radius: 6px; margin: 0; font-size: 12px; }
+
+/* In-app confirm dialog (replaces window.confirm); destructive = Bacchic Burgundy */
+.confirm-backdrop { z-index: 40; }
+.confirm-message { display: flex; flex-direction: column; gap: 8px; color: var(--body); font-size: 14px; }
+.confirm-items { margin: 0; padding-left: 20px; font-size: 13px; }
+.btn.destructive { background: var(--burgundy); color: var(--white); border-color: var(--burgundy); font-weight: 600; }
+.btn.destructive:hover:not(:disabled) { background: #7a0e24; border-color: #7a0e24; }
+.base-behind code { font-family: var(--mono); background: var(--white); border: 1px solid var(--reject-border); border-radius: 4px; padding: 1px 6px; }

@@ -153,6 +153,10 @@ describe('A1 Revert (R9-6)', () => {
     r.store.enqueue(r.pid, tid, 'implementer', 'resume');
     await expect(ops.revert(r.pid, tid, { path: 'big.txt', hunkIndex: 0, headSha: v.head! })).rejects.toMatchObject({ code: 'busy' });
     r.store.dequeue(r.pid, tid);
+    // The queued entry may already have been launched (the git-ref watch re-pumps the queue):
+    // stop whatever it started before removing the worktree, or the fake agent races the removal.
+    await r.orch.stop(r.pid, tid);
+    await r.orch.idle(15_000);
     await r.worktrees!.removeWorktree(r.svc, tid);
     await expect(ops.revert(r.pid, tid, { path: 'big.txt', hunkIndex: 0, headSha: v.head! })).rejects.toMatchObject({ code: 'no_worktree' });
     // the diff still comes from the branch
