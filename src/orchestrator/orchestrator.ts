@@ -9,11 +9,12 @@ import path from 'node:path';
 import type { AgentEvent, AgentMode, AgentRole, AgentRunner, AgentSessionHandle, Usage } from '../agent/types.js';
 import { messageUuid } from '../agent/types.js';
 import type { WorktreeManager, CommitResult } from '../git/worktree.js';
-import { SetupError } from '../git/worktree.js';
-import { clarifierPrompt, plannerPrompt, rolePrompt } from '../agent/roles.js';
-import { createToolset, specIndexText } from '../mcp/tools.js';
+import { SetupError, branchName } from '../git/worktree.js';
+import { clarifierPrompt, plannerPrompt, reviewerPrompt, rolePrompt } from '../agent/roles.js';
+import { createToolset, specIndexText, type LeadOps } from '../mcp/tools.js';
 import type { SessionCaller } from '../mcp/types.js';
-import type { Store, SessionRow, QueueKind, QueueEntry } from '../db/store.js';
+import type { Store, SessionRow, QueueKind, QueueEntry, ReviewRow, NeedsYouReason } from '../db/store.js';
+import type { TaskEvent } from '../model/types.js';
 export type { QueueKind };
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
@@ -106,8 +107,29 @@ export class Orchestrator {
       stopProject: (p) => this.stopProject(p),
       onBackOnBase: () => void this.pump(),
       onRequestEvent: (p, r, e, a) => this.onRequestEvent(p, r, e, a),
+      onTaskEvent: (p, t, e, a, res) => this.onTaskEvent(p, t, e, a, res),
+      onNeedsYou: (p, e, reason, detail) => this.onNeedsYou(p, e, reason, detail),
     });
   }
+
+  /** M7: the lead tools' git and queue work (create_subtask, merge_subtask, …). */
+  private readonly leadOps: LeadOps = {
+    checkpoint: (c) => this.checkpointLead(c),
+    forkBranch: (p, sub, sha) => this.forkBranch(p, sub, sha),
+    start: (p, t) => {
+      const svc = this.o.registry.get(p);
+      const r = svc.taskEvent('system', t, { type: 'start' });
+      if (!r.ok) throw new ServiceError(r.reason, r.code);
+      this.enqueue(p, t, 'implementer', 'start');
+    },
+    message: async (p, sub, text, lead) => {
+      const d = await this.sendMessage(p, sub, text, { lead });
+      return d === 'delivered' ? `Delivered to ${sub}.` : `Queued for ${sub}; it gets the message with its next turn.`;
+    },
+    merge: (c, sub) => this.mergeSubtask(c, sub),
+    report: (p, sub) => this.subtaskReport(p, sub),
+    waitingForSlot: (p, t) => this.queuePosition(p, t) !== null && this.runningCount() >= this.maxAgents(),
+  };
 
   /** The Specboard toolset of one session (R5-7): the caller identity lives in the closure. */
   private toolsFor(caller: SessionCaller) {
@@ -130,6 +152,7 @@ export class Orchestrator {
           }
           return null;
         },
+        lead: this.leadOps,
       },
       caller,
     );
@@ -195,7 +218,11 @@ export class Orchestrator {
         const next = this.o.store
           .queue()
           .find((q) => !this.live.has(key(q.projectId, q.entityId)) && !this.starting.has(key(q.projectId, q.entityId)) && ok(q.projectId));
-        if (!next) break;
+        if (!next) {
+          // C1 / R6-12: free slots take planned tasks of auto-pickup projects (round-robin)
+          if (this.autoPickup(ok)) continue;
+          break;
+        }
         this.o.store.dequeue(next.projectId, next.entityId);
         const k = key(next.projectId, next.entityId);
         this.starting.add(k);
@@ -225,6 +252,78 @@ export class Orchestrator {
     } finally {
       this.pumping = false;
     }
+  }
+
+  /** Round-robin position of auto pickup across projects (R6-12). */
+  private rr = 0;
+
+  /**
+   * C1 / R6-12: when a slot is free (max_agents − running − queued entries), start planned tasks
+   * of projects with Auto on: round-robin across projects; within a project the oldest request
+   * first, then `order`. Skips: dependencies not done (start guard), subtasks, tasks the user
+   * stopped, tasks with an open needs-you error, and projects that are off base / busy.
+   * Agent-filed (todo) tasks are picked too — they always plan first. Returns whether it started one.
+   */
+  autoPickup(launchable: (pid: string) => boolean = (pid) => this.launchable(pid)): boolean {
+    if (this.closed) return false;
+    const { store } = this.o;
+    let free = this.maxAgents() - this.runningCount() - store.queue().length;
+    if (free <= 0) return false;
+    const projects = this.o.registry.list().filter((p) => p.autoPickup);
+    if (!projects.length) return false;
+    const lists = new Map<string, string[]>();
+    const candidates = (pid: string): string[] => {
+      let l = lists.get(pid);
+      if (l) return l;
+      l = [];
+      try {
+        if (!launchable(pid)) return (lists.set(pid, l), l);
+        const svc = this.o.registry.get(pid);
+        const reqs = new Map(svc.repo.listRequests().map((r) => [r.frontmatter.id, r.frontmatter]));
+        const errors = new Set(store.openNeedsYou(pid).filter((n) => n.reason === 'error').map((n) => n.entityId));
+        l = svc.repo
+          .listTasks()
+          .map((t) => t.frontmatter)
+          .filter((t) => t.status === 'planned' && !t.parent_task && reqs.get(t.parent)?.status === 'active' && !errors.has(t.id) && !store.stoppedByUser(pid, t.id))
+          .sort((a, b) => {
+            const ra = reqs.get(a.parent)!.created;
+            const rb = reqs.get(b.parent)!.created;
+            return ra !== rb ? (ra < rb ? -1 : 1) : a.parent !== b.parent ? (a.parent < b.parent ? -1 : 1) : a.order - b.order;
+          })
+          .map((t) => t.id);
+      } catch {
+        l = [];
+      }
+      lists.set(pid, l);
+      return l;
+    };
+    let started = false;
+    let idle = 0;
+    while (free > 0 && idle < projects.length) {
+      const p = projects[this.rr % projects.length]!;
+      this.rr = (this.rr + 1) % Math.max(1, projects.length);
+      const list = candidates(p.id);
+      let took = false;
+      while (list.length) {
+        const tid = list.shift()!;
+        try {
+          const r = this.o.registry.get(p.id).taskEvent('system', tid, { type: 'start' });
+          if (!r.ok) continue; // e.g. dependencies not done
+          store.enqueue(p.id, tid, 'implementer', 'start');
+          this.emitBoard(p.id, [tid]);
+          took = true;
+          break;
+        } catch {
+          list.length = 0; // off base / busy meanwhile
+        }
+      }
+      if (took) {
+        free--;
+        started = true;
+        idle = 0;
+      } else idle++;
+    }
+    return started;
   }
 
   private failLaunch(projectId: string, entityId: string, e: unknown): void {
@@ -292,7 +391,8 @@ export class Orchestrator {
   private async launch(entry: QueueEntry): Promise<void> {
     const { projectId, entityId, kind } = entry;
     if (entityId.startsWith('REQ-')) return this.launchRequest(entry);
-    const role = entry.role as AgentRole;
+    if (kind === 'review') return this.launchReviewer(entry);
+    const role: AgentRole = 'implementer'; // task sessions other than review rounds are implementer sessions
     const k = key(projectId, entityId);
     const svc = this.o.registry.get(projectId);
     let task = svc.getTask(entityId);
@@ -322,7 +422,8 @@ export class Orchestrator {
     const after = svc.repo.readTask(entityId)?.frontmatter.status;
     if (after !== status) return;
 
-    const prev = this.o.store.latestSessionFor(projectId, entityId);
+    // R6-1: resume only the implementer's own session (never a reviewer's)
+    const prev = this.o.store.latestSessionFor(projectId, entityId, { role: 'implementer' });
     const queued = this.o.store.queuedMessages(projectId, entityId);
     // R4-8 / §5: a rewind or restart instruction left on the latest session row.
     const note = prev?.rewindNote ?? null;
@@ -359,7 +460,7 @@ export class Orchestrator {
       cwd,
       projectRoot: svc.root,
       prompt,
-      appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title }),
+      appendSystemPrompt: rolePrompt(role, { taskId: entityId, title: task.frontmatter.title, lead: task.frontmatter.lead, parentTask: task.frontmatter.parent_task }),
       mode,
       tools,
       resumeSessionId: resumeId ?? undefined,
@@ -400,8 +501,14 @@ export class Orchestrator {
     void this.consume(l);
   }
 
+  /** The last finished implementer turn's summary (reviewer turns excluded, R6-1). */
   private lastSummary(projectId: string, entityId: string): string | null {
-    const t = [...this.o.store.turnsForEntity(projectId, entityId)].reverse().find((x) => x.status === 'done' && x.summary);
+    const roles = new Map<string, string>();
+    const roleOf = (sid: string) => {
+      if (!roles.has(sid)) roles.set(sid, this.o.store.getSession(sid)?.role ?? '');
+      return roles.get(sid);
+    };
+    const t = [...this.o.store.turnsForEntity(projectId, entityId)].reverse().find((x) => x.status === 'done' && x.summary && roleOf(x.sessionId) === 'implementer');
     return t?.summary ?? null;
   }
 
@@ -550,6 +657,8 @@ export class Orchestrator {
       store.endTurn(l.turnId, { status: 'interrupted', summary: ev.summary, usage: ev.usage, costUsd: ev.costUsd, commitAfter, lastMessageId: ev.lastMessageId ?? null });
       return;
     }
+    // R6-8: a subtask merge left in progress was concluded by this turn's commit
+    if (l.commits && !isReq) await this.concludePendingMerges(l);
     store.endTurn(l.turnId, {
       status: turnStatus,
       summary: ev.summary,
@@ -569,6 +678,34 @@ export class Orchestrator {
       l.busy = true;
       l.statusAtTurnStart = statusNow;
       l.planSeen = false;
+      return;
+    }
+
+    // M6 (R6-1): a reviewer's turn ends the round — its verdict decides; held user messages wait.
+    if (l.role === 'reviewer') {
+      // review fix #4: a verdict recorded before the turn failed still counts
+      const recorded = store.reviewForSession(l.sessionId);
+      if (ev.isError && recorded) {
+        this.release(l, 'error');
+        this.applyVerdictDeferred(svc, l.entityId, recorded);
+        return;
+      }
+      if (ev.isError) {
+        svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `AI review failed: ${ev.summary}`, retry: 'session' } });
+        svc.raiseNeedsYou(l.entityId, 'error', `AI review failed: ${ev.summary || 'the reviewer turn failed.'}`.slice(0, 500));
+        this.release(l, 'error');
+        return;
+      }
+      this.release(l, 'ended');
+      const review = store.reviewForSession(l.sessionId);
+      if (!review) {
+        const msg = 'Reviewer ended without a verdict';
+        svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `${msg}.`, retry: 'session' } });
+        svc.raiseNeedsYou(l.entityId, 'error', msg);
+        svc.setStatusLine(l.entityId, msg);
+        return;
+      }
+      this.applyVerdictDeferred(svc, l.entityId, review);
       return;
     }
 
@@ -643,29 +780,50 @@ export class Orchestrator {
           svc.raiseNeedsYou(x.entityId, 'error', 'The planning turn ended without a plan.');
           return;
         }
+        // A1: a review round is due → the reviewer runs (queue kind `review`)
         const viaReview = svc.taskEvent('system', x.entityId, { type: 'start_ai_review' });
         if (viaReview.ok) {
-          // M2 has no reviewer (M6): the review completes immediately.
-          svc.taskEvent('system', x.entityId, { type: 'ai_review_done' });
-        } else {
-          const r = svc.taskEvent('system', x.entityId, { type: 'plan_ready' });
-          if (!r.ok) svc.raiseNeedsYou(x.entityId, 'error', r.reason);
+          this.startReviewRound(svc, x.entityId);
+          break;
+        }
+        const r = svc.taskEvent('system', x.entityId, { type: 'plan_ready' });
+        if (!r.ok) {
+          svc.raiseNeedsYou(x.entityId, 'error', r.reason);
+          return;
         }
         svc.setStatusLine(x.entityId, 'Plan ready — needs your OK');
         svc.raiseNeedsYou(x.entityId, 'plan', 'A plan is ready for you to confirm.');
         break;
       }
       case 'in_progress': {
+        // R6-5 / R6-6: a lead with open subtasks waits for them instead of finishing
+        if (this.leadWaits(svc, x.entityId)) return;
         const viaReview = svc.taskEvent('system', x.entityId, { type: 'start_ai_review' });
-        if (viaReview.ok) svc.taskEvent('system', x.entityId, { type: 'ai_review_done' });
-        else {
-          const r = svc.taskEvent('system', x.entityId, { type: 'turn_finished' });
-          if (!r.ok) svc.raiseNeedsYou(x.entityId, 'error', r.reason);
+        if (viaReview.ok) {
+          this.startReviewRound(svc, x.entityId);
+          break;
         }
-        svc.setStatusLine(x.entityId, firstLine(x.summary) || 'Finished — ready for review');
-        svc.raiseNeedsYou(x.entityId, 'review', 'Finished work is ready for your review.');
+        const r = svc.taskEvent('system', x.entityId, { type: 'turn_finished' });
+        if (!r.ok) {
+          svc.raiseNeedsYou(x.entityId, 'error', r.reason);
+          return;
+        }
+        this.finishedFlag(svc, x.entityId, firstLine(x.summary) || 'Finished — ready for review', 'Finished work is ready for your review.');
         break;
       }
+      case 'ai_review_plan':
+        // R6-2: a plan revision must produce a new plan (R2-1); then the next round runs
+        if (!x.planSeen) {
+          svc.appendMessage({ entityId: x.entityId, role: 'system', kind: 'error', content: { text: 'The plan revision ended without a new plan.', retry: 'session' } });
+          svc.raiseNeedsYou(x.entityId, 'error', 'The plan revision ended without a new plan.');
+          return;
+        }
+        this.startReviewRound(svc, x.entityId);
+        break;
+      case 'ai_review_changes':
+        // R6-2: with or without a commit, the next round runs (the reviewer gets the turn summary)
+        this.startReviewRound(svc, x.entityId);
+        break;
       case 'awaiting_plan_confirm':
         // R2-11: a question about the plan; stay.
         svc.setStatusLine(x.entityId, 'Plan ready — needs your OK');
@@ -712,15 +870,24 @@ export class Orchestrator {
   }
 
   /** R2-11: a message from the reply box, in any status. */
-  async sendMessage(projectId: string, entityId: string, text: string): Promise<'queued' | 'delivered'> {
-    const t = text.trim();
-    if (!t) throw new ServiceError('Message is empty.', 'invalid', 400);
+  async sendMessage(projectId: string, entityId: string, text: string, from: { lead?: string } = {}): Promise<'queued' | 'delivered'> {
+    const raw = text.trim();
+    if (!raw) throw new ServiceError('Message is empty.', 'invalid', 400);
     const svc = this.o.registry.get(projectId);
+    // R6-7: a lead's message to its subtask is system-attributed ("From lead TASK-x: …")
+    const lead = from.lead ?? null;
+    const t = lead ? `From lead ${lead}: ${raw}` : raw;
+    const msgRole = lead ? 'system' : 'user';
     // review #5: a reply to a task supersedes its open round of questions
-    if (entityId.startsWith('TASK-') && this.o.store.openQuestions(projectId, entityId).length) svc.closeQuestions(entityId);
+    if (!lead && entityId.startsWith('TASK-') && this.o.store.openQuestions(projectId, entityId).length) svc.closeQuestions(entityId);
     const l = this.live.get(key(projectId, entityId));
+    // R6-1: while a review round runs, messages are held for the next revision (or after approval)
+    if (l && this.current(l) && l.role === 'reviewer') {
+      svc.appendMessage({ entityId, role: msgRole, kind: 'text', content: { text: t, held: true }, delivery: 'queued' });
+      return 'queued';
+    }
     if (l && this.current(l)) {
-      const msg = svc.appendMessage({ entityId, sessionId: l.sessionId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
+      const msg = svc.appendMessage({ entityId, sessionId: l.sessionId, role: msgRole, kind: 'text', content: { text: t }, delivery: 'queued' });
       const delivery = await l.handle.send(t, { messageId: msg.id });
       if (delivery === 'delivered') {
         const v = this.o.store.setDelivery(msg.id, 'delivered');
@@ -746,23 +913,31 @@ export class Orchestrator {
     const status = task.frontmatter.status;
     switch (status) {
       case 'review': {
-        const r = svc.taskEvent('user', entityId, { type: 'reply' });
+        // R6-7: an agent (lead) reply does not reset the subtask's changes-review count
+        const r = lead ? svc.taskEvent('agent', entityId, { type: 'reply' }, lead) : svc.taskEvent('user', entityId, { type: 'reply' });
         if (!r.ok) throw new ServiceError(r.reason, r.code);
         svc.clearNeedsYou(entityId, 'review');
-        svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
+        svc.appendMessage({ entityId, role: msgRole, kind: 'text', content: { text: t }, delivery: 'queued' });
         this.enqueue(projectId, entityId, 'implementer', 'resume');
         return 'queued';
       }
       case 'planned':
       case 'queued':
-        svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
+        svc.appendMessage({ entityId, role: msgRole, kind: 'text', content: { text: t }, delivery: 'queued' });
         return 'queued';
+      case 'ai_review_plan':
+      case 'ai_review_changes': {
+        // R6-1: held during the round; a paused round (no session, nothing queued) resumes
+        svc.appendMessage({ entityId, role: msgRole, kind: 'text', content: { text: t, held: true }, delivery: 'queued' });
+        const k = key(projectId, entityId);
+        const queuedNow = this.o.store.queue().some((q) => q.projectId === projectId && q.entityId === entityId);
+        if (!queuedNow && !this.starting.has(k) && !this.live.has(k)) this.resumeRound(projectId, entityId);
+        return 'queued';
+      }
       case 'awaiting_plan_confirm':
       case 'planning':
       case 'in_progress':
-      case 'ai_review_plan':
-      case 'ai_review_changes':
-        svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
+        svc.appendMessage({ entityId, role: msgRole, kind: 'text', content: { text: t }, delivery: 'queued' });
         this.enqueue(projectId, entityId, 'implementer', status === 'awaiting_plan_confirm' ? 'resume' : 'restart');
         return 'queued';
       default:
@@ -786,7 +961,10 @@ export class Orchestrator {
       svc.clearNeedsYou(entityId, 'review');
       this.enqueue(projectId, entityId, 'implementer', 'resume');
     } else if (status === 'awaiting_plan_confirm') this.enqueue(projectId, entityId, 'implementer', 'resume');
-    else if (OPEN_RUNNING.includes(status)) this.enqueue(projectId, entityId, 'implementer', 'restart');
+    else if (status === 'ai_review_plan' || status === 'ai_review_changes') {
+      const k = key(projectId, entityId);
+      if (!this.live.has(k) && !this.starting.has(k) && !this.o.store.queue().some((q) => q.projectId === projectId && q.entityId === entityId)) this.resumeRound(projectId, entityId);
+    } else if (OPEN_RUNNING.includes(status)) this.enqueue(projectId, entityId, 'implementer', 'restart');
   }
 
   /** §5: the resume target could not be loaded — relaunch plainly (refused rewind) or fresh with a recap. */
@@ -822,6 +1000,10 @@ export class Orchestrator {
     if (!target) throw new ServiceError('There is no finished turn to undo.', 'nothing_to_undo', 409);
     const sess = this.o.store.getSession(target.sessionId)!;
     if (sess.role !== 'implementer') throw new ServiceError('Only implementer turns can be undone.', 'nothing_to_undo', 409);
+    // R6-9: a subtask was forked from or merged into this turn's work — resetting it would orphan that
+    if (this.o.store.turnHasSubtaskMerge(target.id)) {
+      throw new ServiceError('This turn created a subtask checkpoint or merged a subtask; it cannot be undone.', 'turn_has_subtask_merge', 409);
+    }
     const dir = sess.cwd;
     const wm = this.o.worktrees;
     if (!wm) throw new ServiceError('Undo needs a git worktree.', 'not_repo', 409);
@@ -834,7 +1016,7 @@ export class Orchestrator {
     const prev = [...turns]
       .reverse()
       .find((t) => t.id < target.id && t.status === 'done' && t.claudeSessionId && t.claudeSessionId === target.claudeSessionId && t.lastMessageId);
-    const latest = this.o.store.latestSessionFor(projectId, taskId)!;
+    const latest = this.o.store.latestSessionFor(projectId, taskId, { role: 'implementer' })!; // R6-1
     let rewind: 'resume_at' | 'recap';
     if (prev && target.claudeSessionId && latest.claudeSessionId === target.claudeSessionId) {
       this.o.store.updateSession(latest.id, { resumeAt: prev.lastMessageId, dropTurnUuid: target.firstUserUuid, rewindNote: null });
@@ -867,7 +1049,8 @@ export class Orchestrator {
     if (this.live.has(k) || this.starting.has(k)) throw new ServiceError('The agent is already running.', 'busy', 409);
     if (!OPEN_RUNNING.includes(status)) throw new ServiceError(`${taskId} is ${status}; start it instead.`, 'invalid_transition', 409);
     svc.clearNeedsYou(taskId, 'error');
-    this.enqueue(projectId, taskId, 'implementer', 'restart');
+    if (status === 'ai_review_plan' || status === 'ai_review_changes') this.resumeRound(projectId, taskId);
+    else this.enqueue(projectId, taskId, 'implementer', 'restart');
   }
 
   /** Stop and dequeue an entity (stop, abandon, cancel, pr_merged). */
@@ -968,6 +1151,8 @@ export class Orchestrator {
             void this.stop(projectId, requestId).catch(() => undefined);
             break;
         }
+        // R6-12: newly planned tasks may be picked up automatically
+        void this.pump();
       } catch (e) {
         process.stderr.write(`specboard: request event follow-up failed: ${e instanceof Error ? e.message : String(e)}\n`);
       }
@@ -1221,6 +1406,555 @@ export class Orchestrator {
     this.release(l, 'idle');
   }
 
+  // ------------------------------------------------------------------ M6: AI review rounds (A1, R6-1, R6-2)
+
+  /** Queue the next review round of a task in ai_review_* (kind `review`, a fresh reviewer). */
+  private startReviewRound(svc: ProjectService, taskId: string): void {
+    const t = svc.getTask(taskId).frontmatter;
+    const stage = t.status === 'ai_review_plan' ? 'plan' : 'changes';
+    const used = this.o.store.reviewRoundsUsed(svc.id, taskId, stage);
+    if (used >= t.review_rounds) {
+      // review fix #4: no round left (e.g. a revision after the last verdict) → the user's stop point
+      const after = this.o.store.reviewResetAfter(svc.id, taskId, stage);
+      const last = [...this.o.store.reviewsFor(svc.id, taskId)].reverse().find((r) => r.stage === stage && r.id > after) ?? null;
+      this.completeRounds(svc, taskId, stage, last);
+      return;
+    }
+    svc.setStatusLine(taskId, `AI review round ${used + 1} of ${t.review_rounds}…`);
+    this.enqueue(svc.id, taskId, 'reviewer', 'review');
+  }
+
+  /** R6-1: a paused round continues — with a fresh reviewer, or the implementer's revision turn. */
+  private resumeRound(projectId: string, taskId: string): void {
+    const { store } = this.o;
+    const latest = store.latestSessionFor(projectId, taskId);
+    let reviewerNext = true;
+    if (latest?.role === 'implementer') {
+      // the implementer's last turn failed or was cut off (or, at the plan stage, produced no new
+      // plan — R6-2) → it runs again; else the reviewer
+      const turns = store.turnsForSession(latest.id);
+      const last = turns[turns.length - 1];
+      reviewerNext = !!last && last.status === 'done';
+      if (reviewerNext && this.o.registry.get(projectId).getTask(taskId).frontmatter.status === 'ai_review_plan') {
+        reviewerNext = store.messagesFor(projectId, taskId).some((m) => m.kind === 'plan' && m.turnId === last!.id);
+      }
+    } else if (latest?.role === 'reviewer' && store.reviewForSession(latest.id)) {
+      // the verdict was applied: the implementer revision is what is missing
+      reviewerNext = false;
+    }
+    if (reviewerNext) this.enqueue(projectId, taskId, 'reviewer', 'review');
+    else this.enqueue(projectId, taskId, 'implementer', 'restart');
+  }
+
+  /** A1 step 1: launch a fresh reviewer session for the task's current round. */
+  private async launchReviewer(entry: QueueEntry): Promise<void> {
+    const { projectId, entityId } = entry;
+    const k = key(projectId, entityId);
+    const svc = this.o.registry.get(projectId);
+    const { store } = this.o;
+    const task = svc.getTask(entityId);
+    const status = task.frontmatter.status;
+    if (status !== 'ai_review_plan' && status !== 'ai_review_changes') return; // the round is over
+    const stage = status === 'ai_review_plan' ? 'plan' : 'changes';
+    const { cwd } = this.o.workdir || this.o.worktrees ? await this.workdirFor(svc, entityId) : { cwd: this.scratchDir(projectId, entityId) };
+    // the changes under review: <merge target>...HEAD (R6-10: a subtask against its lead's tip)
+    let diffStat = '';
+    let files: string[] = [];
+    let range: string | undefined;
+    const wm = this.o.worktrees;
+    if (stage === 'changes' && wm && !this.o.workdir) {
+      try {
+        const target = svc.mergeTarget(task.frontmatter);
+        const tip = await wm.revParse(cwd, target);
+        if (tip) {
+          range = `${target}...HEAD`;
+          files = await wm.diffNames(cwd, `${tip}...HEAD`);
+          diffStat = await wm.diffStat(cwd, `${tip}...HEAD`);
+        }
+      } catch {
+        /* no diff available */
+      }
+    }
+    if (this.cancelled.has(k) || this.closed) return;
+    if (svc.repo.readTask(entityId)?.frontmatter.status !== status) return;
+    const used = store.reviewRoundsUsed(projectId, entityId, stage);
+    const prevReview = [...store.reviewsFor(projectId, entityId)].reverse().find((r) => r.stage === stage && r.id > store.reviewResetAfter(projectId, entityId, stage));
+    const prompt = reviewerPrompt({
+      taskId: entityId,
+      title: task.frontmatter.title,
+      description: getSection(task.sections, 'Description') ?? '',
+      acceptance: getSection(task.sections, 'Acceptance criteria') ?? '',
+      stage,
+      round: used + 1,
+      rounds: task.frontmatter.review_rounds,
+      plan: getSection(task.sections, 'Plan') ?? '',
+      specRefs: task.frontmatter.spec_refs,
+      diffStat,
+      files,
+      range,
+      implementerSummary: this.lastSummary(projectId, entityId),
+      previous: prevReview ? { round: prevReview.round, verdict: prevReview.verdict, summary: prevReview.summary } : null,
+    });
+    // A1: fresh every round; the held user messages are not shown to the reviewer
+    const session = store.createSession({ projectId, entityId, requestId: task.frontmatter.parent, role: 'reviewer', cwd, mode: 'edit' });
+    svc.appendMessage({
+      entityId,
+      sessionId: session.id,
+      role: 'system',
+      kind: 'status',
+      content: { text: `AI review round ${used + 1} of ${task.frontmatter.review_rounds} (${stage === 'plan' ? 'plan' : 'changes'}) started.`, reviewRound: { stage, round: used + 1 } },
+    });
+    const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId, role: 'reviewer', taskId: entityId, requestId: task.frontmatter.parent, round: 0, cwd });
+    const handle = this.o.runner.start({
+      role: 'reviewer',
+      cwd,
+      projectRoot: svc.root,
+      prompt,
+      appendSystemPrompt: rolePrompt('reviewer', { taskId: entityId, title: task.frontmatter.title }),
+      mode: 'edit',
+      tools,
+    });
+    const turn = store.startTurn(session.id, null, null, null);
+    store.updateSession(session.id, { status: 'running' });
+    const l: Live = {
+      projectId,
+      entityId,
+      role: 'reviewer',
+      sessionId: session.id,
+      handle,
+      mode: 'edit',
+      turnId: turn.id,
+      statusAtTurnStart: status,
+      planSeen: false,
+      stale: false,
+      busy: true,
+      held: new Set(),
+      cwd,
+      commitBefore: null,
+      promptMsgIds: [],
+      promptPending: new Set(),
+      commits: false,
+    };
+    this.live.set(k, l);
+    this.starting.delete(k);
+    svc.clearNeedsYou(entityId, 'error');
+    svc.setStatusLine(entityId, `AI review round ${used + 1} of ${task.frontmatter.review_rounds}…`);
+    this.emitBoard(projectId, [entityId]);
+    void this.consume(l);
+  }
+
+  /** applyVerdict, replayed when the checkout is back on base. */
+  private applyVerdictDeferred(svc: ProjectService, taskId: string, review: ReviewRow): void {
+    try {
+      this.applyVerdict(svc, taskId, review);
+    } catch (e) {
+      if (!isDeferrable(e)) throw e;
+      svc.defer(`${taskId} review verdict`, () => this.applyVerdict(svc, taskId, review));
+    }
+  }
+
+  /** A1 steps 3–4 (R6-2): approve or rounds used up → the user's stop point; else a revision turn. */
+  private applyVerdict(svc: ProjectService, taskId: string, review: ReviewRow): void {
+    const { store } = this.o;
+    const t = svc.getTask(taskId).frontmatter;
+    const want = review.stage === 'plan' ? 'ai_review_plan' : 'ai_review_changes';
+    if (t.status !== want) return; // stopped or moved on meanwhile (R2-3)
+    const used = store.reviewRoundsUsed(svc.id, taskId, review.stage);
+    if (review.verdict === 'approve' || used >= t.review_rounds) {
+      this.completeRounds(svc, taskId, review.stage, review);
+      return;
+    }
+    // changes requested and rounds left: the task's own session revises
+    const lines = [`An AI reviewer requested changes (round ${review.round} of ${t.review_rounds}): ${review.summary}`];
+    for (const f of review.findings) lines.push(`- [${f.severity}]${f.file ? ` ${f.file}${f.line ? `:${f.line}` : ''}` : ''} ${f.text}`);
+    lines.push(review.stage === 'plan' ? 'Revise the plan accordingly and submit it again.' : 'Address these findings, then end your turn.');
+    svc.appendMessage({ entityId: taskId, role: 'system', kind: 'text', content: { text: lines.join('\n'), reviewId: review.id }, delivery: 'queued' });
+    svc.setStatusLine(taskId, `AI review round ${review.round} of ${t.review_rounds}: changes requested — revising`);
+    this.enqueue(svc.id, taskId, 'implementer', 'resume');
+  }
+
+  /** A1 step 3: the rounds end (approved, or used up) → ai_review_done and the user's stop point. */
+  private completeRounds(svc: ProjectService, taskId: string, stage: 'plan' | 'changes', review: ReviewRow | null): void {
+    const { store } = this.o;
+    {
+      const exhausted = !review || review.verdict !== 'approve';
+      const r = svc.taskEvent('system', taskId, { type: 'ai_review_done' });
+      if (!r.ok) {
+        svc.raiseNeedsYou(taskId, 'error', r.reason);
+        return;
+      }
+      const note = exhausted ? 'Rounds used up — the last review still requested changes' : '';
+      if (exhausted) svc.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: `${note}.`, exhausted: true, reviewId: review?.id ?? null } });
+      if (stage === 'plan') {
+        svc.setStatusLine(taskId, exhausted ? 'Plan ready — rounds used up, needs your OK' : 'Plan ready (AI approved) — needs your OK');
+        svc.raiseNeedsYou(taskId, 'plan', exhausted ? `${note}. A plan is ready for you to confirm.` : 'A plan is ready for you to confirm (AI review approved).');
+      } else {
+        this.finishedFlag(
+          svc,
+          taskId,
+          exhausted ? 'Ready for review — rounds used up' : 'Ready for review (AI approved)',
+          exhausted ? `${note}.` : 'Finished work is ready for your review (AI review approved).',
+        );
+      }
+      // R6-1: messages held during the round are delivered now
+      if (store.queuedMessages(svc.id, taskId).length) void this.routeQueued(svc.id, taskId).catch(() => undefined);
+    }
+  }
+
+  /**
+   * The task finished into review: raise needs-you `review` — except for a subtask whose lead is
+   * still open (R6-11: the card notes "Waiting for lead TASK-x"; the lead is woken instead).
+   */
+  private finishedFlag(svc: ProjectService, taskId: string, statusLine: string, detail: string): void {
+    const t = svc.getTask(taskId).frontmatter;
+    if (t.parent_task) {
+      const lead = svc.repo.readTask(t.parent_task)?.frontmatter;
+      if (lead && lead.status !== 'done' && lead.status !== 'abandoned') {
+        svc.setStatusLine(taskId, `Waiting for lead ${lead.id}`);
+        return;
+      }
+    }
+    svc.setStatusLine(taskId, statusLine);
+    svc.raiseNeedsYou(taskId, 'review', detail);
+  }
+
+  /** The Review tab (A2): rounds, configuration, rounds used, and whether a round runs now. */
+  reviewState(projectId: string, taskId: string) {
+    const svc = this.o.registry.get(projectId);
+    const t = svc.getTask(taskId).frontmatter;
+    const { store } = this.o;
+    const reviews = store.reviewsFor(projectId, taskId);
+    const l = this.live.get(key(projectId, taskId));
+    const reviewing = !!l && l.role === 'reviewer' && this.current(l);
+    const queuedReview = store.queue().some((q) => q.projectId === projectId && q.entityId === taskId && q.kind === 'review');
+    const stage = t.status === 'ai_review_plan' ? 'plan' : t.status === 'ai_review_changes' ? 'changes' : null;
+    const usedOf = (s: 'plan' | 'changes') => store.reviewRoundsUsed(projectId, taskId, s);
+    const lastByStage = (s: 'plan' | 'changes') => [...reviews].reverse().find((r) => r.stage === s);
+    const exhausted = (s: 'plan' | 'changes') => {
+      const last = lastByStage(s);
+      return !!last && last.verdict === 'changes_requested' && usedOf(s) >= t.review_rounds && t.review_rounds > 0;
+    };
+    return {
+      config: { rounds: t.review_rounds, at: t.review_at },
+      used: { plan: usedOf('plan'), changes: usedOf('changes') },
+      exhausted: { plan: exhausted('plan'), changes: exhausted('changes') },
+      running: stage && (reviewing || queuedReview) ? { stage, round: usedOf(stage) + 1, live: reviewing } : null,
+      reviews,
+    };
+  }
+
+  // ------------------------------------------------------------------ M7: subtasks and Lead mode (B1, R6-5 … R6-11)
+
+  /** R6-5: at a lead's turn end, open subtasks are waited on; true = the lead stays (no exit). */
+  private leadWaits(svc: ProjectService, taskId: string): boolean {
+    const t = svc.getTask(taskId).frontmatter;
+    const open = svc.repo
+      .listTasks()
+      .map((x) => x.frontmatter)
+      .filter((x) => x.parent_task === taskId && x.status !== 'done' && x.status !== 'abandoned');
+    if (!open.length) return false;
+    const running = open.filter((x) => x.status !== 'review');
+    if (running.length) {
+      for (const s of running) this.o.store.addWait(svc.id, taskId, s.id);
+      svc.setStatusLine(taskId, `Waiting on ${running.map((s) => s.id).join(', ')}`);
+      svc.appendMessage({ entityId: taskId, role: 'system', kind: 'status', content: { text: `Waiting on subtasks: ${running.map((s) => s.id).join(', ')}.`, waiting: running.map((s) => s.id) } });
+      return true;
+    }
+    // every open subtask finished but is not merged: the lead cannot finish (R6-6)
+    const msg = `${t.id} ended its turn with ${open.length} finished subtask${open.length === 1 ? '' : 's'} not merged (${open.map((s) => s.id).join(', ')}). Reply to let it merge them, or abandon them.`;
+    svc.appendMessage({ entityId: taskId, role: 'system', kind: 'error', content: { text: msg } });
+    svc.raiseNeedsYou(taskId, 'error', msg);
+    svc.setStatusLine(taskId, `Subtasks waiting to be merged: ${open.map((s) => s.id).join(', ')}`);
+    return true;
+  }
+
+  /** Task events: lead wake-ups (R6-5) and auto pickup on newly planned work (R6-12). */
+  private onTaskEvent(projectId: string, taskId: string, event: TaskEvent, _actor: Actor, res: { from: TaskStatus; to: TaskStatus }): void {
+    queueMicrotask(() => {
+      if (this.closed) return;
+      void (async () => {
+        try {
+          const svc = this.o.registry.get(projectId);
+          const t = svc.repo.readTask(taskId)?.frontmatter;
+          if (t?.parent_task && res.from !== res.to && (res.to === 'review' || res.to === 'done' || res.to === 'abandoned')) {
+            await this.wakeLead(svc, t.parent_task, taskId, res.to, event.type === 'merged');
+          }
+          // review fix #6: the user stopped a subtask its lead waits on → tell the lead and the user
+          if (t?.parent_task && event.type === 'stop' && _actor === 'user' && this.o.store.waitersOn(projectId, taskId).includes(t.parent_task)) {
+            const leadId = t.parent_task;
+            const msg = `${taskId} was stopped; restart it or abandon it.`;
+            svc.appendMessage({ entityId: leadId, role: 'system', kind: 'text', content: { text: `For your information: subtask ${msg} Keep waiting.`, info: taskId, reason: 'stopped' }, delivery: 'queued' });
+            svc.raiseNeedsYou(leadId, 'error', msg);
+          }
+          // a lead that ends: nobody waits for its subtasks any more
+          if (t?.lead && (res.to === 'done' || res.to === 'abandoned')) this.o.store.deleteWaitsOf(projectId, taskId);
+        } catch (e) {
+          process.stderr.write(`specboard: task event follow-up failed: ${e instanceof Error ? e.message : String(e)}\n`);
+        }
+        void this.pump();
+      })();
+    });
+  }
+
+  /**
+   * R6-5: a subtask reached review/done/abandoned → its lead is woken (de-duplicated): a live lead
+   * gets it at its turn end (D-30), a waiting lead is resumed, a stopped lead finds it queued (R6-11).
+   */
+  private async wakeLead(svc: ProjectService, leadId: string, subId: string, to: TaskStatus, mergedByLead: boolean): Promise<void> {
+    const { store } = this.o;
+    const lead = svc.repo.readTask(leadId)?.frontmatter;
+    if (!lead || lead.status === 'done' || lead.status === 'abandoned') return;
+    const waited = store.waitersOn(svc.id, subId).includes(leadId);
+    store.deleteWait(svc.id, leadId, subId);
+    if (mergedByLead) return; // merge_subtask already told the lead
+    const isLive = () => {
+      const l = this.live.get(key(svc.id, leadId));
+      return !!l && this.current(l) && l.role === 'implementer';
+    };
+    if (!waited && !isLive() && to === 'done') return;
+    // review fix #3: the (async) report first; liveness is read only after it, right before routing
+    const report = to === 'review' ? await this.subtaskReport(svc.id, subId).catch(() => '') : '';
+    const dup = store.queuedMessages(svc.id, leadId).some((m) => {
+      const c = m.content as { wake?: string; to?: string };
+      return c.wake === subId && c.to === to;
+    });
+    if (dup) return;
+    const head =
+      to === 'review'
+        ? `Subtask ${subId} finished and waits for you to review and merge it (merge_subtask).`
+        : to === 'done'
+          ? `Subtask ${subId} was merged into your branch.`
+          : `Subtask ${subId} was abandoned.`;
+    svc.appendMessage({ entityId: leadId, role: 'system', kind: 'text', content: { text: [head, report].filter(Boolean).join('\n\n'), wake: subId, to }, delivery: 'queued' });
+    this.routeWake(svc, leadId);
+  }
+
+  /** Resume a waiting lead that has queued wake-ups (not live, not starting, nothing open for the user). */
+  private routeWake(svc: ProjectService, leadId: string): void {
+    const k = key(svc.id, leadId);
+    const l = this.live.get(k);
+    if (l && this.current(l)) return; // delivered at its turn end (D-30)
+    if (this.starting.has(k)) return; // the launch (or its turn end) picks the message up
+    const lead = svc.repo.readTask(leadId)?.frontmatter;
+    if (lead?.status !== 'in_progress') return; // stopped (planned) etc.: delivered with the next launch (R6-11)
+    // review fix #7: a lead waiting on the user (error / question) is not resumed; the wake stays queued
+    if (this.o.store.openNeedsYou(svc.id).some((n) => n.entityId === leadId && (n.reason === 'error' || n.reason === 'question'))) return;
+    this.enqueue(svc.id, leadId, 'implementer', 'resume');
+  }
+
+  /** R6-5: a subtask's error/question is reported to its lead (informational, no wake). */
+  private onNeedsYou(projectId: string, entityId: string, reason: NeedsYouReason, detail: string): void {
+    if (reason !== 'error' && reason !== 'question') return;
+    if (!entityId.startsWith('TASK-')) return;
+    queueMicrotask(() => {
+      try {
+        const svc = this.o.registry.get(projectId);
+        const t = svc.repo.readTask(entityId)?.frontmatter;
+        if (!t?.parent_task) return;
+        const lead = svc.repo.readTask(t.parent_task)?.frontmatter;
+        if (!lead || lead.status === 'done' || lead.status === 'abandoned') return;
+        const dup = this.o.store.queuedMessages(projectId, lead.id).some((m) => {
+          const c = m.content as { info?: string; reason?: string };
+          return c.info === entityId && c.reason === reason;
+        });
+        if (dup) return;
+        const what = reason === 'error' ? 'hit an error' : 'asked the user a question';
+        svc.appendMessage({
+          entityId: lead.id,
+          role: 'system',
+          kind: 'text',
+          content: { text: `For your information: subtask ${entityId} ${what}${detail ? ` (${detail})` : ''}. The user handles it; keep waiting.`, info: entityId, reason },
+          delivery: 'queued',
+        });
+      } catch {
+        /* project gone */
+      }
+    });
+  }
+
+  /** R6-8/R6-10: snapshot-commit the lead's worktree; returns HEAD (null outside git). */
+  private async checkpointLead(c: SessionCaller): Promise<string | null> {
+    const wm = this.o.worktrees;
+    if (!wm || !c.taskId || !c.cwd || this.o.workdir) return null;
+    const svc = this.o.registry.get(c.projectId);
+    if (!(await wm.repoInfo(svc.root))) return null;
+    if (await wm.mergeInProgress(c.cwd)) throw new ServiceError('A subtask merge is still in progress in your worktree; resolve it and end your turn first.', 'merge_in_progress');
+    await wm.commitTurn(svc, c.taskId, c.cwd, 'checkpoint for subtasks', {});
+    return wm.head(c.cwd);
+  }
+
+  /** R6-10: the subtask branch is created at the checkpoint sha right away. */
+  private async forkBranch(projectId: string, subId: string, sha: string): Promise<void> {
+    const wm = this.o.worktrees;
+    if (!wm) return;
+    const svc = this.o.registry.get(projectId);
+    const t = svc.getTask(subId).frontmatter;
+    const branch = t.branch ?? branchName(subId, t.title);
+    await wm.createBranchAt(svc, branch, sha);
+    if (!t.branch) svc.setTaskBranch(subId, branch);
+  }
+
+  /** Completion summary, branch and diff stat of a subtask (wait_todo / wake-ups). */
+  async subtaskReport(projectId: string, subId: string): Promise<string> {
+    const svc = this.o.registry.get(projectId);
+    const t = svc.getTask(subId).frontmatter;
+    const summary = getSection(svc.getTask(subId).sections, 'Completion summary')?.trim() || this.lastSummary(projectId, subId) || '(no summary)';
+    const lines = [`${subId} [${t.status}] ${t.title}`, `Summary: ${summary}`];
+    if (t.branch) lines.push(`Branch: ${t.branch}`);
+    const wm = this.o.worktrees;
+    if (wm && t.branch && t.parent_task && t.status !== 'abandoned') {
+      try {
+        const lead = svc.repo.readTask(t.parent_task)?.frontmatter;
+        if (lead?.branch && (await wm.repoInfo(svc.root))) {
+          const stat = await wm.diffStat(svc.root, `${lead.branch}...${t.branch}`);
+          if (stat) lines.push(`Diff stat (${lead.branch}...${t.branch}):\n${stat}`);
+        }
+      } catch {
+        /* no diff */
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /** R6-8: merge a finished subtask into the lead's worktree (merge_subtask). */
+  private async mergeSubtask(c: SessionCaller, subId: string): Promise<{ text: string; isError?: boolean }> {
+    const wm = this.o.worktrees;
+    const svc = this.o.registry.get(c.projectId);
+    const leadId = c.taskId!;
+    if (!wm || !c.cwd || this.o.workdir || !(await wm.repoInfo(svc.root))) return { text: 'Merging subtasks needs a git repository.', isError: true };
+    const sub = svc.getTask(subId).frontmatter;
+    const lead = svc.getTask(leadId).frontmatter;
+    if (!sub.branch || !lead.branch) return { text: `${subId} has no branch to merge.`, isError: true };
+    if (await wm.mergeInProgress(c.cwd)) return { text: 'A merge is already in progress in your worktree (unresolved). Resolve it and end your turn before merging another subtask.', isError: true };
+    const leadTip = await wm.revParse(c.cwd, 'HEAD');
+    const subTip = await wm.revParse(c.cwd, sub.branch);
+    if (!leadTip || !subTip) return { text: `Could not resolve the branches of ${leadId} and ${subId}.`, isError: true };
+    // merge-block (R6-10: three-dot against the lead's tip)
+    const prefix = (await wm.repoInfo(svc.root))?.prefix ?? '';
+    const names = await wm.diffNames(c.cwd, `${leadTip}...${subTip}`);
+    const low = (s: string) => s.toLowerCase();
+    const blocked = names.filter((n) => low(n).startsWith(low(`${prefix}spec/`)) || low(n).startsWith(low(`${prefix}board/`)));
+    if (blocked.length) {
+      return { text: `Merge blocked: ${subId} changes ${blocked.slice(0, 5).join(', ')}${blocked.length > 5 ? ', …' : ''} (spec/ and board/ are changed only through Specboard). Ask the subtask to revert those files with message_todo.`, isError: true };
+    }
+    // R6-8: checkpoint-commit the lead's work first
+    await wm.commitTurn(svc, leadId, c.cwd, 'checkpoint for subtasks', {});
+    const turn = this.o.store.runningTurn(c.sessionId);
+    this.o.store.addSubtaskMerge({ projectId: c.projectId, leadTask: leadId, subtask: subId, kind: 'checkpoint', mergeSha: await wm.head(c.cwd), turnId: turn?.id ?? null });
+    const res = await wm.mergeBranch(c.cwd, sub.branch, `${leadId}: merge ${subId} (${sub.title})`);
+    if (!res.ok) {
+      if (!res.conflicts.length) return { text: `The merge of ${subId} failed: ${res.error ?? 'unknown git error'}`, isError: true };
+      this.o.store.addSubtaskMerge({ projectId: c.projectId, leadTask: leadId, subtask: subId, kind: 'merge', mergeSha: null, turnId: turn?.id ?? null, conflictPaths: res.conflicts });
+      return {
+        text: `Merging ${subId} into ${lead.branch} hit conflicts in:\n${res.conflicts.map((f) => `- ${f}`).join('\n')}\nThe merge is in progress in your worktree. Resolve every conflict by editing these files (remove all conflict markers). Specboard concludes the merge when your turn ends; ${subId} is marked merged then.`,
+      };
+    }
+    // R6-8: merged fires only after verifying the subtask tip is in the lead's HEAD
+    if (!(await wm.isAncestor(c.cwd, subTip, res.head))) return { text: `The merge commit does not contain ${subId}'s branch tip; nothing was marked merged.`, isError: true };
+    this.o.store.addSubtaskMerge({ projectId: c.projectId, leadTask: leadId, subtask: subId, kind: 'merge', mergeSha: res.head, turnId: turn?.id ?? null });
+    const done = await this.finishSubtaskMerge(svc, leadId, subId);
+    if (!done.ok) return { text: `Merged the branch, but ${subId} could not be marked merged: ${done.reason}`, isError: true };
+    return { text: `Merged ${subId} into ${lead.branch} (${res.head.slice(0, 10)}). ${subId} is done.` };
+  }
+
+  /** Fire `merged` (agent, callerTaskId = lead, into = lead branch — D-7) and remove the subtask worktree (branch kept). */
+  private async finishSubtaskMerge(svc: ProjectService, leadId: string, subId: string): Promise<{ ok: boolean; reason?: string }> {
+    const lead = svc.getTask(leadId).frontmatter;
+    const ev = () => svc.taskEvent('agent', subId, { type: 'merged', into: lead.branch ?? '' }, leadId);
+    const after = async () => {
+      svc.clearNeedsYou(subId);
+      await this.stop(svc.id, subId).catch(() => undefined);
+      svc.setStatusLine(subId, `Merged into ${lead.id}`);
+      if (this.o.worktrees) await this.o.worktrees.removeWorktree(svc, subId, { deleteBranch: false }).catch(() => undefined);
+    };
+    let r;
+    try {
+      r = ev();
+    } catch (e) {
+      if (!isDeferrable(e)) throw e;
+      // review fix #8: the post-merge work runs with the deferred event, back on base
+      svc.defer(`${subId} merged`, () => {
+        const d = ev();
+        if (d.ok) void after();
+      });
+      return { ok: true };
+    }
+    if (!r.ok) return { ok: false, reason: r.reason };
+    await after();
+    return { ok: true };
+  }
+
+  /** R6-8: after the lead's turn commit, conflicted merges that are now concluded are marked merged. */
+  private async concludePendingMerges(l: Live): Promise<void> {
+    const wm = this.o.worktrees;
+    if (!wm) return;
+    const { store } = this.o;
+    const pending = store.subtaskMerges(l.projectId, l.entityId).filter((m) => m.kind === 'merge' && !m.mergeSha);
+    if (!pending.length) return;
+    const svc = this.o.registry.get(l.projectId);
+    if (await wm.mergeInProgress(l.cwd)) return; // still unresolved (the commit refused)
+    const head = await wm.head(l.cwd);
+    for (const m of pending) {
+      const sub = svc.repo.readTask(m.subtask)?.frontmatter;
+      const tip = sub?.branch ? await wm.revParse(l.cwd, sub.branch) : null;
+      if (!sub || !tip || !head || !(await wm.isAncestor(l.cwd, tip, head))) {
+        store.deleteSubtaskMerge(m.id);
+        svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'status', content: { text: `The merge of ${m.subtask} was not concluded (its branch is not in ${l.entityId}'s history); it stays unmerged.` } });
+        continue;
+      }
+      store.completeSubtaskMerge(m.id, head, l.turnId);
+      if (sub.status === 'review') {
+        const r = await this.finishSubtaskMerge(svc, l.entityId, m.subtask);
+        svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'status', content: { text: r.ok ? `Concluded the merge of ${m.subtask}; it is done.` : `Concluded the merge of ${m.subtask}, but it could not be marked merged: ${r.reason}` } });
+      }
+    }
+  }
+
+  /** R6-11: abandoning a lead abandons its open subtasks (the caller confirmed the list). */
+  async abandonTask(projectId: string, taskId: string, opts: { confirmSubtasks?: readonly string[] } = {}): Promise<{ abandoned: string[] }> {
+    const svc = this.o.registry.get(projectId);
+    svc.getTask(taskId);
+    const openNow = () =>
+      svc.repo
+        .listTasks()
+        .map((x) => x.frontmatter)
+        .filter((x) => x.parent_task === taskId && x.status !== 'done' && x.status !== 'abandoned');
+    const refuse = (open: ReturnType<typeof openNow>, changed: boolean) =>
+      new ServiceError(
+        changed
+          ? `${taskId}'s open subtasks changed since you confirmed (${open.map((s) => s.id).join(', ') || 'none'}); confirm again.`
+          : `${taskId} has open subtasks: ${open.map((s) => s.id).join(', ')}. Abandoning it abandons them too.`,
+        'has_open_subtasks',
+        409,
+        { subtasks: open.map((s) => ({ id: s.id, title: s.title, status: s.status })) },
+      );
+    // review fix #5: the confirmation names the exact subtasks the user saw
+    const sameSet = (open: ReturnType<typeof openNow>) => {
+      const seen = new Set(opts.confirmSubtasks ?? []);
+      return open.length === seen.size && open.every((s) => seen.has(s.id));
+    };
+    let open = openNow();
+    if (open.length && !opts.confirmSubtasks) throw refuse(open, false);
+    if ((open.length || opts.confirmSubtasks?.length) && !sameSet(open)) throw refuse(open, true);
+    // review fix #5: stop the lead first (it cannot create more subtasks meanwhile), then abandon
+    await this.stop(projectId, taskId);
+    open = openNow();
+    if ((open.length || opts.confirmSubtasks?.length) && !sameSet(open)) throw refuse(open, true);
+    const r0 = svc.taskEvent('user', taskId, { type: 'abandon' });
+    if (!r0.ok) throw new ServiceError(r0.reason, r0.code, 409);
+    const abandoned = [taskId];
+    svc.clearNeedsYou(taskId);
+    for (const s of open) {
+      await this.stop(projectId, s.id);
+      const r = svc.taskEvent('user', s.id, { type: 'abandon' });
+      if (!r.ok) continue;
+      abandoned.push(s.id);
+      svc.clearNeedsYou(s.id);
+    }
+    this.o.store.deleteWaitsOf(projectId, taskId);
+    return { abandoned };
+  }
+
   // ------------------------------------------------------------------ recovery
 
   /** D-31: called once at startup before serving. */
@@ -1248,6 +1982,28 @@ export class Orchestrator {
         }
         const t = svc.repo.readTask(s.entityId);
         if (!t || !OPEN_RUNNING.includes(t.frontmatter.status)) continue;
+        if (s.role === 'reviewer') {
+          // R6-1: a round cut off without a verdict re-runs a fresh reviewer; with one, it is applied
+          const st = t.frontmatter.status;
+          if (st !== 'ai_review_plan' && st !== 'ai_review_changes') continue;
+          const verdict = store.reviewForSession(s.id);
+          if (verdict) {
+            store.updateSession(s.id, { status: 'ended' });
+            const eid = s.entityId;
+            queueMicrotask(() => {
+              try {
+                this.applyVerdictDeferred(svc, eid, verdict);
+              } catch (e) {
+                process.stderr.write(`specboard: applying the review verdict of ${eid} failed: ${e instanceof Error ? e.message : String(e)}\n`);
+              }
+            });
+          } else {
+            svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted during an AI review round; the reviewer starts again.' } });
+            store.enqueue(s.projectId, s.entityId, 'reviewer', 'review', true);
+          }
+          resumed.push(s.entityId);
+          continue;
+        }
         svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted; resuming this session.' } });
         // Review #13: commit whatever the crashed turn left in its worktree before resuming.
         if (this.o.worktrees && s.entityId.startsWith('TASK-') && fs.existsSync(s.cwd)) commitFirst.push(s);

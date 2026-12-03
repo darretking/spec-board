@@ -61,7 +61,8 @@ export class ProjectRegistry {
     }
     const svc = new ProjectService('tmp', root, this.store, this.bus);
     const name = svc.config().name || path.basename(root);
-    const row = this.store.insertProject(slugify(name, 40), name, root, key);
+    // M8: the Auto toggle starts from board/config.yml defaults.auto_pickup
+    const row = this.store.insertProject(slugify(name, 40), name, root, key, svc.config().defaults.auto_pickup === true);
     this.bus.emit({ type: 'projects_changed' });
     return row;
   }

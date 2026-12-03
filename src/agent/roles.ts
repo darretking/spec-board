@@ -38,13 +38,74 @@ If something essential is unclear, ask_user (one batch) and end your turn instea
 const ROLE: Record<Exclude<AgentRole, 'clarifier'>, string> = {
   planner: PLANNER_ROLE,
   implementer: `Role: implementer. Implement the task in this worktree. When planning, describe the plan and stop. When implementing, make focused changes, run the tests, and summarize what you did. If the spec is wrong or incomplete, file a drift proposal with propose_spec_change (and ask_user only if it blocks you).`,
-  reviewer: `Role: reviewer. Review the work critically and concretely. Do not modify files.`,
+  reviewer: `Role: reviewer. You are an independent AI reviewer of another agent's work on a task. You cannot modify files.
+How to work:
+1. Read the task, its acceptance criteria, and what is under review in the prompt (the plan, or the changed files and diff summary).
+2. Read the relevant spec with spec_index and read_spec. Inspect the changes yourself (Read, Grep, Glob, and read-only commands such as git diff, git log, git show, and the configured test runners).
+3. Judge the work against the task, the acceptance criteria and the spec: correctness, missing pieces, risky changes, missing tests. Be concrete; do not ask for cosmetic changes.
+4. Call submit_review exactly once: verdict "approve" when the work can go to the user as it is, else "changes_requested", with a short summary and findings (severity high/medium/low, file and line where it applies, and what to change). Then end your turn.
+You never confirm, merge or reject anything: the user always makes the final decision.`,
 };
 
-export function rolePrompt(role: AgentRole, ctx: { taskId?: string; title?: string; threshold?: number } = {}): string {
+/** M7: Lead mode addendum (B1): split the work into subtasks, wait, review, merge, integrate. */
+export const LEAD_ADDENDUM = `Lead mode: you lead this task and split the work into subtasks.
+1. Make a short plan of independent pieces of work. Put shared groundwork in place yourself first.
+2. Call create_subtask(title, description) for each piece: it gets its own agent on a branch made from your branch's current state, with no plan step. Your files are committed as a checkpoint first, so call it only when they are in a consistent state. At most 8 open subtasks.
+3. Call wait_todo(id) for the subtasks you need and end your turn: you are resumed with a summary when a subtask finishes. You can message a subtask with message_todo(id, text).
+4. Review each finished subtask (summary, branch, diff stat; read its changes), ask for fixes with message_todo, then merge it into your branch with merge_subtask(id). If a merge conflicts, resolve the listed files by editing them; Specboard concludes the merge when your turn ends.
+5. Integrate and test the merged result, then finish. You cannot finish while any subtask is still open (merge it, or ask the user to abandon it).`;
+
+export function rolePrompt(role: AgentRole, ctx: { taskId?: string; title?: string; threshold?: number; lead?: boolean; parentTask?: string | null } = {}): string {
   const head = ctx.taskId ? `You are working on ${ctx.taskId}${ctx.title ? `: ${ctx.title}` : ''}.` : '';
   const body = role === 'clarifier' ? clarifierRole(ctx.threshold ?? 90) : ROLE[role];
-  return [COMMON, body, head].filter(Boolean).join('\n\n');
+  const extra: string[] = [];
+  if (role === 'implementer' && ctx.lead) extra.push(LEAD_ADDENDUM);
+  if (role === 'implementer' && ctx.parentTask) {
+    extra.push(
+      `You are a subtask of the lead task ${ctx.parentTask}. Do exactly the work described, on your own branch; the lead reviews and merges it. When you finish, summarize what you changed in your final message.`,
+    );
+  }
+  return [COMMON, body, ...extra, head].filter(Boolean).join('\n\n');
+}
+
+const FENCE = '```';
+
+/** M6 (A1): the first message of a reviewer session. */
+export function reviewerPrompt(o: {
+  taskId: string;
+  title: string;
+  description: string;
+  acceptance: string;
+  stage: 'plan' | 'changes';
+  round: number;
+  rounds: number;
+  plan: string;
+  specRefs: string[];
+  diffStat?: string;
+  files?: string[];
+  range?: string;
+  implementerSummary?: string | null;
+  previous?: { round: number; verdict: string; summary: string } | null;
+}): string {
+  const parts = [`# AI review of ${o.taskId}: ${o.title}`, `Round ${o.round} of ${o.rounds} — ${o.stage === 'plan' ? 'the plan' : 'the changes'}.`];
+  if (o.description) parts.push(`## Task description\n${o.description}`);
+  if (o.acceptance) parts.push(`## Acceptance criteria\n${o.acceptance}`);
+  if (o.specRefs.length) parts.push(`## Spec files referenced\n${o.specRefs.map((r) => `- spec/${r}`).join('\n')}`);
+  if (o.stage === 'plan') parts.push(`## Plan under review\n${o.plan || '(no plan text)'}`);
+  else {
+    if (o.plan) parts.push(`## Confirmed plan\n${o.plan}`);
+    const files = o.files && o.files.length ? o.files.map((f) => `- ${f}`).join('\n') : '(no changed files found)';
+    const stat = o.diffStat ? `\n\n${FENCE}\n${o.diffStat}\n${FENCE}` : '';
+    parts.push(`## Changes under review${o.range ? ` (git diff ${o.range})` : ''}\n${files}${stat}`);
+  }
+  if (o.implementerSummary) parts.push(`## The implementer's last turn\n${o.implementerSummary}`);
+  if (o.previous) {
+    parts.push(
+      `## Previous round\nRound ${o.previous.round}: ${o.previous.verdict === 'approve' ? 'approved' : 'changes requested'} — ${o.previous.summary}\nCheck whether those findings were addressed.`,
+    );
+  }
+  parts.push('Review it now and call submit_review once, then end your turn.');
+  return parts.join('\n\n');
 }
 
 function requestSections(req: RequestDoc): string {

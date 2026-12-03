@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { api, ApiError, connectEvents, type BoardSnapshot, type MessageView, type ProjectSummary, type Settings, type TaskDefaultsInput } from './api';
+import { api, ApiError, connectEvents, type BoardSnapshot, type MessageView, type ProjectSummary, type RepeatInput, type Settings, type TaskDefaultsInput } from './api';
 import { Board, type Filter, type Selection } from './Board';
 import { RequestDetail, TaskDetail } from './Dock';
 import { ProposalDock } from './Proposal';
 import { ChangelogView, ProposalsView, SpecView } from './SpecViews';
-import { maybeAskNotificationPermission, notify, setNeedsYouCount } from './needs-you';
+import { maybeAskNotificationPermission, needsYouKeyAction, nextProjectWithFlags, notify, oldestFlag, setNeedsYouCount } from './needs-you';
+import { UsageView } from './UsageView';
+import { SchedulesView } from './SchedulesView';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
 const NAV: { id: View; label: string; milestone?: number }[] = [
@@ -12,8 +14,8 @@ const NAV: { id: View; label: string; milestone?: number }[] = [
   { id: 'spec', label: 'Spec' },
   { id: 'proposals', label: 'Proposals' },
   { id: 'requests', label: 'Requests', milestone: 5 },
-  { id: 'usage', label: 'Usage', milestone: 8 },
-  { id: 'schedules', label: 'Schedules', milestone: 8 },
+  { id: 'usage', label: 'Usage' },
+  { id: 'schedules', label: 'Schedules' },
   { id: 'changelog', label: 'Changelog' },
   { id: 'settings', label: 'Settings' },
 ];
@@ -127,6 +129,8 @@ export function App() {
           const other = e.projectId;
           notify(e.entityId, `${name}`, e.reason, e.detail, () => setPid(other));
         }
+        // other projects' counts feed Shift+J
+        if (e.type === 'needs_you' && e.projectId !== pidRef.current) void loadProjects();
         if (!('projectId' in e) || e.projectId !== pidRef.current) return;
         if (e.type === 'message') setLiveMsgs((m) => [...m.slice(-500), e.message]);
         if (e.type === 'needs_you' && e.reason && notifyRef.current) {
@@ -204,14 +208,26 @@ export function App() {
     setView('spec');
   }, []);
 
-  // J opens the next card that needs me, in the order the flags were raised.
+  // J opens the next card that needs me, in the order the flags were raised; Shift+J jumps to the
+  // next project with flags and opens its oldest one (A3).
+  const openOldestAfterLoad = useRef(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'j' && e.key !== 'J') return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) return;
-      const next = snapRef.current?.needsYou[0];
+      const action = needsYouKeyAction(e);
+      if (!action) return;
+      if (action === 'next_project') {
+        const target = nextProjectWithFlags(projectsRef.current ?? [], pidRef.current);
+        e.preventDefault();
+        if (!target) {
+          toast('No other project needs you.');
+          return;
+        }
+        openOldestAfterLoad.current = true;
+        setView('board');
+        setPid(target);
+        return;
+      }
+      const next = oldestFlag(snapRef.current?.needsYou ?? []);
       if (next) {
         e.preventDefault();
         openFlag(next.entityId, next.detail);
@@ -220,6 +236,12 @@ export function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [openFlag, toast]);
+  useEffect(() => {
+    if (!openOldestAfterLoad.current || !snap || snap.project.id !== pid) return;
+    openOldestAfterLoad.current = false;
+    const next = oldestFlag(snap.needsYou);
+    if (next) openFlag(next.entityId, next.detail);
+  }, [snap, pid, openFlag]);
 
   const project = projects?.find((p) => p.id === pid) ?? null;
   const selTask = selected?.kind === 'task' ? snap?.tasks.find((t) => t.id === selected.id) : undefined;
@@ -305,7 +327,7 @@ export function App() {
               >
                 {needsCount} need{needsCount === 1 ? 's' : ''} you
               </button>
-              <label class="toggle" title="Free agent slots pick up Planned tasks automatically (milestone 8)">
+              <label class="toggle" title="Free agent slots pick up Planned tasks automatically (agent-filed tasks still plan first and wait for you)">
                 <input
                   type="checkbox"
                   checked={project?.autoPickup ?? false}
@@ -375,6 +397,10 @@ export function App() {
           <SpecView pid={pid} refreshKey={refreshKey} target={specTarget} onOpenProposal={openProposal} onOpenTask={openEntity} toast={toast} />
         ) : view === 'proposals' && pid ? (
           <ProposalsView pid={pid} refreshKey={refreshKey} selected={proposalId} onOpen={openProposal} toast={toast} />
+        ) : view === 'usage' && pid ? (
+          <UsageView pid={pid} projectName={project?.name ?? pid} refreshKey={refreshKey} />
+        ) : view === 'schedules' && pid ? (
+          <SchedulesView pid={pid} refreshKey={refreshKey} toast={toast} />
         ) : view === 'changelog' && pid ? (
           <ChangelogView pid={pid} refreshKey={refreshKey} toast={toast} />
         ) : (
@@ -420,9 +446,15 @@ export function App() {
         <NewRequestDialog
           defaults={snap?.config.defaults}
           onClose={() => setDialog(null)}
-          onCreate={async (text, opts) => {
-            const r = await api.createRequest(pid, text, opts);
+          onCreate={async (text, opts, repeat) => {
+            const r = await api.createRequest(pid, text, opts, repeat ?? undefined);
             setDialog(null);
+            if (r.schedule) {
+              toast(`${r.id}: ${r.schedule.ruleText}`);
+              await loadBoard();
+              setView('schedules');
+              return;
+            }
             toast(`${r.id} added`);
             await loadBoard();
             openEntity(r.id);
@@ -493,7 +525,7 @@ function NewRequestDialog({
 }: {
   defaults?: BoardSnapshot['config']['defaults'];
   onClose: () => void;
-  onCreate: (text: string, opts: TaskDefaultsInput) => Promise<void>;
+  onCreate: (text: string, opts: TaskDefaultsInput, repeat: RepeatInput | null) => Promise<void>;
 }) {
   const [text, setText] = useState('');
   const [planFirst, setPlanFirst] = useState(defaults?.plan_first ?? true);
@@ -502,6 +534,9 @@ function NewRequestDialog({
   const [atPlan, setAtPlan] = useState(defaults?.review_at.includes('plan') ?? false);
   const [atChanges, setAtChanges] = useState(defaults?.review_at.includes('changes') ?? true);
   const [startNow, setStartNow] = useState(false);
+  const [repeat, setRepeat] = useState<'never' | RepeatInput['kind']>('never');
+  const [time, setTime] = useState('09:00');
+  const [weekday, setWeekday] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   return (
@@ -515,7 +550,7 @@ function NewRequestDialog({
           setErr(null);
           try {
             const reviewAt = [...(atPlan ? ['plan' as const] : []), ...(atChanges ? ['changes' as const] : [])];
-            await onCreate(text, { planFirst, lead, reviewRounds: rounds, reviewAt: rounds > 0 && reviewAt.length === 0 ? ['changes'] : reviewAt, startNow });
+            await onCreate(text, { planFirst, lead, reviewRounds: rounds, reviewAt: rounds > 0 && reviewAt.length === 0 ? ['changes'] : reviewAt, startNow }, repeat === 'never' ? null : { kind: repeat, time, ...(repeat === 'weekly' ? { weekday } : {}), tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
           } catch (x) {
             setErr(x instanceof Error ? x.message : String(x));
           } finally {
@@ -556,10 +591,32 @@ function NewRequestDialog({
           </div>
           <label class="field">
             <span>Repeat</span>
-            <select class="btn" disabled title="Schedules arrive in milestone 8">
-              <option>Never</option>
+            <select class="btn" value={repeat} onChange={(e) => setRepeat((e.target as HTMLSelectElement).value as typeof repeat)}>
+              <option value="never">Never</option>
+              <option value="hourly">Every hour</option>
+              <option value="daily">Every day</option>
+              <option value="weekdays">Weekdays</option>
+              <option value="weekly">Every week</option>
             </select>
           </label>
+          {repeat !== 'never' && (
+            <label class="field">
+              <span>{repeat === 'hourly' ? 'At minute (HH:MM, minute used)' : 'At'}</span>
+              <input class="btn" type="time" value={time} onInput={(e) => setTime((e.target as HTMLInputElement).value)} />
+            </label>
+          )}
+          {repeat === 'weekly' && (
+            <label class="field">
+              <span>On</span>
+              <select class="btn" value={weekday} onChange={(e) => setWeekday(Number((e.target as HTMLSelectElement).value))}>
+                {['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => (
+                  <option key={d} value={i}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label class="field">
             <span>When ready</span>
             <select class="btn" value={startNow ? 'start' : 'leave'} onChange={(e) => setStartNow((e.target as HTMLSelectElement).value === 'start')}>

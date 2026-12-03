@@ -183,6 +183,73 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (project_id, request_id)
   );
   `,
+  // 5: M6 reviews (R2-8, R6-1), M7 waits / subtask merges / task runtime flags (R6-5, R6-9,
+  //    R6-10, R6-12), M8 schedule runs (R6-4, R6-13) and plan-limit windows (R6-14)
+  `
+  CREATE TABLE reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    findings TEXT NOT NULL,
+    session_id TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX reviews_task ON reviews(project_id, task_id, stage, id);
+  CREATE TABLE review_rounds (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    reset_after INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, task_id, stage)
+  );
+  CREATE TABLE waits (
+    project_id TEXT NOT NULL,
+    waiter_task TEXT NOT NULL,
+    target_task TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, waiter_task, target_task)
+  );
+  CREATE TABLE subtask_merges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    lead_task TEXT NOT NULL,
+    subtask TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    merge_sha TEXT,
+    turn_id INTEGER,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX subtask_merges_lead ON subtask_merges(project_id, lead_task);
+  CREATE TABLE task_flags (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    fork_sha TEXT,
+    stopped_by_user INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, task_id)
+  );
+  CREATE TABLE schedule_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule_id INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    slot_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'slot',
+    task_id TEXT,
+    state TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (schedule_id, slot_at)
+  );
+  ALTER TABLE schedules ADD COLUMN created_at TEXT;
+  ALTER TABLE rate_limits ADD COLUMN window TEXT;
+  `,
+  // 6: review fixes — the paths a subtask merge conflicted on (checked at conclusion, whatever the index says)
+  `
+  ALTER TABLE subtask_merges ADD COLUMN conflict_paths TEXT;
+  `,
 ];
 
 export type Row = Record<string, unknown>;

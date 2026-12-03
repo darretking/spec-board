@@ -84,7 +84,8 @@ export type MessageKind =
   | 'error'
   | 'setup_log'
   | 'question'
-  | 'answer';
+  | 'answer'
+  | 'review';
 export interface MessageView {
   id: number;
   entityId: string;
@@ -151,7 +152,113 @@ export interface NeedsYouItem {
   raisedAt: string;
 }
 
-export type QueueKind = 'start' | 'resume' | 'answer' | 'restart' | 'request';
+/** R6-1: `review` takes a slot and runs a fresh reviewer session; it fires no transition. */
+export type QueueKind = 'start' | 'resume' | 'answer' | 'restart' | 'request' | 'review';
+
+// ---------- M6–M8 rows ----------
+
+export type ReviewVerdict = 'approve' | 'changes_requested';
+export interface ReviewFinding {
+  severity: 'high' | 'medium' | 'low';
+  file?: string;
+  line?: number;
+  text: string;
+}
+export interface ReviewRow {
+  id: number;
+  projectId: string;
+  taskId: string;
+  stage: 'plan' | 'changes';
+  round: number;
+  verdict: ReviewVerdict;
+  summary: string;
+  findings: ReviewFinding[];
+  sessionId: string | null;
+  createdAt: string;
+}
+
+export interface SubtaskMergeRow {
+  id: number;
+  projectId: string;
+  leadTask: string;
+  subtask: string;
+  /** 'checkpoint' (create_subtask / merge_subtask snapshot commit) or 'merge' */
+  kind: 'checkpoint' | 'merge';
+  /** null while a conflicted merge is still in progress (R6-8) */
+  mergeSha: string | null;
+  turnId: number | null;
+  createdAt: string;
+  /** review fix #1: repo-relative paths the merge conflicted on */
+  conflictPaths: string[];
+}
+
+export type ScheduleKind = 'hourly' | 'daily' | 'weekdays' | 'weekly';
+export interface ScheduleRule {
+  kind: ScheduleKind;
+  /** local wall-clock time "HH:MM" (hourly: only the minute is used, R6-13) */
+  time: string;
+  /** 0 = Sunday … 6 = Saturday (weekly only) */
+  weekday?: number;
+  /** IANA time zone the rule is evaluated in */
+  tz: string;
+}
+export interface ScheduleTemplate {
+  request: string;
+  title: string;
+  description?: string;
+  plan_first?: boolean;
+  lead?: boolean;
+  review_rounds?: number;
+  review_at?: ('plan' | 'changes')[];
+}
+export interface ScheduleRow {
+  id: number;
+  projectId: string;
+  template: ScheduleTemplate;
+  rule: ScheduleRule;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  enabled: boolean;
+  createdAt: string | null;
+}
+export type ScheduleRunState = 'pending' | 'created' | 'skipped' | 'error';
+export interface ScheduleRunRow {
+  id: number;
+  scheduleId: number;
+  projectId: string;
+  slotAt: string;
+  kind: 'slot' | 'manual';
+  taskId: string | null;
+  state: ScheduleRunState;
+  error: string | null;
+  createdAt: string;
+}
+
+function toSchedule(r: Record<string, unknown>): ScheduleRow {
+  return {
+    id: Number(r.id),
+    projectId: r.project_id as string,
+    template: JSON.parse(r.template as string) as ScheduleTemplate,
+    rule: JSON.parse(r.rule as string) as ScheduleRule,
+    nextRunAt: r.next_run_at as string,
+    lastRunAt: (r.last_run_at as string | null) ?? null,
+    enabled: r.enabled === 1 || r.enabled === true,
+    createdAt: (r.created_at as string | null) ?? null,
+  };
+}
+function toRun(r: Record<string, unknown>): ScheduleRunRow {
+  return {
+    id: Number(r.id),
+    scheduleId: Number(r.schedule_id),
+    projectId: r.project_id as string,
+    slotAt: r.slot_at as string,
+    kind: r.kind as ScheduleRunRow['kind'],
+    taskId: (r.task_id as string | null) ?? null,
+    state: r.state as ScheduleRunState,
+    error: (r.error as string | null) ?? null,
+    createdAt: r.created_at as string,
+  };
+}
 export interface QueueEntry {
   projectId: string;
   entityId: string;
@@ -314,6 +421,26 @@ function toTurn(r: Record<string, unknown>): TurnRow {
     cacheWriteTokens: Number(r.cache_write_tokens),
     costUsd: r.cost_usd === null || r.cost_usd === undefined ? null : Number(r.cost_usd),
     firstUserUuid: (r.first_user_uuid as string | null) ?? null,
+  };
+}
+function toReview(r: Record<string, unknown>): ReviewRow {
+  let findings: ReviewFinding[] = [];
+  try {
+    findings = JSON.parse(r.findings as string) as ReviewFinding[];
+  } catch {
+    findings = [];
+  }
+  return {
+    id: Number(r.id),
+    projectId: r.project_id as string,
+    taskId: r.task_id as string,
+    stage: r.stage as ReviewRow['stage'],
+    round: Number(r.round),
+    verdict: r.verdict as ReviewVerdict,
+    summary: r.summary as string,
+    findings,
+    sessionId: (r.session_id as string | null) ?? null,
+    createdAt: r.created_at as string,
   };
 }
 function toMessage(r: Record<string, unknown>): MessageView {
@@ -618,10 +745,243 @@ export class Store {
       .map((r) => r.path);
   }
 
-  // rate limits (R4-15; M8 displays the latest)
+  // rate limits (R4-15; M8 displays the latest per window, R6-14)
   addRateLimit(projectId: string | null, entityId: string | null, info: unknown): void {
-    this.db.run('INSERT INTO rate_limits (project_id, entity_id, info, created_at) VALUES (?, ?, ?, ?)', projectId, entityId, JSON.stringify(info), nowIso());
+    // R6-14: the window is the payload's `rateLimitType` (SDKRateLimitInfo, see m4-sdk-notes)
+    const w = (info as { rateLimitType?: unknown } | null)?.rateLimitType;
+    const window = typeof w === 'string' && w ? w : null;
+    this.db.run(
+      'INSERT INTO rate_limits (project_id, entity_id, info, created_at, window) VALUES (?, ?, ?, ?, ?)',
+      projectId,
+      entityId,
+      JSON.stringify(info),
+      nowIso(),
+      window,
+    );
     this.db.run('DELETE FROM rate_limits WHERE id NOT IN (SELECT id FROM rate_limits ORDER BY id DESC LIMIT 200)');
+  }
+  /** R6-14: the latest payload per window (`window` NULL = the payload named no window). */
+  latestRateLimitsByWindow(): { window: string | null; info: unknown; createdAt: string }[] {
+    return this.db
+      .all<{ window: string | null; info: string; created_at: string }>(
+        `SELECT r.window, r.info, r.created_at FROM rate_limits r
+         WHERE r.id = (SELECT MAX(id) FROM rate_limits x WHERE x.window IS r.window)
+         ORDER BY r.window`,
+      )
+      .map((r) => ({ window: r.window ?? null, info: JSON.parse(r.info) as unknown, createdAt: r.created_at }));
+  }
+
+  // reviews (R2-8, R6-1)
+  /** R6-1: rounds used = reviews of the stage since the last reset marker. */
+  reviewRoundsUsed(projectId: string, taskId: string, stage: 'plan' | 'changes'): number {
+    const after = this.db.get<{ r: number }>('SELECT reset_after AS r FROM review_rounds WHERE project_id = ? AND task_id = ? AND stage = ?', projectId, taskId, stage)?.r ?? 0;
+    return Number(
+      this.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM reviews WHERE project_id = ? AND task_id = ? AND stage = ? AND id > ?', projectId, taskId, stage, after)?.n ?? 0,
+    );
+  }
+  /** R2-8: reset a stage's count (plan on revise_plan, changes on a user reply). */
+  resetReviewRounds(projectId: string, taskId: string, stage: 'plan' | 'changes'): void {
+    const max = Number(this.db.get<{ m: number | null }>('SELECT MAX(id) AS m FROM reviews')?.m ?? 0);
+    this.db.run(
+      `INSERT INTO review_rounds (project_id, task_id, stage, reset_after) VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_id, task_id, stage) DO UPDATE SET reset_after = excluded.reset_after`,
+      projectId,
+      taskId,
+      stage,
+      max,
+    );
+  }
+  /** The reset marker of a stage (reviews with a larger id count). */
+  reviewResetAfter(projectId: string, taskId: string, stage: 'plan' | 'changes'): number {
+    return Number(this.db.get<{ r: number }>('SELECT reset_after AS r FROM review_rounds WHERE project_id = ? AND task_id = ? AND stage = ?', projectId, taskId, stage)?.r ?? 0);
+  }
+  /**
+   * R6-1: record a verdict. The row (with its round = used + 1) is inserted in one transaction;
+   * a session records at most one verdict. Returns the row and the rounds used afterwards.
+   */
+  addReview(r: { projectId: string; taskId: string; stage: 'plan' | 'changes'; verdict: ReviewVerdict; summary: string; findings: ReviewFinding[]; sessionId: string }): { review: ReviewRow; used: number } {
+    return this.db.tx(() => {
+      if (this.db.get('SELECT id FROM reviews WHERE session_id = ?', r.sessionId)) throw new Error('This review round already has a verdict.');
+      const used = this.reviewRoundsUsed(r.projectId, r.taskId, r.stage);
+      const { lastInsertRowid } = this.db.run(
+        'INSERT INTO reviews (project_id, task_id, stage, round, verdict, summary, findings, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        r.projectId,
+        r.taskId,
+        r.stage,
+        used + 1,
+        r.verdict,
+        r.summary,
+        JSON.stringify(r.findings),
+        r.sessionId,
+        nowIso(),
+      );
+      return { review: this.getReview(lastInsertRowid)!, used: used + 1 };
+    });
+  }
+  getReview(id: number): ReviewRow | undefined {
+    const r = this.db.get('SELECT * FROM reviews WHERE id = ?', id);
+    return r ? toReview(r) : undefined;
+  }
+  reviewForSession(sessionId: string): ReviewRow | undefined {
+    const r = this.db.get('SELECT * FROM reviews WHERE session_id = ? ORDER BY id DESC LIMIT 1', sessionId);
+    return r ? toReview(r) : undefined;
+  }
+  reviewsFor(projectId: string, taskId: string): ReviewRow[] {
+    return this.db.all('SELECT * FROM reviews WHERE project_id = ? AND task_id = ? ORDER BY id', projectId, taskId).map(toReview);
+  }
+
+  // waits (R6-5)
+  addWait(projectId: string, waiter: string, target: string): void {
+    this.db.run('INSERT OR IGNORE INTO waits (project_id, waiter_task, target_task, created_at) VALUES (?, ?, ?, ?)', projectId, waiter, target, nowIso());
+  }
+  waitsOf(projectId: string, waiter: string): string[] {
+    return this.db.all<{ t: string }>('SELECT target_task AS t FROM waits WHERE project_id = ? AND waiter_task = ? ORDER BY created_at, target_task', projectId, waiter).map((r) => r.t);
+  }
+  waitersOn(projectId: string, target: string): string[] {
+    return this.db.all<{ w: string }>('SELECT waiter_task AS w FROM waits WHERE project_id = ? AND target_task = ?', projectId, target).map((r) => r.w);
+  }
+  deleteWait(projectId: string, waiter: string, target: string): void {
+    this.db.run('DELETE FROM waits WHERE project_id = ? AND waiter_task = ? AND target_task = ?', projectId, waiter, target);
+  }
+  deleteWaitsOf(projectId: string, waiter: string): void {
+    this.db.run('DELETE FROM waits WHERE project_id = ? AND waiter_task = ?', projectId, waiter);
+  }
+
+  // subtask merges and checkpoints (R6-8, R6-9)
+  addSubtaskMerge(m: { projectId: string; leadTask: string; subtask: string; kind: 'checkpoint' | 'merge'; mergeSha: string | null; turnId: number | null; conflictPaths?: string[] }): number {
+    return this.db.run(
+      'INSERT INTO subtask_merges (project_id, lead_task, subtask, kind, merge_sha, turn_id, created_at, conflict_paths) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      m.projectId,
+      m.leadTask,
+      m.subtask,
+      m.kind,
+      m.mergeSha,
+      m.turnId,
+      nowIso(),
+      m.conflictPaths?.length ? JSON.stringify(m.conflictPaths) : null,
+    ).lastInsertRowid;
+  }
+  completeSubtaskMerge(id: number, mergeSha: string, turnId: number | null): void {
+    this.db.run('UPDATE subtask_merges SET merge_sha = ?, turn_id = COALESCE(?, turn_id) WHERE id = ?', mergeSha, turnId, id);
+  }
+  deleteSubtaskMerge(id: number): void {
+    this.db.run('DELETE FROM subtask_merges WHERE id = ?', id);
+  }
+  subtaskMerges(projectId: string, leadTask: string): SubtaskMergeRow[] {
+    return this.db.all('SELECT * FROM subtask_merges WHERE project_id = ? AND lead_task = ? ORDER BY id', projectId, leadTask).map((r) => ({
+      id: Number(r.id),
+      projectId: r.project_id as string,
+      leadTask: r.lead_task as string,
+      subtask: r.subtask as string,
+      kind: r.kind as SubtaskMergeRow['kind'],
+      mergeSha: (r.merge_sha as string | null) ?? null,
+      turnId: r.turn_id === null || r.turn_id === undefined ? null : Number(r.turn_id),
+      createdAt: r.created_at as string,
+      conflictPaths: r.conflict_paths ? (JSON.parse(r.conflict_paths as string) as string[]) : [],
+    }));
+  }
+  /** R6-9: the turns a subtask merge or checkpoint happened in. */
+  turnHasSubtaskMerge(turnId: number): boolean {
+    return !!this.db.get('SELECT id FROM subtask_merges WHERE turn_id = ?', turnId);
+  }
+
+  // task runtime flags (R6-10 fork_sha, R6-12 stopped_by_user)
+  private taskFlags(projectId: string, taskId: string): { fork_sha: string | null; stopped_by_user: number } | undefined {
+    return this.db.get('SELECT fork_sha, stopped_by_user FROM task_flags WHERE project_id = ? AND task_id = ?', projectId, taskId);
+  }
+  setForkSha(projectId: string, taskId: string, sha: string): void {
+    this.db.run(
+      'INSERT INTO task_flags (project_id, task_id, fork_sha) VALUES (?, ?, ?) ON CONFLICT(project_id, task_id) DO UPDATE SET fork_sha = excluded.fork_sha',
+      projectId,
+      taskId,
+      sha,
+    );
+  }
+  forkSha(projectId: string, taskId: string): string | null {
+    return this.taskFlags(projectId, taskId)?.fork_sha ?? null;
+  }
+  setStoppedByUser(projectId: string, taskId: string, v: boolean): void {
+    this.db.run(
+      'INSERT INTO task_flags (project_id, task_id, stopped_by_user) VALUES (?, ?, ?) ON CONFLICT(project_id, task_id) DO UPDATE SET stopped_by_user = excluded.stopped_by_user',
+      projectId,
+      taskId,
+      v ? 1 : 0,
+    );
+  }
+  stoppedByUser(projectId: string, taskId: string): boolean {
+    return (this.taskFlags(projectId, taskId)?.stopped_by_user ?? 0) === 1;
+  }
+
+  // schedules (D-38, C2, R6-3, R6-4, R6-13)
+  createSchedule(projectId: string, template: ScheduleTemplate, rule: ScheduleRule, nextRunAt: string): ScheduleRow {
+    const { lastInsertRowid } = this.db.run(
+      'INSERT INTO schedules (project_id, template, rule, next_run_at, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+      projectId,
+      JSON.stringify(template),
+      JSON.stringify(rule),
+      nextRunAt,
+      nowIso(),
+    );
+    return this.getSchedule(lastInsertRowid)!;
+  }
+  getSchedule(id: number): ScheduleRow | undefined {
+    const r = this.db.get('SELECT * FROM schedules WHERE id = ?', id);
+    return r ? toSchedule(r) : undefined;
+  }
+  schedules(projectId?: string): ScheduleRow[] {
+    return (projectId ? this.db.all('SELECT * FROM schedules WHERE project_id = ? ORDER BY id', projectId) : this.db.all('SELECT * FROM schedules ORDER BY id')).map(toSchedule);
+  }
+  updateSchedule(id: number, patch: { enabled?: boolean; nextRunAt?: string; lastRunAt?: string; rule?: ScheduleRule }): void {
+    if (patch.enabled !== undefined) this.db.run('UPDATE schedules SET enabled = ? WHERE id = ?', patch.enabled ? 1 : 0, id);
+    if (patch.nextRunAt !== undefined) this.db.run('UPDATE schedules SET next_run_at = ? WHERE id = ?', patch.nextRunAt, id);
+    if (patch.lastRunAt !== undefined) this.db.run('UPDATE schedules SET last_run_at = ? WHERE id = ?', patch.lastRunAt, id);
+    if (patch.rule !== undefined) this.db.run('UPDATE schedules SET rule = ? WHERE id = ?', JSON.stringify(patch.rule), id);
+  }
+  deleteSchedule(id: number): void {
+    this.db.tx(() => {
+      this.db.run('DELETE FROM schedules WHERE id = ?', id);
+      this.db.run("DELETE FROM schedule_runs WHERE schedule_id = ? AND state <> 'pending'", id);
+    });
+  }
+  /** Insert a run row; null when the (schedule, slot) already has one (UNIQUE, exactly-once). */
+  insertScheduleRun(r: { scheduleId: number; projectId: string; slotAt: string; kind: 'slot' | 'manual'; taskId: string | null; state: ScheduleRunState; error?: string | null }): ScheduleRunRow | null {
+    const res = this.db.run(
+      'INSERT OR IGNORE INTO schedule_runs (schedule_id, project_id, slot_at, kind, task_id, state, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      r.scheduleId,
+      r.projectId,
+      r.slotAt,
+      r.kind,
+      r.taskId,
+      r.state,
+      r.error ?? null,
+      nowIso(),
+    );
+    if (!res.changes) return null;
+    return this.getScheduleRun(res.lastInsertRowid)!;
+  }
+  getScheduleRun(id: number): ScheduleRunRow | undefined {
+    const r = this.db.get('SELECT * FROM schedule_runs WHERE id = ?', id);
+    return r ? toRun(r) : undefined;
+  }
+  setScheduleRun(id: number, patch: { state: ScheduleRunState; error?: string | null; taskId?: string | null }): void {
+    this.db.run('UPDATE schedule_runs SET state = ?, error = ?, task_id = COALESCE(?, task_id) WHERE id = ?', patch.state, patch.error ?? null, patch.taskId ?? null, id);
+  }
+  scheduleRuns(scheduleId: number, limit = 20): ScheduleRunRow[] {
+    return this.db.all('SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY id DESC LIMIT ?', scheduleId, limit).map(toRun);
+  }
+  pendingScheduleRuns(): ScheduleRunRow[] {
+    return this.db.all("SELECT * FROM schedule_runs WHERE state = 'pending' ORDER BY id").map(toRun);
+  }
+  /** R6-4: TASK ids reserved by pending runs of a project (never handed out to anyone else). */
+  reservedTaskIds(projectId: string): string[] {
+    return this.db
+      .all<{ t: string }>("SELECT task_id AS t FROM schedule_runs WHERE project_id = ? AND state = 'pending' AND task_id IS NOT NULL", projectId)
+      .map((r) => r.t);
+  }
+  /** The latest run of a schedule that created a task (R6-13 skip-while-open). */
+  lastCreatedRun(scheduleId: number): ScheduleRunRow | undefined {
+    const r = this.db.get("SELECT * FROM schedule_runs WHERE schedule_id = ? AND state IN ('created', 'pending') ORDER BY id DESC LIMIT 1", scheduleId);
+    return r ? toRun(r) : undefined;
   }
   latestRateLimit(): { info: unknown; createdAt: string } | null {
     const r = this.db.get<{ info: string; created_at: string }>('SELECT info, created_at FROM rate_limits ORDER BY id DESC LIMIT 1');

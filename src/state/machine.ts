@@ -218,6 +218,13 @@ const subtasksClosed = (ctx: TaskContext): string | null => {
   return open.length === 0 ? null : `${open.length} subtask(s) are still open; finish or abandon them first.`;
 };
 
+/** R6-7: an agent may reply only as the lead of this subtask. */
+const agentLeadOfSubtask = (ctx: TaskContext): string | null => {
+  if (ctx.actor !== 'agent') return null;
+  if (ctx.task.parent_task === null || ctx.callerTaskId !== ctx.task.parent_task) return 'Only the lead task may reply to its own subtask.';
+  return null;
+};
+
 /** D-7: an agent may merge only as a lead merging its own subtask. */
 const agentMergeScope = (ctx: TaskContext): string | null => {
   if (ctx.actor !== 'agent') return null;
@@ -264,11 +271,12 @@ export const TASK_TRANSITIONS: readonly Row<TaskStatus, TaskContext, TaskEvent>[
     guard: (ctx) => (reviewDue(ctx, 'plan') ? null : 'No AI review round is due for the plan stage.'),
     to: 'ai_review_plan',
   }),
+  // R6-6: a lead with open subtasks cannot go to review (via AI review or directly).
   taskRow({
     event: 'start_ai_review',
     from: ['in_progress'],
     who: ['system'],
-    guard: (ctx) => (reviewDue(ctx, 'changes') ? null : 'No AI review round is due for the changes stage.'),
+    guard: all(subtasksClosed, (ctx: TaskContext) => (reviewDue(ctx, 'changes') ? null : 'No AI review round is due for the changes stage.')),
     to: 'ai_review_changes',
   }),
   taskRow({ event: 'ai_review_done', from: ['ai_review_plan'], who: ['system'], to: 'awaiting_plan_confirm' }),
@@ -277,11 +285,13 @@ export const TASK_TRANSITIONS: readonly Row<TaskStatus, TaskContext, TaskEvent>[
     event: 'turn_finished',
     from: ['in_progress'],
     who: ['system'],
-    guard: (ctx) =>
+    guard: all(subtasksClosed, (ctx: TaskContext) =>
       reviewDue(ctx, 'changes') ? 'These changes must go through AI review first (start_ai_review).' : null,
+    ),
     to: 'review',
   }),
-  taskRow({ event: 'reply', from: ['review'], who: ['user'], to: 'in_progress' }),
+  // R6-7: the user replies to any task in review; an agent only as the lead replying to its own subtask.
+  taskRow({ event: 'reply', from: ['review'], who: ['user', 'agent'], guard: agentLeadOfSubtask, to: 'in_progress' }),
   taskRow({ event: 'undo_turn', from: ['review'], who: ['user'], to: 'review' }),
   taskRow({
     event: 'merged',

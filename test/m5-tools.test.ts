@@ -61,8 +61,10 @@ describe('M5 tools: registry and scope', () => {
     const s = (role: AgentRole): McpCaller => ({ kind: 'session', projectId: 'p', sessionId: 's', entityId: 'REQ-001', role, taskId: null, requestId: 'REQ-001', round: 0 });
     expect(toolNamesFor(s('clarifier')).sort()).toEqual([...base, 'record_clarification', 'skip_clarification'].sort());
     expect(toolNamesFor(s('planner')).sort()).toEqual([...base, 'propose_spec_change', 'set_acceptance_criteria', 'set_plan', 'create_task', 'finish_planning'].sort());
-    expect(toolNamesFor(s('implementer')).sort()).toEqual([...base, 'propose_spec_change'].sort());
-    expect(toolNamesFor(s('reviewer')).sort()).toEqual(base.sort());
+    // M7: the lead tools are in the implementer registry; createToolset hands them to lead tasks only
+    expect(toolNamesFor(s('implementer')).sort()).toEqual([...base, 'propose_spec_change', 'create_subtask', 'wait_todo', 'message_todo', 'merge_subtask'].sort());
+    // M6 (A1): the reviewer reads the spec and submits its verdict, nothing else
+    expect(toolNamesFor(s('reviewer')).sort()).toEqual(['read_spec', 'spec_index', 'submit_review']);
     expect(toolNamesFor({ kind: 'terminal', projectId: 'p' }).sort()).toEqual(['create_todo', 'get_todo', 'list_todos', 'read_spec', 'spec_index']);
   });
 

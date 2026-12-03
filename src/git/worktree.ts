@@ -488,6 +488,34 @@ export class WorktreeManager {
     const copies = this.store.worktreeCopies(svc.id, taskId);
     return git.serial(top, async () => {
       const warnings: string[] = [];
+      // R6-8: a merge left in progress by merge_subtask is concluded here — but never while a
+      // conflicted path still has conflict markers.
+      const merging = (await g(top, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
+      if (merging) {
+        // review fix #1: the paths merge_subtask recorded as conflicted are checked whatever the
+        // index says (an agent may `git add` a file that still has markers), plus any still-unmerged path.
+        const unmerged = (await gOk(top, ['diff', '--name-only', '--diff-filter=U', '-z'])).split('\0').filter(Boolean);
+        const recorded = this.store
+          .subtaskMerges(svc.id, taskId)
+          .filter((m) => m.kind === 'merge' && !m.mergeSha)
+          .flatMap((m) => m.conflictPaths);
+        const paths = [...new Set([...recorded, ...unmerged])];
+        const marked = paths.filter((f) => !isBinaryFile(path.join(top, f)) && hasConflictMarkers(path.join(top, f)));
+        if (marked.length) {
+          throw new Error(`the merge is not resolved: ${marked.slice(0, 5).join(', ')}${marked.length > 5 ? ', …' : ''} still contain conflict markers. Resolve them, then end your turn again.`);
+        }
+        // binary conflicts: the result must differ from both sides (no side was silently kept)
+        for (const f of paths) {
+          const abs = path.join(top, f);
+          if (!fs.existsSync(abs) || !isBinaryFile(abs)) continue;
+          const mine = (await gOk(top, ['hash-object', '--', f])).trim();
+          const ours = (await g(top, ['rev-parse', '-q', '--verify', `HEAD:${f}`])).stdout.trim();
+          const theirs = (await g(top, ['rev-parse', '-q', '--verify', `MERGE_HEAD:${f}`])).stdout.trim();
+          if (mine === ours || mine === theirs) {
+            throw new Error(`the merge is not resolved: ${f} is a binary file in conflict and still equals one side. Produce a merged version (or ask the user which side to keep).`);
+          }
+        }
+      }
       await gOk(top, ['add', '-A']);
       const staged = async () => (await gOk(top, ['diff', '--cached', '--name-only', '--no-renames', '-z'])).split('\0').filter(Boolean);
       let files = await staged();
@@ -503,7 +531,7 @@ export class WorktreeManager {
         warnings.push(`Copied file(s) were not committed: ${bad.slice(0, 5).join(', ')}${bad.length > 5 ? ', …' : ''}`);
         files = await staged();
       }
-      if (!files.length) return { commit: null, warnings };
+      if (!files.length && !merging) return { commit: null, warnings };
       const lower = (s: string) => s.toLowerCase();
       const specTouched = files.filter((f) => lower(f).startsWith(lower(`${prefix}spec/`)) || lower(f).startsWith(lower(`${prefix}board/`)));
       if (specTouched.length) {
@@ -518,6 +546,73 @@ export class WorktreeManager {
       const msg = `${taskId}: ${text}${opts.suffix ?? ''}`;
       await gOk(top, [...ident, '-c', 'gc.auto=0', '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', msg]);
       return { commit: (await gOk(top, ['rev-parse', 'HEAD'])).trim(), warnings };
+    });
+  }
+
+  // ---------------------------------------------------------------- subtasks (M7, R6-8, R6-10)
+
+  /** The repository top of a worktree dir (its own git queue key). */
+  async topOf(dir: string): Promise<string> {
+    return (await this.repoInfo(dir))?.top ?? dir;
+  }
+
+  async revParse(dir: string, ref: string): Promise<string | null> {
+    const r = await g(dir, ['rev-parse', '-q', '--verify', `${ref}^{commit}`]);
+    return r.code === 0 ? r.stdout.trim() : null;
+  }
+
+  /** R6-10: create `branch` at `sha` (inside the project's git queue). Existing at the same sha is fine. */
+  async createBranchAt(svc: ProjectService, branch: string, sha: string): Promise<void> {
+    const info = await this.repoInfo(svc.root);
+    if (!info) throw new ServiceError(`${svc.root} is not a git repository.`, 'not_repo');
+    await git.serial(info.top, async () => {
+      const cur = await g(info.top, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`]);
+      if (cur.code === 0) {
+        if (cur.stdout.trim() !== sha) throw new ServiceError(`Branch ${branch} already exists at another commit.`, 'branch_exists');
+        return;
+      }
+      await gOk(info.top, ['branch', branch, sha]);
+    });
+  }
+
+  /** Paths changed on `range` (e.g. "lead...subtask", three-dot = since the merge base). */
+  async diffNames(dir: string, range: string): Promise<string[]> {
+    return (await gOk(dir, ['diff', '--name-only', '--no-renames', '-z', range])).split('\0').filter(Boolean);
+  }
+
+  /** `git diff --stat` of `range` (≤ 60 lines) for prompts and tool results. */
+  async diffStat(dir: string, range: string): Promise<string> {
+    const r = await g(dir, ['diff', '--stat=120', '--no-color', range]);
+    if (r.code !== 0) return '';
+    const lines = r.stdout.trimEnd().split('\n');
+    return lines.length > 60 ? [...lines.slice(0, 59), `… (${lines.length - 60} more)`, lines[lines.length - 1]!].join('\n') : lines.join('\n');
+  }
+
+  async mergeInProgress(dir: string): Promise<boolean> {
+    return (await g(dir, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
+  }
+
+  async isAncestor(dir: string, ancestor: string, of: string): Promise<boolean> {
+    return (await g(dir, ['merge-base', '--is-ancestor', ancestor, of])).code === 0;
+  }
+
+  /**
+   * R6-8: `git merge --no-ff` of `branch` in the worktree `dir`. On a conflict the merge is left in
+   * progress (MERGE_HEAD) and the conflicted paths are returned.
+   */
+  async mergeBranch(dir: string, branch: string, message: string): Promise<{ ok: true; head: string } | { ok: false; conflicts: string[]; error?: string }> {
+    const top = await this.topOf(dir);
+    return git.serial(top, async () => {
+      const ident: string[] = [];
+      if ((await g(top, ['config', 'user.name'])).code !== 0) ident.push('-c', 'user.name=Specboard');
+      if ((await g(top, ['config', 'user.email'])).code !== 0) ident.push('-c', 'user.email=specboard@localhost');
+      const r = await g(top, [...ident, '-c', 'gc.auto=0', '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', '--no-verify', '-m', message, branch]);
+      if (r.code === 0) return { ok: true as const, head: (await gOk(top, ['rev-parse', 'HEAD'])).trim() };
+      const conflicts = (await g(top, ['diff', '--name-only', '--diff-filter=U', '-z'])).stdout.split('\0').filter(Boolean);
+      if (!conflicts.length && (await g(top, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code !== 0) {
+        return { ok: false as const, conflicts: [], error: (r.stderr || r.stdout).trim().split('\n').slice(0, 3).join(' ') };
+      }
+      return { ok: false as const, conflicts };
     });
   }
 
@@ -624,3 +719,30 @@ function copyEntry(src: string, dst: string, topReal: string, wtRoot: string, wa
 
 /** Exposed for tests. */
 export const _copyEntry = copyEntry;
+
+/** A file whose first 8 KB contain a NUL byte (git's binary heuristic). */
+export function isBinaryFile(file: string): boolean {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(8192);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return buf.subarray(0, n).includes(0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** R6-8: whether a file still has git conflict markers. */
+export function hasConflictMarkers(file: string): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return false; // deleted: resolved by deletion
+  }
+  return /^(<{7}|>{7})(?: |$)|^={7}$/m.test(text.replace(/\r\n/g, '\n'));
+}

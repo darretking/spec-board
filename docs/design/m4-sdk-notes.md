@@ -66,6 +66,19 @@ transcript saved", so the first result of a resumed process already includes ear
 runner therefore takes `StartSessionOptions.priorCostUsd` (the orchestrator sums `turns.cost_usd`
 for that Claude session id) as the baseline; if the reported total is below it, the total is used.
 
+## Plan-limit windows (M8, R6-14)
+
+Verified in `sdk.d.ts` (0.3.335): `SDKRateLimitEvent {type: 'rate_limit_event', rate_limit_info: SDKRateLimitInfo, uuid, session_id}` with
+`SDKRateLimitInfo {status: 'allowed' | 'allowed_warning' | 'rejected'; resetsAt?: number; rateLimitType?: 'five_hour' | 'seven_day' |
+'seven_day_opus' | 'seven_day_sonnet' | 'seven_day_overage_included' | 'overage'; utilization?: number; overageStatus?; overageResetsAt?;
+isUsingOverage?; surpassedThreshold?; errorCode?: 'credits_required'; …}`.
+
+- The **window** is `rateLimitType` (exact field name). `Store.addRateLimit` stores it in `rate_limits.window` (NULL when absent,
+  shown as "Plan limit"); `GET /api/usage` returns the latest payload per window.
+- `resetsAt` is epoch **seconds** (values below 1e12 are multiplied by 1000); `utilization` is a fraction 0–1 and is often absent.
+- Nothing is estimated: no payload → `limits: {available: false}`; a window whose `resetsAt` has passed is shown as
+  "reset — no current data"; every window shows "as of <observedAt>".
+
 ## user_delivered (R4-6)
 
 - Exists: `user_message_uuid` / `user_message_uuids` on assistant frames and results (client uuids

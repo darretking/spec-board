@@ -301,3 +301,37 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.5; }
 .no-spec { border: 1px dashed var(--line-strong); border-radius: 8px; padding: 10px 14px; }
 .no-spec h3 { margin: 0 0 4px; }
 .no-spec p { margin: 0; font-size: 14px; color: var(--body); }
+
+/* ---------- M6: Review tab ---------- */
+.chip.chip-approve { background: var(--add-bg); color: var(--add-fg); border-color: var(--add-bg); }
+.chip.chip-changes { color: var(--burgundy); border-color: var(--burgundy); background: #fff; }
+.review-running { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--sauce); border-radius: 8px; }
+.review-exhausted { padding: 8px 12px; border: 1px solid var(--burgundy); color: var(--burgundy); border-radius: 8px; }
+.review-round { border: 1px solid var(--cloud); border-radius: 8px; padding: 10px 12px; background: #fff; }
+.review-round header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.review-stage { font-weight: 600; }
+.findings { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.sev { font-size: 11px; text-transform: uppercase; margin-right: 6px; color: var(--grey); }
+.sev-high { color: var(--burgundy); font-weight: 600; }
+
+/* ---------- M8: Usage and Schedules ---------- */
+.usage { max-width: 960px; }
+.usage-totals { display: flex; flex-wrap: wrap; gap: 12px; }
+.stat { display: flex; flex-direction: column; background: #fff; border: 1px solid var(--cloud); border-radius: 8px; padding: 10px 14px; min-width: 120px; }
+.stat-label { font-size: 12px; color: var(--grey); }
+.stat-value { font-size: 20px; font-weight: 600; }
+.limits-card { background: #fff; border: 1px solid var(--cloud); border-radius: 8px; padding: 10px 14px; }
+.limits-card h3 { margin: 0 0 6px; }
+.limits-card ul { margin: 0; padding-left: 18px; }
+.day-bars { margin: 0; background: #fff; border: 1px solid var(--cloud); border-radius: 8px; padding: 10px 14px; }
+.day-bars figcaption { font-size: 12px; color: var(--grey); margin-bottom: 6px; }
+.day-bars svg { width: 100%; height: auto; }
+.day-bars .bar { fill: var(--sauce); }
+.day-bars .axis { stroke: var(--cloud); stroke-width: 1; }
+.day-bars .axis-label { fill: var(--grey); font-size: 10px; }
+.usage-table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--cloud); border-radius: 8px; }
+.usage-table th, .usage-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--cloud); vertical-align: top; }
+.usage-table td.actions { display: flex; gap: 6px; }
+.th-btn { background: none; border: 0; padding: 0; font: inherit; font-weight: 600; color: inherit; cursor: pointer; min-height: 0; }
+.usage-line { margin: 4px 0; }
+.usage-table tr.sub-row td { color: var(--grey); padding-left: 22px; }

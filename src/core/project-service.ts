@@ -266,6 +266,10 @@ export interface RuntimeHooks {
   onBackOnBase?(projectId: string): void;
   /** M5: a request event was applied (the orchestrator starts/stops clarifier and planner sessions) */
   onRequestEvent?(projectId: string, requestId: string, event: RequestEvent, actor: Actor): void;
+  /** M7/M8: a task event was applied (lead wake-ups R6-5, auto pickup R6-12) */
+  onTaskEvent?(projectId: string, taskId: string, event: TaskEvent, actor: Actor, res: { from: TaskStatus; to: TaskStatus }): void;
+  /** M7 (R6-5): a needs-you flag was raised (subtask errors/questions inform the lead) */
+  onNeedsYou?(projectId: string, entityId: string, reason: NeedsYouReason, detail: string): void;
 }
 
 const NO_HOOKS: RuntimeHooks = {
@@ -292,6 +296,8 @@ export interface CreateTaskInput {
   acceptance?: string;
   /** M5 (R5-12): position among the request's tasks (1-based); default last */
   order?: number;
+  /** M8 (R6-4): a TASK id reserved by a schedule run; creation is idempotent on it */
+  id?: EntityId;
 }
 
 export class ProjectService {
@@ -541,7 +547,15 @@ export class ProjectService {
       subtaskStatuses,
       mergeTarget: this.mergeTarget(task),
       callerTaskId,
+      reviewDue: this.reviewDue(task),
     };
+  }
+
+  /** R2-8 / A1: whether an AI review round is still due per stage (rounds used from the DB). */
+  reviewDue(task: TaskDoc['frontmatter']): { plan: boolean; changes: boolean } {
+    const due = (stage: ReviewStage) =>
+      task.review_rounds > 0 && task.review_at.includes(stage) && this.store.reviewRoundsUsed(this.id, task.id, stage) < task.review_rounds;
+    return { plan: due('plan'), changes: due('changes') };
   }
 
   // ------------------------------------------------------------------ guard
@@ -827,7 +841,17 @@ export class ProjectService {
     this.assertWritable();
     const req = this.getRequest(input.request);
     const rs = req.frontmatter.status;
-    if (rs === 'done' || rs === 'cancelled') {
+    // R6-4: a schedule run's reserved id that already exists means the task was created before
+    let reservedId = input.id;
+    if (reservedId) {
+      const existing = this.repo.readTask(reservedId);
+      // review fix #2: adopt only this schedule's own task; any other holder of the id → a fresh id
+      if (existing && existing.frontmatter.created_via === 'schedule' && existing.frontmatter.parent === input.request) return existing;
+      if (existing) reservedId = undefined;
+    }
+    // R6-3: the scheduler may add a task to a done request (tasks_changed then derives active)
+    const scheduled = actor === 'system' && input.createdVia === 'schedule' && rs === 'done';
+    if ((rs === 'done' && !scheduled) || rs === 'cancelled') {
       throw new ServiceError(`Request ${input.request} is ${rs}; it can't take new tasks.`, 'request_closed');
     }
     if (actor === 'user' && rs !== 'active') {
@@ -841,7 +865,7 @@ export class ProjectService {
     if (!title) throw new ServiceError('A task needs a title.', 'invalid', 400);
     const createdVia: CreatedVia = input.createdVia ?? (actor === 'user' ? 'user' : 'todo');
     const td = req.frontmatter.task_defaults;
-    const id = this.repo.nextId('TASK');
+    const id = reservedId ?? this.nextTaskId();
     const doc = newTask({
       id,
       parent: input.request,
@@ -888,9 +912,24 @@ export class ProjectService {
       req.frontmatter.tasks = [...req.frontmatter.tasks].sort((a, b) => (rank.get(a) ?? 1e9) - (rank.get(b) ?? 1e9));
     }
     req.frontmatter.updated = doc.frontmatter.created;
+    if (scheduled) {
+      // R6-3: the new task reopens the done request
+      const statuses = req.frontmatter.tasks.map((t) => (t === id ? doc.frontmatter.status : this.repo.readTask(t)?.frontmatter.status)).filter((x): x is TaskStatus => !!x);
+      const rr = transitionRequest({ actor: 'system', request: req.frontmatter, taskStatuses: statuses }, { type: 'tasks_changed' });
+      if (rr.ok) req.frontmatter.status = rr.to;
+    }
     this.repo.writeRequest(req);
     this.changed([id, input.request, ...renumbered], `add ${id} ${title}`);
     return doc;
+  }
+
+  /** The next TASK id, skipping ids reserved by pending schedule runs (R6-4). */
+  nextTaskId(): EntityId {
+    const reserved = this.store.reservedTaskIds(this.id);
+    const n = (id: string) => Number(/(\d+)$/.exec(id)?.[1] ?? 0);
+    const fromRepo = this.repo.nextId('TASK');
+    const max = Math.max(n(fromRepo) - 1, ...reserved.map(n));
+    return `TASK-${String(max + 1).padStart(3, '0')}`;
   }
 
   taskEvent(actor: Actor, taskId: EntityId, event: TaskEvent, callerTaskId: EntityId | null = null): TransitionResult<TaskStatus> {
@@ -901,6 +940,12 @@ export class ProjectService {
     const ts = new Date().toISOString();
     if (event.type === 'confirm_plan') doc.frontmatter.plan_confirmed_at = ts;
     if (event.type === 'revise_plan') doc.frontmatter.plan_confirmed_at = null;
+    // R2-8: the plan count resets on revise_plan, the changes count on a user reply (R6-7: not an agent's)
+    if (event.type === 'revise_plan') this.store.resetReviewRounds(this.id, taskId, 'plan');
+    if (event.type === 'reply' && actor === 'user') this.store.resetReviewRounds(this.id, taskId, 'changes');
+    // R6-12: a task the user stopped is not auto-picked until the user starts it again
+    if (event.type === 'stop' && actor === 'user') this.store.setStoppedByUser(this.id, taskId, true);
+    if (event.type === 'start' && actor === 'user') this.store.setStoppedByUser(this.id, taskId, false);
     doc.frontmatter.status = res.to;
     doc.frontmatter.updated = ts;
     this.repo.writeTask(doc);
@@ -923,6 +968,7 @@ export class ProjectService {
       }
     }
     this.changed(touched, `${taskId} ${event.type.replace(/_/g, ' ')}`);
+    this.hooks.onTaskEvent?.(this.id, taskId, event, actor, { from: res.from, to: res.to });
     return res;
   }
 
@@ -1735,6 +1781,7 @@ export class ProjectService {
     this.store.raiseNeedsYou(this.id, entityId, reason, detail, key);
     this.bus.emit({ type: 'needs_you', projectId: this.id, entityId, reason, detail, count: this.needsYouCount() });
     this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [entityId] });
+    this.hooks.onNeedsYou?.(this.id, entityId, reason, detail);
   }
 
   clearNeedsYou(entityId: string, reason?: NeedsYouReason): number {

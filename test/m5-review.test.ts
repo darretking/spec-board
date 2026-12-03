@@ -308,7 +308,7 @@ describe('M5 review: orchestrator', () => {
     expect(r.store.openNeedsYou(r.pid).some((n) => n.reason === 'question')).toBe(false);
   });
 
-  it('#6 answers go to the role that asked (task) or the role the request needs now (REQ)', async () => {
+  it('#6 answers go to the implementer (task; M6: reviewers cannot ask) or the role the request needs now (REQ)', async () => {
     const runner = new GateRunner();
     rt = makeRuntime(runner);
     const r = rt;
@@ -323,7 +323,7 @@ describe('M5 review: orchestrator', () => {
     const [q] = r.store.addQuestions(r.pid, tid, asker.id, null, [{ text: 'q?', options: null }]);
     r.orch.submitAnswers(r.pid, tid, [{ id: q!.id, answer: 'yes' }]);
     await waitFor(() => runner.started.length === 1, 'task launch');
-    expect(runner.started[0]!.role).toBe('reviewer');
+    expect(runner.started[0]!.role).toBe('implementer');
     runner.sessions[0]!.endTurn();
     await r.orch.idle();
 

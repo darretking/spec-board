@@ -52,10 +52,17 @@ export function taskContextFor(snap: BoardSnapshot, t: TaskView): TaskContext {
   };
 }
 
-function taskNote(t: TaskView, snap: BoardSnapshot): { text: string; kind: 'live' | 'wait' | '' } {
+export function taskNote(t: TaskView, snap: BoardSnapshot): { text: string; kind: 'live' | 'wait' | '' } {
   if (t.needsYou) return { text: NEEDS_TEXT[t.needsYou] ?? 'Needs you', kind: 'wait' };
   if (t.queuePosition) return { text: `Queued #${t.queuePosition}`, kind: '' };
   if (t.running) return { text: t.statusLine ?? 'Claude working…', kind: 'live' };
+  // M7 (B2): a lead's note — "waiting on TASK-x" or "n of m subtasks done"
+  const subs = t.lead ? snap.tasks.filter((s) => s.parent_task === t.id) : [];
+  if (subs.length && t.status !== 'done' && t.status !== 'abandoned') {
+    if (t.statusLine?.startsWith('Waiting on')) return { text: t.statusLine, kind: '' };
+    const done = subs.filter((s) => s.status === 'done').length;
+    return { text: `${done} of ${subs.length} subtasks done`, kind: '' };
+  }
   if (t.status === 'in_progress' && t.statusLine) return { text: t.statusLine, kind: 'live' };
   if (t.status === 'done') return { text: shortDate(t.updated), kind: '' };
   if (t.status === 'abandoned') return { text: 'Abandoned', kind: '' };

@@ -1,6 +1,8 @@
 // API client. Same-origin; the auth cookie is sent automatically.
 import type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView } from '../../src/core/project-service';
-import type { MessageView, Settings, TurnRow } from '../../src/db/store';
+import type { MessageView, Settings, TurnRow, ReviewRow, ScheduleRunRow } from '../../src/db/store';
+import type { ScheduleView } from '../../src/orchestrator/scheduler';
+import type { UsageReport } from '../../src/core/usage';
 import type { SeqEvent } from '../../src/server/events';
 import type { ReviewStage } from '../../src/model/types';
 import type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView } from '../../src/core/spec-reads';
@@ -8,6 +10,24 @@ import type { ChangelogEntry } from '../../src/core/spec-files';
 
 export type { BoardSnapshot, ProjectSummary, QuestionView, RequestView, TaskView, MessageView, Settings, TurnRow, SeqEvent };
 export type { ProposalDetail, ProposalSummary, SpecFileInfo, SpecFileView, ChangelogEntry };
+export type { ReviewRow, ScheduleView, ScheduleRunRow, UsageReport };
+
+/** M6 (A2): what the Review tab shows. */
+export interface ReviewState {
+  config: { rounds: number; at: ReviewStage[] };
+  used: { plan: number; changes: number };
+  exhausted: { plan: boolean; changes: boolean };
+  running: { stage: ReviewStage; round: number; live: boolean } | null;
+  reviews: ReviewRow[];
+}
+
+/** M8 (C2): the New task dialog's Repeat rule. */
+export interface RepeatInput {
+  kind: 'hourly' | 'daily' | 'weekdays' | 'weekly';
+  time: string;
+  weekday?: number;
+  tz?: string;
+}
 export type ProposalStatusFilter = 'pending' | 'accepted' | 'rejected' | 'superseded' | 'all';
 
 export class ApiError extends Error {
@@ -48,8 +68,8 @@ export const api = {
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
   patchProject: (pid: string, patch: { autoPickup?: boolean }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
   board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),
-  createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput) =>
-    call<RequestView>('POST', `/api/projects/${pid}/requests`, { text, taskDefaults }),
+  createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput, repeat?: RepeatInput) =>
+    call<RequestView & { schedule?: ScheduleView }>('POST', `/api/projects/${pid}/requests`, { text, taskDefaults, repeat }),
   requestEvent: (pid: string, rid: string, event: Record<string, unknown>) =>
     call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/events`, { event }),
   createTask: (
@@ -60,6 +80,18 @@ export const api = {
   deleteTask: (pid: string, tid: string) => call<void>('DELETE', `/api/projects/${pid}/tasks/${tid}`),
   taskEvent: (pid: string, tid: string, event: Record<string, unknown>) =>
     call<{ ok: true; task: TaskView }>('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event }),
+  /** R6-11: abandoning a lead with open subtasks needs confirmSubtasks (409 has_open_subtasks lists them) */
+  abandonTask: (pid: string, tid: string, confirmSubtasks?: string[]) =>
+    call<{ ok: true; abandoned: string[] }>('POST', `/api/projects/${pid}/tasks/${tid}/events`, { event: { type: 'abandon' }, confirmSubtasks }),
+  reviews: (pid: string, tid: string) => call<ReviewState>('GET', `/api/projects/${pid}/tasks/${tid}/reviews`),
+  schedules: (pid: string) => call<{ schedules: ScheduleView[] }>('GET', `/api/projects/${pid}/schedules`),
+  patchSchedule: (pid: string, id: number, patch: { enabled?: boolean; tz?: string }) => call<ScheduleView>('PATCH', `/api/projects/${pid}/schedules/${id}`, patch),
+  deleteSchedule: (pid: string, id: number) => call<void>('DELETE', `/api/projects/${pid}/schedules/${id}`),
+  runSchedule: (pid: string, id: number) => call<{ ok: true; run: ScheduleRunRow }>('POST', `/api/projects/${pid}/schedules/${id}/run`, {}),
+  usage: (q: { project?: string; from?: string; to?: string }) => {
+    const qs = new URLSearchParams(Object.entries(q).filter(([, v]) => !!v) as [string, string][]).toString();
+    return call<UsageReport>('GET', `/api/usage${qs ? `?${qs}` : ''}`);
+  },
   sendMessage: (pid: string, tid: string, text: string) =>
     call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/tasks/${tid}/messages`, { text }),
   undoTurn: (pid: string, tid: string) =>

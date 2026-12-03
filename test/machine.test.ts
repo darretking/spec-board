@@ -121,7 +121,8 @@ function proposal(over: Partial<ProposalFrontmatter> = {}): ProposalFrontmatter 
 
 // ===========================================================================
 // Independent expected-value checker, written from the tables in
-// docs/design/m1-contracts.md ("State machine rules … revised per design review 1").
+// docs/design/m1-contracts.md ("State machine rules … revised per design review 1"), amended by
+// R6-6 (turn_finished / start_ai_review from in_progress need closed subtasks) and R6-7 (agent reply).
 // It deliberately shares nothing with src/state/machine.ts. Evaluation order per the contract:
 // no row for (from, event) -> invalid_transition; actor not listed -> forbidden_actor;
 // guard fails -> guard_failed; else ok.
@@ -164,7 +165,8 @@ function expectTask(c: TaskContext, e: TaskEvent): Exp<TaskStatus> {
       return gate(s === 'planning', ['system'], a, () => !oReviewDue(c, 'plan'), () => 'awaiting_plan_confirm');
     case 'start_ai_review':
       if (s === 'planning') return gate(true, ['system'], a, () => oReviewDue(c, 'plan'), () => 'ai_review_plan');
-      if (s === 'in_progress') return gate(true, ['system'], a, () => oReviewDue(c, 'changes'), () => 'ai_review_changes');
+      // R6-6: a lead with open subtasks never starts the changes review
+      if (s === 'in_progress') return gate(true, ['system'], a, () => oSubtasksClosed(c) && oReviewDue(c, 'changes'), () => 'ai_review_changes');
       return { ok: false, code: 'invalid_transition' };
     case 'ai_review_done':
       if (s === 'ai_review_plan') return gate(true, ['system'], a, always, () => 'awaiting_plan_confirm');
@@ -175,9 +177,11 @@ function expectTask(c: TaskContext, e: TaskEvent): Exp<TaskStatus> {
     case 'revise_plan':
       return gate(s === 'awaiting_plan_confirm', ['user'], a, () => !blank(e.feedback), () => 'planning');
     case 'turn_finished':
-      return gate(s === 'in_progress', ['system'], a, () => !oReviewDue(c, 'changes'), () => 'review');
+      // R6-6: nor finishes its turn into review
+      return gate(s === 'in_progress', ['system'], a, () => oSubtasksClosed(c) && !oReviewDue(c, 'changes'), () => 'review');
     case 'reply':
-      return gate(s === 'review', ['user'], a, always, () => 'in_progress');
+      // R6-7: agent only as the lead replying to its own subtask
+      return gate(s === 'review', ['user', 'agent'], a, () => a !== 'agent' || (c.task.parent_task !== null && c.callerTaskId === c.task.parent_task), () => 'in_progress');
     case 'undo_turn':
       return gate(s === 'review', ['user'], a, always, () => 'review');
     case 'merged':
@@ -684,14 +688,14 @@ describe('enforced invariants', () => {
     expect(transitionTask(tctx('queued', 'system', { plan_first: false }), { type: 'slot_acquired' })).toMatchObject({ ok: true, to: 'in_progress' });
   });
 
-  it('invariant: agents fire only request propose/skip_clarification and task merged (as the lead, never into base)', () => {
+  it('invariant: agents fire only request propose/skip_clarification and task merged/reply (as the lead of the subtask, never into base)', () => {
     const taskOk = new Set(TASK_SAMPLES.filter((s) => s.ctx.actor === 'agent' && s.res.ok).map((s) => s.event.type));
-    expect([...taskOk]).toEqual(['merged']);
+    expect([...taskOk].sort()).toEqual(['merged', 'reply']);
     for (const { ctx, event, res } of TASK_SAMPLES) {
       if (ctx.actor !== 'agent' || !res.ok) continue;
       expect(ctx.task.parent_task).not.toBeNull();
       expect(ctx.callerTaskId).toBe(ctx.task.parent_task);
-      expect((event as { into: string }).into).not.toBe(BASE);
+      if (event.type === 'merged') expect((event as { into: string }).into).not.toBe(BASE);
     }
     // Even with into === base, an agent can never merge a top-level task.
     expect(transitionTask(tctx('review', 'agent', {}, { callerTaskId: 'TASK-001' }), { type: 'merged', into: BASE })).toMatchObject({
@@ -699,7 +703,7 @@ describe('enforced invariants', () => {
       code: 'guard_failed',
     });
     // Every listed task event is refused for agents in every sampled context.
-    const forbiddenTask = ['approve', 'start', 'slot_acquired', 'plan_ready', 'turn_finished', 'start_ai_review', 'ai_review_done', 'confirm_plan', 'revise_plan', 'reply', 'undo_turn', 'pr_merged', 'stop', 'abandon'];
+    const forbiddenTask = ['approve', 'start', 'slot_acquired', 'plan_ready', 'turn_finished', 'start_ai_review', 'ai_review_done', 'confirm_plan', 'revise_plan', 'undo_turn', 'pr_merged', 'stop', 'abandon'];
     for (const s of TASK_SAMPLES) if (s.ctx.actor === 'agent' && forbiddenTask.includes(s.event.type)) expect(s.res.ok).toBe(false);
 
     const reqOk = new Set(REQUEST_SAMPLES.filter((s) => s.ctx.actor === 'agent' && s.res.ok).map((s) => s.event.type));
@@ -942,5 +946,46 @@ describe('columns', () => {
     expect(dragEvent(tctx('awaiting_plan_confirm', 'user'), 'planned')).toEqual({ type: 'stop' });
     expect(dragEvent(tctx('review', 'user'), 'done')).toBeNull();
     expect(dragEvent(tctx('planned', 'user', {}, { requestStatus: 'proposed' }), 'in_progress')).toBeNull();
+  });
+});
+
+describe('M6/M7 machine changes (R6-6, R6-7)', () => {
+  it('invariant (R6-6): a task with open subtasks never reaches review or ai_review_changes from in_progress', () => {
+    let checked = 0;
+    for (const { ctx, event, res } of TASK_SAMPLES) {
+      if (!res.ok || ctx.task.status !== 'in_progress') continue;
+      if (res.to !== 'review' && res.to !== 'ai_review_changes') continue;
+      checked++;
+      expect(ctx.subtaskStatuses.every((s) => s === 'done' || s === 'abandoned'), `${JSON.stringify(event)} ${describeCtx(ctx)}`).toBe(true);
+    }
+    expect(checked).toBeGreaterThan(0);
+    const cfg = { review_rounds: 2, review_at: ['changes'] as ReviewStage[], lead: true };
+    for (const open of [['planned'], ['in_progress'], ['review'], ['done', 'queued']] as TaskStatus[][]) {
+      expect(transitionTask(tctx('in_progress', 'system', { lead: true }, { subtaskStatuses: open }), { type: 'turn_finished' })).toMatchObject({ ok: false, code: 'guard_failed' });
+      expect(transitionTask(tctx('in_progress', 'system', cfg, { subtaskStatuses: open }), { type: 'start_ai_review' })).toMatchObject({ ok: false, code: 'guard_failed' });
+    }
+    expect(transitionTask(tctx('in_progress', 'system', { lead: true }, { subtaskStatuses: ['done', 'abandoned'] }), { type: 'turn_finished' })).toMatchObject({ ok: true, to: 'review' });
+    expect(transitionTask(tctx('in_progress', 'system', cfg, { subtaskStatuses: ['done'] }), { type: 'start_ai_review' })).toMatchObject({ ok: true, to: 'ai_review_changes' });
+    // The plan stage is not affected (a lead plans before it has subtasks).
+    expect(transitionTask(tctx('planning', 'system', { review_rounds: 1, review_at: ['plan'] }, { subtaskStatuses: ['planned'] }), { type: 'start_ai_review' })).toMatchObject({ ok: true });
+  });
+
+  it('invariant (R6-7): an agent reply is legal only from review, only by the lead of that subtask', () => {
+    let ok = 0;
+    for (const { ctx, event, res } of TASK_SAMPLES) {
+      if (event.type !== 'reply' || ctx.actor !== 'agent' || !res.ok) continue;
+      ok++;
+      expect(ctx.task.status).toBe('review');
+      expect(ctx.task.parent_task).not.toBeNull();
+      expect(ctx.callerTaskId).toBe(ctx.task.parent_task);
+    }
+    expect(ok).toBeGreaterThan(0);
+    const sub = (caller: string | null) => tctx('review', 'agent', { parent_task: LEAD_ID }, { callerTaskId: caller });
+    expect(transitionTask(sub(LEAD_ID), { type: 'reply' })).toMatchObject({ ok: true, to: 'in_progress' });
+    expect(transitionTask(sub('TASK-999'), { type: 'reply' })).toMatchObject({ ok: false, code: 'guard_failed' });
+    expect(transitionTask(sub(null), { type: 'reply' })).toMatchObject({ ok: false, code: 'guard_failed' });
+    expect(transitionTask(tctx('review', 'agent', {}, { callerTaskId: 'TASK-001' }), { type: 'reply' })).toMatchObject({ ok: false, code: 'guard_failed' });
+    expect(transitionTask(tctx('in_progress', 'agent', { parent_task: LEAD_ID }, { callerTaskId: LEAD_ID }), { type: 'reply' })).toMatchObject({ ok: false, code: 'invalid_transition' });
+    expect(transitionTask(tctx('review', 'system', { parent_task: LEAD_ID }), { type: 'reply' })).toMatchObject({ ok: false, code: 'forbidden_actor' });
   });
 });

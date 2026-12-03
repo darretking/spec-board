@@ -8,6 +8,7 @@ import { Store } from '../db/store.js';
 import { EventBus } from '../core/bus.js';
 import { ProjectRegistry } from '../core/registry.js';
 import { Orchestrator } from '../orchestrator/orchestrator.js';
+import { Scheduler } from '../orchestrator/scheduler.js';
 import type { AgentRunner } from '../agent/types.js';
 import { WorktreeManager } from '../git/worktree.js';
 import { buildApp, VERSION } from './app.js';
@@ -115,6 +116,8 @@ export interface StartOptions {
   webRoot?: string;
   /** skip the server.json lock (tests that run several servers) */
   noLock?: boolean;
+  /** tests: do not run the schedule ticker */
+  noScheduler?: boolean;
   /** false: scratch dirs instead of git worktrees (tests) */
   worktrees?: boolean;
 }
@@ -139,10 +142,12 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   const runner = typeof opts.runner === 'function' ? opts.runner({ store, home }) : opts.runner;
   const orchestrator = new Orchestrator({ registry, store, runner, bus, home, worktrees });
   const instanceId = randomUUID();
+  // M8 (C2): schedules; the ticker starts after recovery
+  const scheduler = new Scheduler({ store, registry, orchestrator, bus });
 
   const wanted = opts.port ?? store.getSettings().port;
   let bound = wanted;
-  const app = await buildApp({ store, bus, registry, orchestrator, token, port: () => bound, webRoot: opts.webRoot, instanceId });
+  const app = await buildApp({ store, bus, registry, orchestrator, token, port: () => bound, webRoot: opts.webRoot, instanceId, scheduler });
 
   if (wanted !== 0 && !(await portFree(wanted))) {
     registry.close();
@@ -161,6 +166,8 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   orchestrator.recover();
   // review #13: intake requests filed while no server ran start clarifying (auto_clarify)
   orchestrator.autoClarifyPending();
+  // C2 / R6-4: catch-up tick now (missed slots run once), then every 30 s
+  if (!opts.noScheduler) scheduler.start();
   await app.listen({ host: '127.0.0.1', port: wanted });
   const addr = app.server.address();
   bound = typeof addr === 'object' && addr ? addr.port : wanted;
@@ -171,6 +178,7 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
       fs.writeFileSync(lockPath, JSON.stringify(info, null, 2), { flag: 'wx', mode: 0o600 });
     } catch {
       // Another instance won the race.
+      scheduler.stop();
       await orchestrator.shutdown();
       registry.close();
       await app.close();
@@ -185,6 +193,7 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   const close = async () => {
     if (closed) return;
     closed = true;
+    scheduler.stop();
     await orchestrator.shutdown();
     registry.close();
     for (const s of registry.all()) await s.committer.flush().catch(() => undefined);

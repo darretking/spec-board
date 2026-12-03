@@ -22,7 +22,11 @@ export interface FakeTurnContext {
  * A script step: an event to emit, or `call_tool`, which invokes the matching handler from
  * `opts.tools` directly and emits `tool` + `tool_result` events with its text (M5).
  */
-export type FakeStep = AgentEvent | { type: 'call_tool'; name: string; args: unknown };
+export type FakeStep =
+  | AgentEvent
+  | { type: 'call_tool'; name: string; args: unknown }
+  /** M7 tests: run code at this point of the turn (e.g. write files in the worktree) */
+  | { type: 'exec'; fn: () => void | Promise<void> };
 
 export interface FakeRunnerOptions {
   stepDelayMs?: number;
@@ -95,6 +99,10 @@ class FakeSession implements AgentSessionHandle {
       if (this.closed || this.interrupted) break;
       if (step.type === 'call_tool') {
         await this.callTool(step.name, step.args);
+        continue;
+      }
+      if (step.type === 'exec') {
+        await step.fn();
         continue;
       }
       const e = step;

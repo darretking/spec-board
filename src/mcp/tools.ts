@@ -25,7 +25,32 @@ export interface ToolDeps {
   head?: (cwd: string) => Promise<string | null>;
   /** review #4: the orchestrator's view — is this session the entity's live, non-stale handle? */
   isLive?: (projectId: string, entityId: string, sessionId: string) => boolean;
+  /** M7: git and orchestration work of the lead tools (create_subtask, merge_subtask, …) */
+  lead?: LeadOps;
 }
+
+/** M7: what the lead tools need from the orchestrator (git in the lead's worktree, queueing). */
+export interface LeadOps {
+  /** R6-8/R6-10: snapshot-commit the lead worktree ("<TASK>: checkpoint for subtasks"); HEAD after, null outside git */
+  checkpoint(caller: SessionCaller): Promise<string | null>;
+  /** R6-10: create the subtask branch at the checkpoint sha */
+  forkBranch(projectId: string, subtaskId: string, sha: string): Promise<void>;
+  /** system `start` + enqueue */
+  start(projectId: string, taskId: string): void;
+  /** R6-7: deliver a lead's message to its subtask */
+  message(projectId: string, subtaskId: string, text: string, leadId: string): Promise<string>;
+  /** R6-8: merge a finished subtask into the lead's worktree */
+  merge(caller: SessionCaller, subtaskId: string): Promise<{ text: string; isError?: boolean }>;
+  /** completion summary + branch + diff stat of a finished subtask */
+  report(projectId: string, subtaskId: string): Promise<string>;
+  /** review fix #10: the task waits in the queue and every agent slot is taken */
+  waitingForSlot(projectId: string, taskId: string): boolean;
+}
+
+/** M7: open subtasks per lead. */
+export const MAX_OPEN_SUBTASKS = 8;
+/** M6: findings per review. */
+export const MAX_FINDINGS = 50;
 
 /** R5-12: drafts per planning round. */
 export const MAX_PLANNER_TASKS = 12;
@@ -51,11 +76,16 @@ interface ToolDef {
   description: string;
   shape: z.ZodRawShape;
   audience: readonly ToolAudience[];
+  /** M7: only for implementer sessions of a lead task (subtasks never get it) */
+  leadOnly?: boolean;
   run(ctx: Ctx, args: Record<string, unknown>): Promise<Result> | Result;
 }
 
 const ALL: readonly ToolAudience[] = ['clarifier', 'planner', 'implementer', 'reviewer'];
 const ALL_AND_TERMINAL: readonly ToolAudience[] = [...ALL, 'terminal'];
+/** M6 (A1): the reviewer gets spec_index, read_spec and submit_review only. */
+const WORKERS: readonly ToolAudience[] = ['clarifier', 'planner', 'implementer'];
+const WORKERS_AND_TERMINAL: readonly ToolAudience[] = [...WORKERS, 'terminal'];
 
 // ------------------------------------------------------------------ helpers
 
@@ -67,7 +97,7 @@ function session(ctx: Ctx): SessionCaller {
 /** R5-2: the calling session must be the entity's current session. */
 function assertCurrent(ctx: Ctx): SessionCaller {
   const c = session(ctx);
-  const latest = ctx.deps.store.latestSessionFor(c.projectId, c.entityId);
+  const latest = ctx.deps.store.latestSessionFor(c.projectId, c.entityId, { role: c.role }); // R6-1: role-filtered
   if (!latest || latest.id !== c.sessionId) throw new ToolError(`This session is no longer the current session of ${c.entityId}; end your turn.`);
   // review #4: a stopped/ended session cannot act any more (it is no longer running)
   if (latest.status !== 'running' && latest.status !== 'starting') throw new ToolError(`This session was ${latest.status === 'interrupted' ? 'stopped' : latest.status}; end your turn.`);
@@ -130,7 +160,7 @@ export function specIndexText(svc: ProjectService, ownRequest: string | null = n
 
 function taskLine(t: TaskDoc): string {
   const f = t.frontmatter;
-  return `${f.id} [${f.status}] (${f.parent}) ${f.title}`;
+  return `${f.id} [${f.status}] (${f.parent}${f.parent_task ? ` · subtask of ${f.parent_task}` : ''}${f.lead ? ' · lead' : ''}) ${f.title}`;
 }
 
 function clip(s: string, n: number): string {
@@ -171,7 +201,7 @@ const TOOLS: ToolDef[] = [
     name: 'report_status',
     description: 'Post a short live status line (≤ 140 characters) on your card.',
     shape: { text: z.string().min(1) },
-    audience: ALL,
+    audience: WORKERS,
     run: (ctx, a) => {
       const c = assertCurrent(ctx);
       ctx.svc.setStatusLine(c.entityId, String(a.text));
@@ -188,7 +218,7 @@ const TOOLS: ToolDef[] = [
         .min(1)
         .max(MAX_QUESTIONS),
     },
-    audience: ALL,
+    audience: WORKERS,
     run: (ctx, a) => {
       const c = assertCurrent(ctx);
       const { store, svc } = { store: ctx.deps.store, svc: ctx.svc };
@@ -434,7 +464,7 @@ const TOOLS: ToolDef[] = [
     description:
       'File follow-up work outside your scope. Without parent: a new request. With parent (an active request, or a task of one): a task that always plans first. At most 5 per session.',
     shape: { title: z.string().min(1), description: z.string(), parent: z.string().optional() },
-    audience: ALL_AND_TERMINAL,
+    audience: WORKERS_AND_TERMINAL,
     run: (ctx, a) => {
       const c = ctx.caller;
       const { store, svc } = { store: ctx.deps.store, svc: ctx.svc };
@@ -473,7 +503,7 @@ const TOOLS: ToolDef[] = [
     name: 'list_todos',
     description: 'List the board: requests and tasks (optionally filtered by status and/or request id).',
     shape: { filter: z.object({ status: z.string().optional(), request: z.string().optional() }).optional() },
-    audience: ALL_AND_TERMINAL,
+    audience: WORKERS_AND_TERMINAL,
     run: (ctx, a) => {
       const f = (a.filter ?? {}) as { status?: string; request?: string };
       const reqs = ctx.svc.repo.listRequests().filter((r) => (!f.request || r.frontmatter.id === f.request) && (!f.status || r.frontmatter.status === f.status));
@@ -491,7 +521,7 @@ const TOOLS: ToolDef[] = [
     name: 'get_todo',
     description: 'Read one request or task (status, sections).',
     shape: { id: z.string().min(1) },
-    audience: ALL_AND_TERMINAL,
+    audience: WORKERS_AND_TERMINAL,
     run: (ctx, a) => {
       const id = String(a.id).trim();
       if (/^REQ-\d+$/.test(id)) {
@@ -515,7 +545,164 @@ const TOOLS: ToolDef[] = [
       throw new ToolError(`"${id}" is not a REQ- or TASK- id.`);
     },
   },
+  // ---------------------------------------------------------------- M6: reviewer
+  {
+    name: 'submit_review',
+    description:
+      'Submit your review verdict for this round: "approve" or "changes_requested", a short summary, and concrete findings (severity high/medium/low, optional file and line, text). Call it exactly once, then end your turn.',
+    shape: {
+      verdict: z.enum(['approve', 'changes_requested']),
+      summary: z.string().min(1),
+      findings: z
+        .array(z.object({ severity: z.enum(['high', 'medium', 'low']), file: z.string().optional(), line: z.number().int().min(1).optional(), text: z.string().min(1) }))
+        .max(MAX_FINDINGS)
+        .default([]),
+    },
+    audience: ['reviewer'],
+    run: (ctx, a) => {
+      const c = assertCurrent(ctx);
+      if (c.role !== 'reviewer' || !c.taskId) throw new ToolError('Only the AI reviewer of a task can submit a review.');
+      const t = ctx.svc.getTask(c.taskId).frontmatter;
+      const stage = t.status === 'ai_review_plan' ? 'plan' : t.status === 'ai_review_changes' ? 'changes' : null;
+      if (!stage) throw new ToolError(`${t.id} is ${t.status}; there is no AI review round to submit.`);
+      const findings = ((a.findings as { severity: 'high' | 'medium' | 'low'; file?: string; line?: number; text: string }[]) ?? []).map((f) => ({
+        severity: f.severity,
+        ...(f.file ? { file: oneLine(f.file).slice(0, 300) } : {}),
+        ...(f.line ? { line: f.line } : {}),
+        text: f.text.trim().slice(0, 2000),
+      }));
+      let r;
+      try {
+        r = ctx.deps.store.addReview({ projectId: c.projectId, taskId: t.id, stage, verdict: a.verdict as 'approve' | 'changes_requested', summary: String(a.summary).trim().slice(0, 4000), findings, sessionId: c.sessionId });
+      } catch (e) {
+        throw new ToolError(e instanceof Error ? e.message : String(e));
+      }
+      const turn = ctx.deps.store.runningTurn(c.sessionId);
+      ctx.svc.appendMessage({
+        entityId: t.id,
+        sessionId: c.sessionId,
+        turnId: turn?.id ?? null,
+        role: 'assistant',
+        kind: 'review',
+        content: { reviewId: r.review.id, stage, round: r.review.round, rounds: t.review_rounds, verdict: r.review.verdict, summary: r.review.summary, findings },
+      });
+      return `Review recorded (round ${r.review.round} of ${t.review_rounds}, ${stage} stage). End your turn now.`;
+    },
+  },
+  // ---------------------------------------------------------------- M7: lead tools
+  {
+    name: 'create_subtask',
+    description:
+      "Start a subtask: its own agent on a branch made from your branch's current state, with no plan step. Call it only when your files are in a consistent state (they are committed as a checkpoint first). At most 8 open subtasks. Returns the subtask id.",
+    shape: { title: z.string().min(1), description: z.string().min(1) },
+    audience: ['implementer'],
+    leadOnly: true,
+    run: async (ctx, a) => {
+      const c = assertCurrent(ctx);
+      const lead = leadTask(ctx, c);
+      if (lead.status !== 'in_progress') throw new ToolError(`${lead.id} is ${lead.status}; subtasks can be created only while implementing.`);
+      const open = ctx.svc.repo.listTasks().filter((t) => t.frontmatter.parent_task === lead.id && !['done', 'abandoned'].includes(t.frontmatter.status));
+      if (open.length >= MAX_OPEN_SUBTASKS) throw new ToolError(`${lead.id} already has ${open.length} open subtasks (the limit is ${MAX_OPEN_SUBTASKS}). Wait for some to finish and merge them first.`);
+      const ops = leadOps(ctx);
+      // async part first (git checkpoint), then synchronous board writes
+      const sha = await ops.checkpoint(c);
+      // review fix #5: the lead may have been stopped or moved on during the checkpoint
+      assertCurrent(ctx);
+      const now = ctx.svc.getTask(lead.id).frontmatter.status;
+      if (now !== 'in_progress') throw new ToolError(`${lead.id} is ${now} now; no subtask was created.`);
+      const doc = ctx.svc.createTask('agent', {
+        request: lead.parent,
+        title: String(a.title),
+        description: String(a.description),
+        createdVia: 'subtask',
+        parent_task: lead.id,
+        plan_first: false,
+        lead: false,
+        review_rounds: 0,
+        review_at: ['changes'],
+      });
+      const sid = doc.frontmatter.id;
+      const turn = ctx.deps.store.runningTurn(c.sessionId);
+      ctx.deps.store.addSubtaskMerge({ projectId: c.projectId, leadTask: lead.id, subtask: sid, kind: 'checkpoint', mergeSha: sha, turnId: turn?.id ?? null });
+      if (sha) {
+        await ops.forkBranch(c.projectId, sid, sha);
+        ctx.deps.store.setForkSha(c.projectId, sid, sha);
+      }
+      ops.start(c.projectId, sid);
+      // review fix #10: no free slot → the subtask cannot start until this turn ends
+      const slot = ops.waitingForSlot(c.projectId, sid) ? ` End your turn now — ${sid} cannot start until you do (no free agent slot).` : '';
+      return `Created and started ${sid}: ${doc.frontmatter.title}${sha ? ` (branch from ${sha.slice(0, 10)})` : ''}. Use wait_todo(${sid}) and end your turn; you will be resumed when it finishes.${slot}`;
+    },
+  },
+  {
+    name: 'wait_todo',
+    description: 'Wait for one of your subtasks. If it is finished you get its summary, branch and diff stat now; otherwise end your turn and you will be resumed when it finishes.',
+    shape: { id: z.string().min(1) },
+    audience: ['implementer'],
+    leadOnly: true,
+    run: async (ctx, a) => {
+      const c = assertCurrent(ctx);
+      const lead = leadTask(ctx, c);
+      const sub = ownSubtask(ctx, lead.id, String(a.id).trim());
+      const st = sub.frontmatter.status;
+      if (st === 'review' || st === 'done' || st === 'abandoned') return leadOps(ctx).report(c.projectId, sub.frontmatter.id);
+      ctx.deps.store.addWait(c.projectId, lead.id, sub.frontmatter.id);
+      if (leadOps(ctx).waitingForSlot(c.projectId, sub.frontmatter.id)) return `Waiting. End your turn now — ${sub.frontmatter.id} cannot start until you do (no free agent slot). You will be resumed when it finishes.`;
+      return `Waiting. End your turn; you will be resumed when ${sub.frontmatter.id} finishes.`;
+    },
+  },
+  {
+    name: 'message_todo',
+    description: 'Send a message to one of your subtasks (a running one gets it now; a finished one in review starts another turn with it).',
+    shape: { id: z.string().min(1), text: z.string().min(1) },
+    audience: ['implementer'],
+    leadOnly: true,
+    run: async (ctx, a) => {
+      const c = assertCurrent(ctx);
+      const lead = leadTask(ctx, c);
+      const sub = ownSubtask(ctx, lead.id, String(a.id).trim());
+      const st = sub.frontmatter.status;
+      if (st === 'done' || st === 'abandoned') throw new ToolError(`${sub.frontmatter.id} is ${st}; it can't take messages.`);
+      return leadOps(ctx).message(c.projectId, sub.frontmatter.id, String(a.text).trim(), lead.id);
+    },
+  },
+  {
+    name: 'merge_subtask',
+    description:
+      "Merge a finished subtask (in review) into your branch, in your worktree. On a conflict the merge stays in progress: resolve the listed files by editing them; Specboard concludes the merge when your turn ends.",
+    shape: { id: z.string().min(1) },
+    audience: ['implementer'],
+    leadOnly: true,
+    run: async (ctx, a) => {
+      const c = assertCurrent(ctx);
+      const lead = leadTask(ctx, c);
+      const sub = ownSubtask(ctx, lead.id, String(a.id).trim());
+      if (sub.frontmatter.status !== 'review') throw new ToolError(`${sub.frontmatter.id} is ${sub.frontmatter.status}; only a finished subtask (in review) can be merged.`);
+      return leadOps(ctx).merge(c, sub.frontmatter.id);
+    },
+  },
 ];
+
+/** M7: the caller's own task, which must be a lead. */
+function leadTask(ctx: Ctx, c: SessionCaller): TaskDoc['frontmatter'] {
+  if (c.role !== 'implementer' || !c.taskId) throw new ToolError('Only a lead task can use subtasks.');
+  const t = ctx.svc.getTask(c.taskId).frontmatter;
+  if (!t.lead) throw new ToolError(`${t.id} is not a lead task; only lead tasks can use subtasks.`);
+  return t;
+}
+
+/** M7 (R6-5, D-7): `id` must be a subtask of the caller's lead task. */
+function ownSubtask(ctx: Ctx, leadId: string, id: string): TaskDoc {
+  if (!/^TASK-\d+$/.test(id)) throw new ToolError(`"${id}" is not a TASK- id.`);
+  const t = ctx.svc.repo.readTask(id);
+  if (!t || t.frontmatter.parent_task !== leadId) throw new ToolError(`${id} is not a subtask of ${leadId}.`);
+  return t;
+}
+
+function leadOps(ctx: Ctx): LeadOps {
+  if (!ctx.deps.lead) throw new ToolError('Subtasks are not available in this session.');
+  return ctx.deps.lead;
+}
 
 /** The per-kind tool registry (R5-15): names available to a caller. */
 export function toolNamesFor(caller: McpCaller): string[] {
@@ -532,7 +719,16 @@ function errorText(e: unknown): string {
 /** Build the toolset for one caller (R5-7). Handlers never throw; refusals are tool errors. */
 export function createToolset(deps: ToolDeps, caller: McpCaller): SpecboardToolset {
   const names = new Set(toolNamesFor(caller));
-  return TOOLS.filter((t) => names.has(t.name)).map(
+  // M7: lead tools only for a lead task's implementer (subtasks never get create_subtask)
+  let isLead = false;
+  if (caller.kind === 'session' && caller.taskId) {
+    try {
+      isLead = deps.registry.get(caller.projectId).repo.readTask(caller.taskId)?.frontmatter.lead === true;
+    } catch {
+      isLead = false;
+    }
+  }
+  return TOOLS.filter((t) => names.has(t.name) && (!t.leadOnly || isLead)).map(
     (t): SpecboardTool => ({
       name: t.name,
       description: t.description,

@@ -75,13 +75,44 @@ const REASON_TEXT: Record<string, string> = {
 export function notify(entityId: string, title: string, reason: string, detail: string, onClick: () => void): void {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   if (document.visibilityState === 'visible' && document.hasFocus()) return;
-  const n = new Notification(`${entityId} ${REASON_TEXT[reason] ?? 'needs you'}`, {
-    body: [title, detail].filter(Boolean).join(' — '),
-    tag: `${entityId}:${reason}`,
-  });
+  const t = notificationText(entityId, title, reason, detail);
+  const n = new Notification(t.title, { body: t.body, tag: `${entityId}:${reason}` });
   n.onclick = () => {
     window.focus();
     onClick();
     n.close();
   };
+}
+
+// ------------------------------------------------------------------ M6 (A3): pure helpers (component-tested)
+
+/** The notification text for a flag: it names the card and why it needs you (brief §5). */
+export function notificationText(entityId: string, title: string, reason: string, detail: string): { title: string; body: string } {
+  return { title: `${entityId} ${REASON_TEXT[reason] ?? 'needs you'}`, body: [title, detail].filter(Boolean).join(' — ') };
+}
+
+/** `J` = next card that needs you (oldest flag first), Shift+J = next project with flags. */
+export function needsYouKeyAction(e: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'altKey'> & { target?: EventTarget | null }): 'next' | 'next_project' | null {
+  if (e.key !== 'j' && e.key !== 'J') return null;
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
+  const el = (e.target ?? null) as HTMLElement | null;
+  const tag = el?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return null;
+  return e.shiftKey ? 'next_project' : 'next';
+}
+
+/** The oldest open flag (flags come ordered by raised time; this re-sorts defensively). */
+export function oldestFlag<T extends { raisedAt: string }>(flags: readonly T[]): T | undefined {
+  return [...flags].sort((a, b) => (a.raisedAt < b.raisedAt ? -1 : a.raisedAt > b.raisedAt ? 1 : 0))[0];
+}
+
+/** Shift+J: the next project after `current` (in list order, wrapping) that has flags. */
+export function nextProjectWithFlags(projects: readonly { id: string; needsYou: number }[], current: string | null): string | null {
+  if (!projects.length) return null;
+  const i = Math.max(-1, projects.findIndex((p) => p.id === current));
+  for (let k = 1; k <= projects.length; k++) {
+    const p = projects[(i + k) % projects.length]!;
+    if (p.id !== current && p.needsYou > 0) return p.id;
+  }
+  return null;
 }

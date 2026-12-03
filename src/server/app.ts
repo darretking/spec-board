@@ -13,6 +13,9 @@ import type { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../model/types.js';
 import { ModelError } from '../model/errors.js';
 import { changelog, listProposals, proposalDetail, specFile, specTree } from '../core/spec-reads.js';
+import { Scheduler, normalizeRule } from '../orchestrator/scheduler.js';
+import { usageReport } from '../core/usage.js';
+import type { ScheduleTemplate } from '../db/store.js';
 
 export const VERSION = '0.1.0';
 
@@ -26,6 +29,8 @@ export interface AppDeps {
   port: () => number;
   webRoot?: string;
   instanceId?: string;
+  /** M8: schedules (start.ts starts its ticker; tests may pass none) */
+  scheduler?: Scheduler;
 }
 
 const USER_TASK_EVENTS = new Set(['start', 'stop', 'abandon', 'confirm_plan', 'revise_plan']);
@@ -56,6 +61,7 @@ export function defaultWebRoot(): string {
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { store, bus, registry, orchestrator, token } = deps;
+  const scheduler = deps.scheduler ?? new Scheduler({ store, registry, orchestrator, bus });
   const instanceId = deps.instanceId ?? randomUUID();
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
   const cookieName = () => `sb_${deps.port()}`;
@@ -161,6 +167,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const p = svc(req.params.pid);
     if (typeof req.body?.autoPickup === 'boolean') store.updateProject(p.id, { autoPickup: req.body.autoPickup });
     bus.emit({ type: 'projects_changed' });
+    void orchestrator.pump(); // C1: auto pickup may start work now
     return summary(p);
   });
 
@@ -170,8 +177,27 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     '/api/projects/:pid/requests',
     async (req) => {
       const p = svc(req.params.pid);
-      const b = req.body ?? {};
+      const b = (req.body ?? {}) as { text?: string; title?: string; taskDefaults?: Record<string, unknown>; repeat?: unknown };
       if (typeof b.text !== 'string') throw new ServiceError('text is required', 'invalid', 400);
+      if (b.repeat !== undefined && b.repeat !== null) {
+        // M8 (C2): "Repeat" in the New request / task dialog — a direct request whose task is
+        // created by the schedule (never clarified; R2-4: activated before its tasks exist)
+        const td = toTaskDefaults(b.taskDefaults);
+        normalizeRule(b.repeat); // validate before anything is written
+        const doc = p.createRequest('user', { text: b.text, title: b.title, taskDefaults: td });
+        const rid = doc.frontmatter.id;
+        const act = p.requestEvent('user', rid, { type: 'activate_direct', reason: 'Scheduled task' });
+        if (!act.ok) throw new ServiceError(act.reason, act.code);
+        const text = b.text.trim();
+        const title = (b.title?.trim() || text.split(/\r?\n/)[0]!.trim()).slice(0, 80);
+        const sched = scheduler.create(
+          p.id,
+          { request: rid, title, description: text, plan_first: td?.plan_first, lead: td?.lead, review_rounds: td?.review_rounds, review_at: td?.review_at },
+          b.repeat,
+          { startNow: td?.start_now === true },
+        );
+        return { ...p.snapshot().requests.find((r) => r.id === rid), schedule: scheduler.list(p.id).find((x) => x.id === sched.id) };
+      }
       const doc = p.createRequest('user', { text: b.text, title: b.title, taskDefaults: toTaskDefaults(b.taskDefaults) });
       // §3 / R5-13: clarification starts automatically for user-created requests (auto_clarify)
       orchestrator.requestCreated(p.id, doc.frontmatter.id);
@@ -234,11 +260,29 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       reviewAt?: ReviewStage[];
       dependsOn?: string[];
       startNow?: boolean;
+      /** M8 (C2): a repeat rule {kind, time, weekday?, tz?} — stores a schedule instead of a task */
+      repeat?: unknown;
     };
   }>('/api/projects/:pid/tasks', async (req) => {
     const p = svc(req.params.pid);
     const b = req.body ?? {};
     if (typeof b.request !== 'string' || typeof b.title !== 'string') throw new ServiceError('request and title are required', 'invalid', 400);
+    if (b.repeat !== undefined && b.repeat !== null) {
+      // C2: a scheduled task stores a schedule row; a task is created now only with "Start now"
+      const r = p.getRequest(b.request).frontmatter.status;
+      if (r !== 'active' && r !== 'done') throw new ServiceError(`Request ${b.request} is ${r}; activate it before scheduling tasks.`, 'request_not_active');
+      const template: ScheduleTemplate = {
+        request: b.request,
+        title: b.title,
+        description: b.description ?? '',
+        plan_first: b.planFirst,
+        lead: b.lead,
+        review_rounds: b.reviewRounds,
+        review_at: b.reviewAt,
+      };
+      const sched = scheduler.create(p.id, template, b.repeat, { startNow: b.startNow === true });
+      return { schedule: scheduler.list(p.id).find((x) => x.id === sched.id) };
+    }
     const doc = p.createTask('user', {
       request: b.request,
       title: b.title,
@@ -278,13 +322,21 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return reply.code(204).send();
   });
 
-  app.post<{ Params: PT; Body: { event?: TaskEvent } }>('/api/projects/:pid/tasks/:tid/events', async (req, reply) => {
+  app.post<{ Params: PT; Body: { event?: TaskEvent; confirmSubtasks?: unknown } }>('/api/projects/:pid/tasks/:tid/events', async (req, reply) => {
     const ev = req.body?.event;
     if (!ev || typeof ev.type !== 'string' || !USER_TASK_EVENTS.has(ev.type)) {
       return reply.code(400).send({ error: `Event "${ev?.type}" can't be sent from the UI.`, code: 'event_not_routable' });
     }
     const p = svc(req.params.pid);
     const tid = req.params.tid;
+    if (ev.type === 'abandon') {
+      // R6-11: abandoning a lead abandons its open subtasks after the user confirmed the list
+      // review fix #5: confirmSubtasks = the subtask ids the user was shown
+      const c = req.body?.confirmSubtasks;
+      if (c !== undefined && !(Array.isArray(c) && c.every((x) => typeof x === 'string'))) throw new ServiceError('confirmSubtasks must be the list of subtask ids you confirmed.', 'invalid', 400);
+      const r = await orchestrator.abandonTask(p.id, tid, { confirmSubtasks: c as string[] | undefined });
+      return { ok: true, abandoned: r.abandoned, task: p.snapshot().tasks.find((t) => t.id === tid) };
+    }
     if (ev.type === 'start') {
       // R4-9: a subtask starts from its lead's branch, so the lead needs one first.
       const t = p.getTask(tid).frontmatter;
@@ -299,7 +351,6 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         orchestrator.enqueue(p.id, tid, 'implementer', 'start');
         break;
       case 'stop':
-      case 'abandon':
         await orchestrator.stop(p.id, tid);
         p.clearNeedsYou(tid);
         break;
@@ -339,6 +390,55 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     svc(req.params.pid);
     orchestrator.restartSession(req.params.pid, req.params.tid);
     return { ok: true };
+  });
+
+  // M6 (A2): the Review tab — rounds, verdicts, findings, the round running now
+  app.get<{ Params: PT }>('/api/projects/:pid/tasks/:tid/reviews', async (req) => {
+    svc(req.params.pid).getTask(req.params.tid);
+    return orchestrator.reviewState(req.params.pid, req.params.tid);
+  });
+
+  // M8 (C2, R6-13): schedules
+  app.get<{ Params: P }>('/api/projects/:pid/schedules', async (req) => {
+    svc(req.params.pid);
+    return { schedules: scheduler.list(req.params.pid) };
+  });
+  app.patch<{ Params: { pid: string; sid: string }; Body: { enabled?: unknown; tz?: unknown } }>('/api/projects/:pid/schedules/:sid', async (req) => {
+    svc(req.params.pid);
+    const id = Number(req.params.sid);
+    const own = store.getSchedule(id);
+    if (!own || own.projectId !== req.params.pid) throw new ServiceError(`Schedule ${req.params.sid} not found.`, 'not_found', 404);
+    const b = req.body ?? {};
+    if (b.enabled !== undefined && typeof b.enabled !== 'boolean') throw new ServiceError('enabled must be a boolean', 'invalid', 400);
+    if (b.tz !== undefined && typeof b.tz !== 'string') throw new ServiceError('tz must be a time zone name', 'invalid', 400);
+    scheduler.update(id, { enabled: b.enabled as boolean | undefined, tz: b.tz as string | undefined });
+    return scheduler.list(req.params.pid).find((x) => x.id === id);
+  });
+  app.delete<{ Params: { pid: string; sid: string } }>('/api/projects/:pid/schedules/:sid', async (req, reply) => {
+    svc(req.params.pid);
+    const id = Number(req.params.sid);
+    const own = store.getSchedule(id);
+    if (!own || own.projectId !== req.params.pid) throw new ServiceError(`Schedule ${req.params.sid} not found.`, 'not_found', 404);
+    scheduler.remove(id);
+    return reply.code(204).send();
+  });
+  app.post<{ Params: { pid: string; sid: string } }>('/api/projects/:pid/schedules/:sid/run', async (req) => {
+    svc(req.params.pid);
+    const id = Number(req.params.sid);
+    const own = store.getSchedule(id);
+    if (!own || own.projectId !== req.params.pid) throw new ServiceError(`Schedule ${req.params.sid} not found.`, 'not_found', 404);
+    const run = scheduler.runNow(id);
+    return { ok: true, run };
+  });
+
+  // M8 (C3, R6-14, R6-15): usage roll-ups and plan-limit windows
+  app.get<{ Querystring: { project?: string; from?: string; to?: string } }>('/api/usage', async (req) => {
+    const q = req.query ?? {};
+    if (q.project) svc(q.project);
+    for (const k of ['from', 'to'] as const) {
+      if (q[k] !== undefined && Number.isNaN(new Date(q[k]!).getTime())) throw new ServiceError(`${k} must be a date`, 'invalid', 400);
+    }
+    return usageReport(store, registry, { projectId: q.project || undefined, from: q.from || undefined, to: q.to || undefined });
   });
 
   app.get<{ Params: { pid: string; eid: string } }>('/api/projects/:pid/entities/:eid/messages', async (req) => {

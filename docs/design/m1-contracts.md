@@ -191,10 +191,10 @@ in their own columns); done, cancelled → done.
 | ai_review_plan | ai_review_done | awaiting_plan_confirm | system | |
 | awaiting_plan_confirm | confirm_plan | in_progress | user | (caller sets `plan_confirmed_at`) |
 | awaiting_plan_confirm | revise_plan | planning | user | feedback non-empty |
-| in_progress | turn_finished | review | system | `!reviewDue('changes')` |
-| in_progress | start_ai_review | ai_review_changes | system | `reviewDue('changes')` |
+| in_progress | turn_finished | review | system | `!reviewDue('changes')`; all subtasks done/abandoned (R6-6) |
+| in_progress | start_ai_review | ai_review_changes | system | `reviewDue('changes')`; all subtasks done/abandoned (R6-6) |
 | ai_review_changes | ai_review_done | review | system | |
-| review | reply | in_progress | user | |
+| review | reply | in_progress | user, agent | agent only if `task.parent_task !== null && callerTaskId === task.parent_task` (R6-7: the lead replying to its subtask) |
 | review | undo_turn | review | user | |
 | review | merged | done | user, agent | `into === mergeTarget`; all subtasks done/abandoned; agent only if `task.parent_task !== null && callerTaskId === task.parent_task` |
 | any open (planned … review) | pr_merged | done | system | `into === mergeTarget`; all subtasks done/abandoned |
@@ -228,10 +228,11 @@ pending proposals (R2-7). A drift proposal
 - A task with `needsPlanTurn` can never reach `in_progress` without `confirm_plan`; exhaustive
   reachability over all events and actors proves it (including through AI review).
 - Agents can never fire: approve, start, slot_acquired, plan_ready, turn_finished,
-  start_ai_review, ai_review_done, confirm_plan, revise_plan, reply, undo_turn, pr_merged, stop,
+  start_ai_review, ai_review_done, confirm_plan, revise_plan, undo_turn, pr_merged, stop,
   abandon; request clarified, activate_direct, accept_proposal, reject_proposal, tasks_changed,
   cancel, start_clarifying; any proposal event. Agents may fire `merged` only as the lead merging
-  its own subtask, never into the base branch.
+  its own subtask, never into the base branch, and `reply` only as the lead of that subtask (R6-7).
+- R6-6: a task with open subtasks never reaches review (or ai_review_changes) from in_progress.
 - No task leaves `draft` except via system `approve`; `start`/`slot_acquired` require an active
   request.
 - Error results carry a human-readable `reason` and a `code`.

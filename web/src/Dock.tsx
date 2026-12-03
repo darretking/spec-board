@@ -3,6 +3,7 @@ import { api, ApiError, type BoardSnapshot, type MessageView, type QuestionView,
 import { Markdown } from './Markdown';
 import { allowedTaskEvents } from '../../src/state/machine';
 import { taskContextFor } from './Board';
+import { ReviewTab } from './Review';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -155,7 +156,19 @@ export function TaskDetail({
             class="btn danger"
             disabled={busy}
             onClick={() => {
-              if (confirm(`Abandon ${task.id}? Its session stops and the task moves to Done as abandoned.`)) void ev('abandon', {}, `${task.id} abandoned`);
+              if (!confirm(`Abandon ${task.id}? Its session stops and the task moves to Done as abandoned.`)) return;
+              void run(async () => {
+                try {
+                  await api.abandonTask(pid, task.id);
+                } catch (e) {
+                  // R6-11: a lead with open subtasks — confirm the list, then abandon them all
+                  if (!(e instanceof ApiError) || e.code !== 'has_open_subtasks') throw e;
+                  const list = (e.data?.subtasks as { id: string; title: string }[] | undefined) ?? [];
+                  const subs = list.map((x) => `${x.id} ${x.title}`).join('\n');
+                  if (!confirm(`${task.id} has open subtasks. Abandoning it also abandons:\n${subs}`)) return;
+                  await api.abandonTask(pid, task.id, list.map((x) => x.id));
+                }
+              }, `${task.id} abandoned`);
             }}
           >
             Abandon
@@ -232,7 +245,7 @@ export function TaskDetail({
       )}
 
       {tab === 'changes' && <div class="placeholder">The Changes tab (diff with per-change Revert) arrives in milestone 9.</div>}
-      {tab === 'review' && <div class="placeholder">AI review rounds arrive in milestone 6.</div>}
+      {tab === 'review' && <ReviewTab pid={pid} taskId={task.id} statusLine={task.statusLine} refreshKey={`${task.updated}:${task.status}:${reconnect}:${liveForTask.length}`} />}
       {tab === 'usage' && <UsageTable turns={turns} />}
 
       <dl class="kv">
@@ -550,6 +563,15 @@ function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: bool
       </div>
     );
   if (m.kind === 'status') return <div class={`msg status${c.warning ? ' warn' : ''}${dim}`}>{c.text}</div>;
+  if (m.kind === 'review') {
+    const r = m.content as { stage?: string; round?: number; rounds?: number; verdict?: string; summary?: string };
+    return (
+      <div class={`msg status${dim}`}>
+        AI review ({r.stage}) round {r.round}/{r.rounds}:{' '}
+        <span class={`chip ${r.verdict === 'approve' ? 'chip-approve' : 'chip-changes'}`}>{r.verdict === 'approve' ? 'Approved' : 'Changes requested'}</span> {r.summary}
+      </div>
+    );
+  }
   if (m.kind === 'question') {
     const q = m.content as { round?: number; questions?: { id: number; text: string; options: string[] | null }[] };
     return (
@@ -608,7 +630,7 @@ function UsageTable({ turns }: { turns: TurnRow[] }) {
         <dt>Cost (est.)</dt>
         <dd>${tot.c.toFixed(3)}</dd>
       </dl>
-      <span class="hint">Usage roll-ups per request and project arrive in milestone 8.</span>
+      <span class="hint">Cost is the SDK's estimate. Per-request and per-project roll-ups are in the Usage view.</span>
     </div>
   );
 }
@@ -813,6 +835,7 @@ export function RequestDetail({
 
       {tab === 'overview' && (
         <>
+          <RequestUsageLine pid={pid} requestId={request.id} refreshKey={`${request.updated}:${reconnect}`} />
           {request.status === 'proposed' && proposal && (
             <div class="section">
               <h3>Proposal {proposal.id}</h3>
@@ -976,4 +999,24 @@ function AddTaskForm({
       </div>
     </form>
   );
+}
+
+/** M8 (C3): the request detail's usage line (tokens and est. cost of every session of the request). */
+export function RequestUsageLine({ pid, requestId, refreshKey }: { pid: string; requestId: string; refreshKey: string }) {
+  const [line, setLine] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .usage({ project: pid })
+      .then((u) => {
+        if (!live) return;
+        const r = u.byRequest.find((x) => x.requestId === requestId);
+        setLine(r ? `Usage: ${(r.inputTokens + r.outputTokens).toLocaleString()} tokens · $${r.costUsd.toFixed(2)} est. · ${r.turns} turn${r.turns === 1 ? '' : 's'}` : 'Usage: no turns yet');
+      })
+      .catch(() => live && setLine(null));
+    return () => {
+      live = false;
+    };
+  }, [pid, requestId, refreshKey]);
+  return line ? <p class="hint usage-line">{line}</p> : null;
 }
