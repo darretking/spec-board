@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Options, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { ClaudeAgentRunner, LOGIN_HINT, PLAN_DENY_MESSAGE, sessionEnv, type QueryLike } from '../src/agent/claude.js';
+import { ClaudeAgentRunner, LOGIN_HINT, PLAN_DENY_MESSAGE, sessionEnv, sessionModel, type QueryLike } from '../src/agent/claude.js';
 import { EventChannel, messageUuid, type AgentEvent, type StartSessionOptions } from '../src/agent/types.js';
 import { cleanupDirs, tmpDir, waitFor } from './helpers.js';
 
@@ -170,7 +170,19 @@ describe('ClaudeAgentRunner options', () => {
     });
     const o = (await q()).options;
     expect(o.mcpServers?.specboard).toMatchObject({ type: 'sdk', name: 'specboard' });
-    expect(o.allowedTools).toEqual(['mcp__specboard__*']);
+    // M12 extra: no bare allowedTools entry (it shadowed canUseTool and made the SDK warn
+    // CLAUDE_SDK_CAN_USE_TOOL_SHADOWED); canUseTool allows the Specboard tools instead
+    expect(o.allowedTools ?? []).not.toContain('mcp__specboard__*');
+    const r = await o.canUseTool!('mcp__specboard__report_status', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 't1' } as never);
+    expect(r).toMatchObject({ behavior: 'allow' });
+  });
+
+  it('M12 §0: a request plan review uses model_plan_reviewer → model_reviewer → model', () => {
+    expect(sessionModel({ model: 'sonnet', model_reviewer: 'opus', model_plan_reviewer: 'haiku' }, { role: 'reviewer', planReview: true })).toBe('haiku');
+    expect(sessionModel({ model: 'sonnet', model_reviewer: 'opus' }, { role: 'reviewer', planReview: true })).toBe('opus');
+    expect(sessionModel({ model: 'sonnet' }, { role: 'reviewer', planReview: true })).toBe('sonnet');
+    expect(sessionModel({ model: 'sonnet', model_plan_reviewer: 'haiku', model_planner: 'opus' }, { role: 'planner' })).toBe('opus');
+    expect(sessionModel({ model: 'sonnet', model_plan_reviewer: 'haiku' }, { role: 'reviewer' })).toBe('sonnet');
   });
 
   it('env strips SPECBOARD_* and inherited Claude Code session variables, keeps auth/provider ones, disables background tasks (review #6, #7)', () => {

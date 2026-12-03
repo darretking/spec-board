@@ -14,6 +14,20 @@ import { initProject } from '../src/init/init.js';
 import { WorktreeManager } from '../src/git/worktree.js';
 import { baseMarker } from '../src/core/spec-files.js';
 import type { SeqEvent } from '../src/server/events.js';
+import { parseConfig, serializeConfig } from '../src/model/config.js';
+
+/**
+ * M12: plan review is on by default (R12-9). Tests written before M12 exercise the older flows, so
+ * test projects default to plan_review {rounds: 0, tasks: false}; M12 tests pass `planReview`.
+ */
+export type PlanReviewOpt = boolean | { rounds?: number; tasks?: boolean };
+export function setPlanReview(root: string, pr: PlanReviewOpt): void {
+  const file = path.join(root, 'board', 'config.yml');
+  const cfg = parseConfig(fs.readFileSync(file, 'utf8'), file);
+  if (pr === true) return; // init defaults (rounds 2, tasks on)
+  const v = pr === false ? { rounds: 0, tasks: false } : { rounds: pr.rounds ?? cfg.plan_review.rounds, tasks: pr.tasks ?? cfg.plan_review.tasks };
+  fs.writeFileSync(file, serializeConfig({ ...cfg, plan_review: v }));
+}
 
 const dirs: string[] = [];
 
@@ -45,7 +59,7 @@ export function gitIn(root: string, ...args: string[]): string {
 }
 
 /** A git repo on `main` with one commit (README.md). Optionally Specboard-initialised and committed. */
-export function makeGitRepo(opts: { init?: boolean; name?: string } = {}): string {
+export function makeGitRepo(opts: { init?: boolean; name?: string; planReview?: PlanReviewOpt } = {}): string {
   const root = tmpDir('sb-repo-');
   gitIn(root, 'init', '-q', '-b', 'main');
   gitIn(root, 'config', 'user.name', 'Specboard Test');
@@ -57,6 +71,7 @@ export function makeGitRepo(opts: { init?: boolean; name?: string } = {}): strin
   gitIn(root, 'commit', '-q', '-m', 'initial');
   if (opts.init) {
     initProject(root, { name: opts.name ?? 'Test Project', baseBranch: 'main' });
+    setPlanReview(root, opts.planReview ?? false);
     gitIn(root, 'add', '-A');
     gitIn(root, 'commit', '-q', '-m', 'specboard init');
   }
@@ -64,9 +79,10 @@ export function makeGitRepo(opts: { init?: boolean; name?: string } = {}): strin
 }
 
 /** A Specboard-initialised folder that is not a git repo. */
-export function makePlainProject(name = 'Plain Project'): string {
+export function makePlainProject(name = 'Plain Project', planReview: PlanReviewOpt = false): string {
   const root = tmpDir('sb-plain-');
   initProject(root, { name, baseBranch: 'main' });
+  setPlanReview(root, planReview);
   return root;
 }
 

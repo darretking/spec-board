@@ -1,6 +1,9 @@
 // ProjectService: the single writer of board/ and spec/ for one project (architecture.md, D-28).
 // Every mutator is synchronous from read to write and goes through the state machine.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import YAML from 'yaml';
+import { parseConfig } from '../model/config.js';
 import path from 'node:path';
 import { BoardRepo, writeTextFile } from '../model/repo.js';
 import { ModelError } from '../model/errors.js';
@@ -59,7 +62,7 @@ import type {
 import { REQUEST_SECTIONS } from '../model/types.js';
 import { requestColumn, taskColumn, transitionProposal, transitionRequest, transitionTask, OPEN_TASK_STATUSES } from '../state/machine.js';
 import { git, type RepoState } from '../git/git.js';
-import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole, QuestionRow } from '../db/store.js';
+import type { Store, NeedsYouReason, MessageView, MessageKind, MessageRole, QuestionRow, ReviewRow } from '../db/store.js';
 import { listSpecPaths } from './spec-files.js';
 import type { EventBus } from './bus.js';
 import { BoardCommitter } from './committer.js';
@@ -217,6 +220,11 @@ export type RequestView = RequestDoc['frontmatter'] & {
   session: { role: string; round: number; status: string } | null;
   /** M5: the request's planning round (bumped on reject, R5-4) */
   round: number;
+  /**
+   * M12 (R12-11): the plan review state of the planning round — `reviewing` (review n of N,
+   * live or queued), `revising` (the planner revises after changes were requested); null otherwise.
+   */
+  planState: { state: 'reviewing' | 'revising'; review: number; rounds: number; revision: number } | null;
 };
 
 /** M5 (R5-5): an open ask_user question as the UI shows it. */
@@ -245,6 +253,26 @@ export interface BaseBehindEntry {
   /** the PR's merge commit (prs.merged_sha) */
   sha: string;
   base: string;
+}
+
+/** M12 (R12-11): what the proposal dock shows about the plan review of a planning proposal. */
+export interface ProposalPlanReview {
+  /** the configured maximum reviews per planning round */
+  rounds: number;
+  /** reviews attached at propose time, oldest first */
+  reviews: ReviewRow[];
+  /** the last review requested changes (rounds used up, or the user proposed the last plan) */
+  openFindings: boolean;
+  /** the user skipped the plan review */
+  skipped: boolean;
+  /** draft tasks changed (PATCH) after the last review */
+  editedAfterReview: string[];
+  /** review #8: the plan differs from what the last reviewer was given (that review's round), else null */
+  planChangedAfterReview: number | null;
+  /** current draft tasks (finding targets link to them; deleted/renamed ones fall back to text) */
+  drafts: { id: string; title: string }[];
+  /** messages the user sent during the review (held; delivered to the clarifier if the plan is rejected) */
+  heldMessages: string[];
 }
 
 /** Card note of a task auto pickup skips until the user pulls (base_behind). */
@@ -334,6 +362,8 @@ export class ProjectService {
   private inBase = new Set<string>();
   /** PR merge commit → the base tip it was found missing from (re-checked when the base moves) */
   private missingAt = new Map<string, string>();
+  /** M12 review #6: what setPlanReviewConfig last wrote to board/config.yml (its own pending change) */
+  private lastConfigWrite: string | null = null;
   /** the last base-behind set computed (the HEAD watch re-pumps and refetches when it changes) */
   private lastBehindKey = '';
 
@@ -496,6 +526,7 @@ export class ProjectService {
         if (git.isAncestorSync(this.root, sha, tip)) {
           this.inBase.add(sha);
           this.missingAt.delete(sha);
+          this.refreshMergedLine(r.taskId, r.number);
           continue;
         }
         this.missingAt.set(sha, tip);
@@ -503,6 +534,16 @@ export class ProjectService {
       out.push({ taskId: r.taskId, prNumber: r.number, sha, base });
     }
     return out;
+  }
+
+  /**
+   * M12 extra: the PR merge is in the local base now (pulled) — the card's "your <base> is behind
+   * origin; pull to update" note is stale: it becomes "Merged on GitHub (PR #n)".
+   */
+  private refreshMergedLine(taskId: string, prNumber: number): void {
+    const head = `Merged on GitHub (PR #${prNumber})`;
+    const cur = this.store.statusLines(this.id).get(taskId);
+    if (cur && cur !== head && cur.startsWith(`${head} — `)) this.setStatusLine(taskId, head);
   }
 
   /** The dependencies of a task that were merged on GitHub but are not in the local base yet. */
@@ -557,6 +598,7 @@ export class ProjectService {
         queuePosition: this.hooks.queuePosition(this.id, rid),
         session: sess ? { role: sess.role, round: sess.round, status: sess.status } : null,
         round: this.store.requestRound(this.id, rid).round,
+        planState: this.planStateView(r.frontmatter),
       };
     });
     const summary = this.summary();
@@ -581,6 +623,62 @@ export class ProjectService {
       agents: { running: this.hooks.runningCount(), max: this.hooks.maxAgents() },
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  /** M12 (R12-11): the derived plan review state of a request (card, chips, filters). */
+  planStateView(f: RequestDoc['frontmatter']): RequestView['planState'] {
+    const being = f.status === 'clarifying' || (f.status === 'intake' && f.clarification_skipped === true);
+    if (!being) return null;
+    const rr = this.store.requestRound(this.id, f.id);
+    if (rr.planState !== 'reviewing' && rr.planState !== 'revising') return null;
+    const used = this.store.planReviewsUsed(this.id, f.id, rr.round, rr.planEpoch);
+    const rounds = this.config().plan_review.rounds;
+    return { state: rr.planState, review: rr.planState === 'reviewing' ? used + 1 : used, rounds, revision: rr.revision };
+  }
+
+  /**
+   * M12 (R12-9, R11 Settings): change the project's plan review settings in board/config.yml
+   * (a board write: committed like any other board change).
+   */
+  async setPlanReviewConfig(patch: { rounds?: unknown; tasks?: unknown }): Promise<{ config: ProjectConfig; changed: boolean }> {
+    this.assertWritable();
+    const cur = this.config().plan_review;
+    const next = { ...cur };
+    if (patch.rounds !== undefined) {
+      const r = patch.rounds;
+      if (typeof r !== 'number' || !Number.isInteger(r) || r < 0 || r > 3) throw new ServiceError('plan_review.rounds must be an integer from 0 to 3.', 'invalid', 400);
+      next.rounds = r;
+    }
+    if (patch.tasks !== undefined) {
+      if (typeof patch.tasks !== 'boolean') throw new ServiceError('plan_review.tasks must be true or false.', 'invalid', 400);
+      next.tasks = patch.tasks;
+    }
+    // review #6: nothing to change → no write
+    if (next.rounds === cur.rounds && next.tasks === cur.tasks) return { config: this.config(), changed: false };
+    // review #6: never mix this edit into the user's own uncommitted config.yml changes
+    // (a pending board commit of our own previous write is not the user's change)
+    if (this.gitDir) {
+      const st = await git.read(this.root, ['status', '--porcelain', '--', 'board/config.yml']);
+      // a committed config.yml changed by hand (an untracked or just-added one is Specboard's own init)
+      if (st.code === 0 && /^.M|^M/m.test(st.stdout) && readOrNull(this.repo.paths.config) !== this.lastConfigWrite) {
+        throw new ServiceError('board/config.yml has uncommitted changes; commit or discard them first.', 'config_dirty', 409);
+      }
+    }
+    this.assertWritable();
+    // review #6: edit only the plan_review node (comments, key order and unknown keys survive)
+    const file = this.repo.paths.config;
+    const raw = fs.readFileSync(file, 'utf8');
+    const doc = YAML.parseDocument(raw);
+    doc.setIn(['plan_review', 'rounds'], next.rounds);
+    doc.setIn(['plan_review', 'tasks'], next.tasks);
+    let text = doc.toString({ lineWidth: 0, flowCollectionPadding: false });
+    if (raw.includes('\r\n')) text = text.replace(/\r?\n/g, '\r\n');
+    parseConfig(text, file); // still valid
+    writeTextFile(file, text);
+    this.lastConfigWrite = readOrNull(file);
+    this.reloadConfig();
+    this.changed([], 'plan review settings');
+    return { config: this.config(), changed: true };
   }
 
   getTask(id: EntityId): TaskDoc {
@@ -710,7 +808,9 @@ export class ProjectService {
           ? 'Clarification is already complete; the planner takes over.'
           : this.plannerBusy(requestId)
             ? 'A planner is already working on this request.'
-            : null;
+            : this.store.requestRound(this.id, requestId).planState !== 'planning'
+              ? 'The plan is already written and under independent review.'
+              : null;
       if (why) return { ok: false, from: res.from, code: 'guard_failed', reason: why };
     }
     // R2-7 / D-8: a cancel cascade is evaluated in full before anything is written.
@@ -805,6 +905,8 @@ export class ProjectService {
     // R5-11: these end the clarifier's questions; R5-12: and any staged planning proposal.
     if (['cancel', 'activate_direct', 'skip_clarification', 'reject_proposal'].includes(event.type)) this.closeQuestions(requestId);
     if (['cancel', 'activate_direct', 'reject_proposal'].includes(event.type)) this.store.deletePlanningDrafts(this.id, requestId);
+    // M12 (R12-7): cancel / activate_direct end any plan review (a queued reviewer re-checks state)
+    if (event.type === 'cancel' || event.type === 'activate_direct') this.store.setPlanState(this.id, requestId, { planState: 'planning', revision: 0, finishedRevision: null });
     // R5-4: a rejected plan starts a new round (the clarifier restarts fresh, the planner too).
     if (event.type === 'reject_proposal') this.store.bumpRequestRound(this.id, requestId);
     this.changed(touched, `${requestId} ${event.type.replace(/_/g, ' ')}`);
@@ -895,6 +997,9 @@ export class ProjectService {
     const doc = this.getRequest(requestId);
     this.store.deletePlanningDrafts(this.id, requestId);
     this.store.setFinishedRound(this.id, requestId, null);
+    // M12 (R12-1): a fresh planner starts the round's plan_state machine over
+    // M12 review #2: a new plan epoch — earlier reviews no longer count or attach
+    this.store.setPlanState(this.id, requestId, { planState: 'planning', revision: 0, finishedRevision: null, baseCommit: null, bumpEpoch: true });
     const removed = this.deleteDraftTasks(doc, 'planner');
     if (removed.length) {
       doc.frontmatter.updated = new Date().toISOString();
@@ -968,6 +1073,14 @@ export class ProjectService {
       defaults: this.config().defaults,
     });
     if (rs === 'intake' || rs === 'clarifying' || rs === 'proposed') doc.frontmatter.status = 'draft';
+    // M12 (R12-9): task plans are reviewed by another agent when plan_review.tasks is on (plan stage
+    // only; the changes review stays as configured)
+    if (this.config().plan_review.tasks && doc.frontmatter.plan_first) {
+      // review #1: with AI review off (0 rounds) only the plan is reviewed — no changes review appears
+      if (doc.frontmatter.review_rounds <= 0) doc.frontmatter.review_at = ['plan'];
+      else if (!doc.frontmatter.review_at.includes('plan')) doc.frontmatter.review_at = ['plan', ...doc.frontmatter.review_at];
+      doc.frontmatter.review_rounds = Math.max(doc.frontmatter.review_rounds, 1);
+    }
     if (input.acceptance?.trim()) doc.sections = setSection(doc.sections, 'Acceptance criteria', normalizeEmbeddedMarkdown(input.acceptance, 'Acceptance criteria'));
     this.repo.writeTask(doc);
     req.frontmatter.tasks = [...req.frontmatter.tasks, id];
@@ -1174,6 +1287,57 @@ export class ProjectService {
   }
 
   // ------------------------------------------------------------------ proposals (M3)
+
+  /**
+   * M12 review #8: a hash of the plan as a reviewer sees it — acceptance criteria, plan, Spec impact,
+   * the draft tasks (no timestamps) and the proposed spec files. Equal plans hash equally whether
+   * the files come from the staged draft or from the proposal made of it.
+   */
+  planHash(rid: EntityId, files: readonly { path: string; content: string | null }[]): string {
+    const req = this.repo.readRequest(rid);
+    if (!req) return '';
+    const sec = (h: string) => (getSection(req.sections, h) ?? '').replace(/\r\n/g, '\n').trim();
+    const drafts = req.frontmatter.tasks
+      .map((t) => this.repo.readTask(t))
+      .filter((t): t is TaskDoc => t?.frontmatter.status === 'draft')
+      .map((t) => {
+        const f = t.frontmatter;
+        return [f.id, f.order, f.title, f.depends_on, f.spec_refs, getSection(t.sections, 'Description') ?? '', getSection(t.sections, 'Acceptance criteria') ?? ''];
+      });
+    const fl = [...files].map((f) => [f.path.toLowerCase(), f.content === null ? null : f.content.replace(/\r\n/g, '\n')]).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    return createHash('sha256').update(JSON.stringify([sec('Acceptance criteria'), sec('Plan'), sec('Spec impact'), drafts, fl])).digest('hex');
+  }
+
+  /** M12 (R12-6, R12-7, R12-11): the plan review attached to a planning proposal (null: drift / none). */
+  proposalPlanReview(p: ProposalDoc): ProposalPlanReview | null {
+    if (p.frontmatter.origin_task !== null) return null;
+    const pid = p.frontmatter.id;
+    const rid = p.frontmatter.request;
+    const reviews = this.store.reviewsForProposal(this.id, pid);
+    const msgs = this.store.messagesFor(this.id, rid);
+    const skipped = msgs.some((m) => (m.content as { audit?: string; proposal?: string } | null)?.audit === 'plan_review_skipped' && (m.content as { proposal?: string }).proposal === pid);
+    const held = this.store
+      .queuedMessages(this.id, rid)
+      .filter((m) => (m.content as { held?: boolean } | null)?.held === true)
+      .map((m) => String((m.content as { text?: string }).text ?? ''))
+      .filter(Boolean);
+    if (!reviews.length && !skipped && !held.length) return null;
+    const req = this.repo.readRequest(rid);
+    const drafts = (req?.frontmatter.tasks ?? []).map((t) => this.repo.readTask(t)).filter((t): t is TaskDoc => t?.frontmatter.status === 'draft');
+    const last = reviews.at(-1);
+    // edits after the last review started (its reviewer may have read the older text)
+    const after = last ? Date.parse((last.sessionId ? this.store.getSession(last.sessionId)?.createdAt : undefined) ?? last.createdAt) : NaN;
+    return {
+      rounds: this.config().plan_review.rounds,
+      reviews,
+      openFindings: !!last && last.verdict !== 'approve',
+      skipped,
+      editedAfterReview: Number.isFinite(after) ? drafts.filter((t) => Date.parse(t.frontmatter.updated) > after).map((t) => t.frontmatter.id) : [],
+      planChangedAfterReview: last?.planHash && last.planHash !== this.planHash(rid, p.files) ? last.round : null,
+      drafts: drafts.map((t) => ({ id: t.frontmatter.id, title: t.frontmatter.title })),
+      heldMessages: held,
+    };
+  }
 
   getProposal(id: EntityId): ProposalDoc {
     const p = this.repo.readProposal(id);
@@ -1538,6 +1702,8 @@ export class ProjectService {
       const res = isGit ? await git.serial(this.root, unit) : await unit();
       this.bus.emit({ type: 'board_changed', projectId: this.id, entityIds: [id, res.proposal.frontmatter.request] });
       this.clearProposalFlags(res.proposal);
+      // M12 review #11: a planning proposal was accepted (the orchestrator delivers held messages)
+      if (res.proposal.frontmatter.origin_task === null) this.hooks.onRequestEvent?.(this.id, res.proposal.frontmatter.request, { type: 'accept_proposal' }, actor);
       return { commit: res.commit };
     } finally {
       this.accepting = false;

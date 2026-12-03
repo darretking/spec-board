@@ -14,6 +14,8 @@ import { ModelError } from '../model/errors.js';
 import { normalizeSpecPath } from '../model/specpath.js';
 import { oneLine, PROPOSAL_TITLE_MAX } from '../model/proposal.js';
 import { getSection } from '../model/markdown.js';
+import { createPatch } from 'diff';
+import { PLAN_REVIEW_AREAS, type PlanReviewArea } from '../db/store.js';
 import { baseMarker, listSpecPaths, readSpecFile, SpecPathError, specTitle, toLf } from '../core/spec-files.js';
 import type { EntityId, RequestDoc, TaskDoc } from '../model/types.js';
 import type { McpCaller, SessionCaller, ToolAudience } from './types.js';
@@ -78,6 +80,8 @@ interface ToolDef {
   audience: readonly ToolAudience[];
   /** M7: only for implementer sessions of a lead task (subtasks never get it) */
   leadOnly?: boolean;
+  /** M12 (R12-5): only for sessions of this entity kind (the reviewer reviews tasks or request plans) */
+  entity?: 'task' | 'request';
   run(ctx: Ctx, args: Record<string, unknown>): Promise<Result> | Result;
 }
 
@@ -116,7 +120,9 @@ function gatePlanner(ctx: Ctx): { c: SessionCaller; req: RequestDoc } {
   }
   const rr = ctx.deps.store.requestRound(c.projectId, c.entityId);
   if (rr.round !== c.round) throw new ToolError('This planning round is over (the plan was rejected meanwhile); end your turn.');
-  if (rr.finishedRound === c.round) throw new ToolError('finish_planning already succeeded in this round; end your turn.');
+  // R12-3: gated on the revision, not the round — a changes_requested verdict reopens the tools
+  if (rr.planState === 'reviewing') throw new ToolError('Your plan is being reviewed by an independent reviewer; end your turn.');
+  if (rr.finishedRevision !== null && rr.finishedRevision === rr.revision) throw new ToolError('finish_planning already succeeded in this round; end your turn.');
   return { c, req };
 }
 
@@ -422,7 +428,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'finish_planning',
     description:
-      'Submit the plan: needs ≥ 1 draft task, a Plan and Acceptance criteria. Pass the Spec impact text (e.g. "None — <reason>" when no spec file changes). The staged proposal (or a "No spec changes" proposal) goes to the user for approval. End your turn afterwards.',
+      'Submit the plan: needs ≥ 1 draft task, a Plan and Acceptance criteria. Pass the Spec impact text (e.g. "None — <reason>" when no spec file changes). An independent reviewer checks the plan first (when plan review is on); then the staged proposal (or a "No spec changes" proposal) goes to the user for approval. End your turn afterwards.',
     shape: { spec_impact: z.string().min(1).describe('what the plan changes in the spec, or "None — <reason>"') },
     audience: ['planner'],
     run: async (ctx, a) => {
@@ -442,6 +448,21 @@ const TOOLS: ToolDef[] = [
       if (none && staged?.files.length) throw new ToolError('spec_impact says "None" but spec changes are staged. Describe the spec impact, or clear them with propose_spec_change(files: []).');
       if (!none && !staged?.files.length) throw new ToolError('No spec changes are staged. Stage them with propose_spec_change, or pass a spec_impact starting with "None — <reason>".');
       const title = staged?.title ?? clip(oneLine(`Plan: ${req.frontmatter.title}`), PROPOSAL_TITLE_MAX);
+      const rr = ctx.deps.store.requestRound(c.projectId, rid);
+      if (ctx.svc.config().plan_review.rounds > 0) {
+        // M12 (R12-1): no proposal yet — validate as createProposal would, record Spec impact and
+        // the base commit, keep the staged draft, and hand the plan to an independent reviewer.
+        if (staged?.files.length) {
+          const checked = ctx.svc.validateProposalFiles('agent', staged.files);
+          const adr = ctx.svc.adrConflicts(checked, { requestId: rid });
+          if (adr.length) throw new ToolError(adr.join(' '));
+        }
+        ctx.svc.setRequestSection(rid, 'Spec impact', impact);
+        ctx.deps.store.setPlanState(c.projectId, rid, { planState: 'reviewing', finishedRevision: rr.revision, finishedRound: c.round, baseCommit });
+        const used = ctx.deps.store.planReviewsUsed(c.projectId, rid, c.round, rr.planEpoch);
+        ctx.svc.setStatusLine(rid, `Plan + ${drafts.length} task${drafts.length === 1 ? '' : 's'} drafted — independent review next`);
+        return `Submitted: the plan (${staged?.files.length ? `${staged.files.length} spec file${staged.files.length === 1 ? '' : 's'}` : 'no spec changes'}, ${drafts.length} task${drafts.length === 1 ? '' : 's'}) goes to an independent plan reviewer (review ${used + 1} of ${ctx.svc.config().plan_review.rounds}) before the user sees it. End your turn now.`;
+      }
       const doc = ctx.svc.createProposal(
         { actor: 'agent', callerEntityId: rid },
         {
@@ -455,6 +476,7 @@ const TOOLS: ToolDef[] = [
       );
       ctx.deps.store.deletePlanningDrafts(c.projectId, rid);
       ctx.deps.store.setFinishedRound(c.projectId, rid, c.round);
+      ctx.deps.store.setPlanState(c.projectId, rid, { planState: 'proposed', finishedRevision: rr.revision });
       ctx.svc.setStatusLine(rid, `Plan + ${drafts.length} task${drafts.length === 1 ? '' : 's'} drafted`);
       return `Done: ${doc.frontmatter.id} (${doc.files.length ? `${doc.files.length} spec file${doc.files.length === 1 ? '' : 's'}` : 'no spec changes'}) and ${drafts.length} task${drafts.length === 1 ? '' : 's'} wait for the user's approval. End your turn.`;
     },
@@ -559,6 +581,7 @@ const TOOLS: ToolDef[] = [
         .default([]),
     },
     audience: ['reviewer'],
+    entity: 'task',
     run: (ctx, a) => {
       const c = assertCurrent(ctx);
       if (c.role !== 'reviewer' || !c.taskId) throw new ToolError('Only the AI reviewer of a task can submit a review.');
@@ -587,6 +610,83 @@ const TOOLS: ToolDef[] = [
         content: { reviewId: r.review.id, stage, round: r.review.round, rounds: t.review_rounds, verdict: r.review.verdict, summary: r.review.summary, findings },
       });
       return `Review recorded (round ${r.review.round} of ${t.review_rounds}, ${stage} stage). End your turn now.`;
+    },
+  },
+  // ---------------------------------------------------------------- M12: request plan reviewer (R12-5)
+  {
+    name: 'read_staged_plan',
+    description:
+      'Read the plan under review (read-only, paged): part "overview" (request, acceptance criteria, plan, Spec impact), "tasks" (every draft task in full), "proposal" (the staged spec proposal: per file the proposed content and the diff against the accepted spec), or "file" with a spec path (one proposed file in full). Long parts are split into pages; pass page to continue.',
+    shape: {
+      part: z.enum(['overview', 'tasks', 'proposal', 'file']).default('overview'),
+      path: z.string().optional().describe('part "file": the spec path, e.g. "features/auth.md"'),
+      page: z.number().int().min(1).default(1),
+    },
+    audience: ['reviewer'],
+    entity: 'request',
+    run: (ctx, a) => {
+      const c = gatePlanReviewer(ctx, { reading: true });
+      return stagedPlanPage(ctx, c, String(a.part ?? 'overview') as StagedPart, a.path as string | undefined, Number(a.page ?? 1));
+    },
+  },
+  {
+    name: 'submit_plan_review',
+    description:
+      'Submit your verdict on the plan: "approve" or "changes_requested", a short summary, and concrete findings (severity high/medium/low; area criteria/tasks/dependencies/spec/scope/risk; optional target: a draft TASK id or a spec path; text). Call it exactly once, then end your turn.',
+    shape: {
+      verdict: z.enum(['approve', 'changes_requested']),
+      summary: z.string().min(1),
+      findings: z
+        .array(
+          z.object({
+            severity: z.enum(['high', 'medium', 'low']),
+            area: z.enum(PLAN_REVIEW_AREAS),
+            target: z.string().optional(),
+            text: z.string().min(1),
+          }),
+        )
+        .max(MAX_FINDINGS)
+        .default([]),
+    },
+    audience: ['reviewer'],
+    entity: 'request',
+    run: (ctx, a) => {
+      const c = gatePlanReviewer(ctx, { reading: false });
+      const rid = c.entityId;
+      const rr = ctx.deps.store.requestRound(c.projectId, rid);
+      const findings = ((a.findings as { severity: 'high' | 'medium' | 'low'; area: PlanReviewArea; target?: string; text: string }[]) ?? []).map((f) => ({
+        severity: f.severity,
+        area: f.area,
+        ...(f.target?.trim() ? { target: oneLine(f.target).slice(0, 300) } : {}),
+        text: f.text.trim().slice(0, 2000),
+      }));
+      let r;
+      try {
+        r = ctx.deps.store.addPlanReview({
+          projectId: c.projectId,
+          requestId: rid,
+          planningRound: rr.round,
+          revision: rr.revision,
+          planEpoch: rr.planEpoch,
+          verdict: a.verdict as 'approve' | 'changes_requested',
+          summary: String(a.summary).trim().slice(0, 4000),
+          findings,
+          sessionId: c.sessionId,
+        });
+      } catch (e) {
+        throw new ToolError(e instanceof Error ? e.message : String(e));
+      }
+      const rounds = ctx.svc.config().plan_review.rounds;
+      const turn = ctx.deps.store.runningTurn(c.sessionId);
+      ctx.svc.appendMessage({
+        entityId: rid,
+        sessionId: c.sessionId,
+        turnId: turn?.id ?? null,
+        role: 'assistant',
+        kind: 'review',
+        content: { reviewId: r.review.id, stage: 'request_plan', round: r.review.round, rounds, revision: rr.revision, verdict: r.review.verdict, summary: r.review.summary, findings },
+      });
+      return `Plan review recorded (review ${r.review.round} of ${rounds}). End your turn now.`;
     },
   },
   // ---------------------------------------------------------------- M7: lead tools
@@ -683,6 +783,80 @@ const TOOLS: ToolDef[] = [
   },
 ];
 
+/** M12 (R12-5): the current reviewer session of a request whose plan is under review. */
+function gatePlanReviewer(ctx: Ctx, opts: { reading: boolean }): SessionCaller {
+  const c = assertCurrent(ctx);
+  if (c.role !== 'reviewer' || !c.entityId.startsWith('REQ-')) throw new ToolError('Only the plan reviewer of a request can do this.');
+  const f = ctx.svc.getRequest(c.entityId).frontmatter;
+  if (!(f.status === 'clarifying' || (f.status === 'intake' && f.clarification_skipped === true))) throw new ToolError(`${c.entityId} is ${f.status}; there is no plan under review.`);
+  const rr = ctx.deps.store.requestRound(c.projectId, c.entityId);
+  if (rr.round !== c.round || rr.planState !== 'reviewing') throw new ToolError('The plan is no longer under review; end your turn.');
+  if (!opts.reading && ctx.deps.store.reviewForSession(c.sessionId)) throw new ToolError('You already submitted your verdict; end your turn.');
+  return c;
+}
+
+type StagedPart = 'overview' | 'tasks' | 'proposal' | 'file';
+/** Page size of read_staged_plan (characters). */
+export const STAGED_PAGE_CHARS = 16_000;
+
+function paged(text: string, page: number, what: string): string {
+  const pages = Math.max(1, Math.ceil(text.length / STAGED_PAGE_CHARS));
+  const p = Math.min(Math.max(1, page), pages);
+  const body = text.slice((p - 1) * STAGED_PAGE_CHARS, p * STAGED_PAGE_CHARS);
+  return pages === 1 ? body : `${body}\n\n[${what}: page ${p} of ${pages}${p < pages ? `; call again with page: ${p + 1}` : ''}]`;
+}
+
+function draftTaskText(t: TaskDoc): string {
+  const f = t.frontmatter;
+  const sec = (h: string) => getSection(t.sections, h)?.trim() ?? '';
+  return [
+    `### ${f.id} (order ${f.order}): ${f.title}`,
+    `depends_on: ${f.depends_on.join(', ') || 'none'} · spec_refs: ${f.spec_refs.join(', ') || 'none'}`,
+    sec('Description') ? `Description:\n${sec('Description')}` : 'Description: (none)',
+    sec('Acceptance criteria') ? `Acceptance criteria:\n${sec('Acceptance criteria')}` : 'Acceptance criteria: (none)',
+  ].join('\n');
+}
+
+/** M12 (R12-5, R12-8): one page of the staged plan for the reviewer. */
+export function stagedPlanText(svc: ProjectService, store: Store, rid: string, part: StagedPart, specPath?: string): string {
+  const req = svc.getRequest(rid);
+  const rr = store.requestRound(svc.id, rid);
+  const staged = store.planningDraft(svc.id, rid, rr.round);
+  const sec = (h: string) => getSection(req.sections, h)?.trim() ?? '';
+  if (part === 'overview') {
+    return [
+      `# ${rid}: ${req.frontmatter.title}`,
+      `## Original request\n${sec('Original request') || '(none)'}`,
+      `## Acceptance criteria\n${sec('Acceptance criteria') || '(none)'}`,
+      `## Plan\n${sec('Plan') || '(none)'}`,
+      `## Spec impact\n${sec('Spec impact') || '(none)'}`,
+    ].join('\n\n');
+  }
+  if (part === 'tasks') {
+    const drafts = req.frontmatter.tasks.map((t) => svc.repo.readTask(t)).filter((t): t is TaskDoc => t?.frontmatter.status === 'draft');
+    return drafts.length ? drafts.map(draftTaskText).join('\n\n') : '(no draft tasks)';
+  }
+  if (!staged?.files.length) return `No spec changes are staged. The planner's Spec impact claims: ${sec('Spec impact') || '(none)'}\nCheck that claim against the plan and the spec.`;
+  if (part === 'file') {
+    if (!specPath) throw new ToolError('part "file" needs a path.');
+    const f = staged.files.find((x) => x.path.toLowerCase() === specPath.toLowerCase());
+    if (!f) throw new ToolError(`spec/${specPath} is not in the staged proposal (it has: ${staged.files.map((x) => x.path).join(', ')}).`);
+    return f.content === null ? `spec/${f.path} is deleted by the proposal.` : `# spec/${f.path} (proposed)\n\n${toLf(f.content)}`;
+  }
+  const out = [`# Staged spec proposal: ${staged.title}`, `Summary: ${staged.summary}`, staged.rationale ? `Rationale: ${staged.rationale}` : ''];
+  for (const f of staged.files) {
+    const cur = readSpecFile(svc.repo.paths.spec, f.path);
+    const kind = f.content === null ? 'deleted' : cur === null ? 'new' : 'modified';
+    const diff = createPatch(`spec/${f.path}`, cur === null ? '' : toLf(cur), f.content === null ? '' : toLf(f.content), 'accepted', 'proposed', { context: 3 });
+    out.push(`## spec/${f.path} (${kind})\n\`\`\`diff\n${diff.split('\n').slice(2).join('\n')}\n\`\`\``);
+  }
+  return out.filter(Boolean).join('\n\n');
+}
+
+function stagedPlanPage(ctx: Ctx, c: SessionCaller, part: StagedPart, specPath: string | undefined, page: number): string {
+  return paged(stagedPlanText(ctx.svc, ctx.deps.store, c.entityId, part, specPath), page, part);
+}
+
 /** M7: the caller's own task, which must be a lead. */
 function leadTask(ctx: Ctx, c: SessionCaller): TaskDoc['frontmatter'] {
   if (c.role !== 'implementer' || !c.taskId) throw new ToolError('Only a lead task can use subtasks.');
@@ -707,7 +881,8 @@ function leadOps(ctx: Ctx): LeadOps {
 /** The per-kind tool registry (R5-15): names available to a caller. */
 export function toolNamesFor(caller: McpCaller): string[] {
   const who: ToolAudience = caller.kind === 'terminal' ? 'terminal' : caller.role;
-  return TOOLS.filter((t) => t.audience.includes(who)).map((t) => t.name);
+  const kind = caller.kind === 'session' ? (caller.entityId.startsWith('REQ-') ? 'request' : 'task') : null;
+  return TOOLS.filter((t) => t.audience.includes(who) && (!t.entity || t.entity === kind)).map((t) => t.name);
 }
 
 function errorText(e: unknown): string {

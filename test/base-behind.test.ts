@@ -117,6 +117,7 @@ describe('#1 stale base after a GitHub merge', () => {
     expect(r.store.statusLines(r.pid).get(t3)).toBe(`Waiting for you to pull main (${t2} merged on GitHub)`);
     // (c) the banner data
     expect(r.svc.snapshot().baseBehind).toEqual([{ taskId: t2, prNumber: 1, sha: squash, base: 'main' }]);
+    expect(r.store.statusLines(r.pid).get(t2)).toBe('Merged on GitHub (PR #1) — your main is behind origin; pull to update.');
     // local main diverged meanwhile (board: commits); the user pulls (a merge)
     expect(gitIn(root, 'log', '-1', '--format=%s', 'main')).toMatch(/^board: /);
     gitIn(root, 'pull', '-q', '--no-rebase', '--no-edit', bare, 'main');
@@ -124,6 +125,9 @@ describe('#1 stale base after a GitHub merge', () => {
     await r.svc.onHeadChange();
     expect(r.svc.snapshot().baseBehind).toEqual([]);
     expect(r.events.slice(seen).some((e) => e.type === 'board_changed')).toBe(true);
+    // M12 extra: the merge is in the local main now — the card's "pull to update" note is refreshed
+    expect(r.store.statusLines(r.pid).get(t2)).toBe('Merged on GitHub (PR #1)');
+    expect(r.events.slice(seen).some((e) => e.type === 'status_line' && e.entityId === t2 && e.text === 'Merged on GitHub (PR #1)')).toBe(true);
     // the HEAD watch re-pumped: auto pickup starts TASK-b now, cut from the pulled main
     await waitFor(() => r.svc.getTask(t3).frontmatter.status !== 'planned', 'picked up', 20_000);
     await waitFor(() => r.svc.getTask(t3).frontmatter.branch, 'branch');

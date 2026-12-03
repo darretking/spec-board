@@ -6,11 +6,11 @@
 // answer, restart, recovery) enqueues a non-start entry that resumes the same Claude session.
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentEvent, AgentMode, AgentRole, AgentRunner, AgentSessionHandle, Usage } from '../agent/types.js';
+import type { AgentEvent, AgentMode, AgentRole, AgentRunner, AgentSessionHandle, StartSessionOptions, Usage } from '../agent/types.js';
 import { messageUuid } from '../agent/types.js';
 import type { WorktreeManager, CommitResult } from '../git/worktree.js';
 import { SetupError, branchName } from '../git/worktree.js';
-import { clarifierPrompt, plannerPrompt, reviewerPrompt, rolePrompt } from '../agent/roles.js';
+import { clarifierPrompt, plannerPrompt, planReviewerPrompt, reviewerPrompt, rolePrompt } from '../agent/roles.js';
 import { createToolset, specIndexText, type LeadOps } from '../mcp/tools.js';
 import type { SessionCaller } from '../mcp/types.js';
 import type { Store, SessionRow, QueueKind, QueueEntry, ReviewRow, NeedsYouReason } from '../db/store.js';
@@ -22,6 +22,7 @@ import type { ProjectService } from '../core/project-service.js';
 import { isDeferrable, RepoStateError, ServiceError, WAIT_PULL_PREFIX } from '../core/project-service.js';
 import type { Actor, EntityId, RequestDoc, RequestEvent, TaskDoc, TaskStatus } from '../model/types.js';
 import { getSection } from '../model/markdown.js';
+import { oneLine, PROPOSAL_TITLE_MAX } from '../model/proposal.js';
 import { entityWorkdir } from '../config/paths.js';
 import { OpLocks } from '../core/op-locks.js';
 
@@ -365,7 +366,7 @@ export class Orchestrator {
         return;
       }
       const status = entityId.startsWith('TASK-') ? svc.repo.readTask(entityId)?.frontmatter.status : undefined;
-      const retry = entityId.startsWith('REQ-') ? 'request' : status && OPEN_RUNNING.includes(status) ? 'session' : undefined;
+      const retry = entityId.startsWith('REQ-') ? this.requestRetryKind(svc, entityId) : status && OPEN_RUNNING.includes(status) ? 'session' : undefined;
       svc.appendMessage({ entityId, role: 'system', kind: 'error', content: { text: `Could not start the agent: ${msg}`, ...(retry ? { retry } : {}) } });
       if (!entityId.startsWith('OUT-')) svc.raiseNeedsYou(entityId, 'error', msg);
     } catch {
@@ -413,7 +414,8 @@ export class Orchestrator {
 
   private async launch(entry: QueueEntry): Promise<void> {
     const { projectId, entityId, kind } = entry;
-    if (entityId.startsWith('REQ-')) return this.launchRequest(entry);
+    // M12 (R12-5): a REQ `review` entry runs the independent plan reviewer
+    if (entityId.startsWith('REQ-')) return kind === 'review' || entry.role === 'reviewer' ? this.launchPlanReviewer(entry) : this.launchRequest(entry);
     if (entityId.startsWith('OUT-')) return this.launchAdopted(entry);
     if (kind === 'review') return this.launchReviewer(entry);
     const role: AgentRole = 'implementer'; // task sessions other than review rounds are implementer sessions
@@ -658,7 +660,7 @@ export class Orchestrator {
           this.release(l, 'error');
           const svc = this.o.registry.get(l.projectId);
           const out = l.entityId.startsWith('OUT-');
-          svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'error', content: { text: 'The agent session ended unexpectedly.', ...(out ? {} : { retry: l.entityId.startsWith('REQ-') ? 'request' : 'session' }) } });
+          svc.appendMessage({ entityId: l.entityId, role: 'system', kind: 'error', content: { text: 'The agent session ended unexpectedly.', ...(out ? {} : { retry: l.entityId.startsWith('REQ-') ? this.requestRetryKind(svc, l.entityId) : 'session' }) } });
           if (!out) svc.raiseNeedsYou(l.entityId, 'error', 'The agent session ended unexpectedly.');
           if (t) await this.commitAfterStop(l, t.id, ' (error)');
         }
@@ -689,6 +691,8 @@ export class Orchestrator {
         const src = this.o.store.getSession(l.sessionId)?.forkSource ?? null;
         this.o.store.updateSession(l.sessionId, { claudeSessionId: ev.sessionId, resumeAt: null, dropTurnUuid: null, ...(src && ev.sessionId !== src ? { forkSource: null } : {}) });
         this.o.store.db.run('UPDATE turns SET claude_session_id = ? WHERE id = ?', ev.sessionId, l.turnId);
+        // M12 §0: a reviewer that turns out to share (or fork) an author's Claude session is refused
+        if (l.role === 'reviewer' && this.authorClaudeSessions(l.projectId, l.entityId).has(ev.sessionId)) this.refuseDependentReview(l);
         break;
       }
       case 'resume_failed':
@@ -797,6 +801,10 @@ export class Orchestrator {
     }
 
     // M6 (R6-1): a reviewer's turn ends the round — its verdict decides; held user messages wait.
+    if (l.role === 'reviewer' && isReq) {
+      this.planReviewTurnEnd(l, svc, ev);
+      return;
+    }
     if (l.role === 'reviewer') {
       // review fix #4: a verdict recorded before the turn failed still counts
       const recorded = store.reviewForSession(l.sessionId);
@@ -825,7 +833,8 @@ export class Orchestrator {
     }
 
     // D-30: still-queued user messages → deliver and keep going (no exit, no needs-you flicker).
-    const pending = store.queuedMessages(l.projectId, l.entityId).filter((m) => !l.promptPending.has(m.id));
+    // review #5: messages held for a plan review never go to the planner's tail (they wait for the revision)
+    const pending = store.queuedMessages(l.projectId, l.entityId).filter((m) => !l.promptPending.has(m.id) && !(isReq && (m.content as { held?: boolean } | null)?.held === true));
     if (pending.length && !ev.isError) {
       // R4-7: commit_before of the continuation turn = HEAD now (after this turn's commit).
       const before = commitAfter ?? (l.commits ? await this.headOf(l.cwd, l.commits) : null);
@@ -847,6 +856,12 @@ export class Orchestrator {
       return;
     }
 
+    // review #7: the planner's turn failed after finish_planning succeeded — the plan is submitted
+    if (ev.isError && isReq && l.role === 'planner' && this.requestRoleFor(svc, svc.getRequest(l.entityId)) === 'reviewer') {
+      this.release(l, 'error');
+      this.startPlanReview(svc, l.entityId);
+      return;
+    }
     if (ev.isError) {
       svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: ev.summary, ...(isOut ? {} : { retry: isReq ? 'request' : 'session' }) } });
       if (!isOut) svc.raiseNeedsYou(l.entityId, 'error', ev.summary || 'The agent turn failed.');
@@ -1005,8 +1020,9 @@ export class Orchestrator {
     // review #5: a reply to a task supersedes its open round of questions
     if (!lead && entityId.startsWith('TASK-') && this.o.store.openQuestions(projectId, entityId).length) svc.closeQuestions(entityId);
     const l = this.live.get(key(projectId, entityId));
-    // R6-1: while a review round runs, messages are held for the next revision (or after approval)
-    if (l && this.current(l) && l.role === 'reviewer') {
+    // R6-1: while a review round runs, messages are held for the next revision (or after approval);
+    // review #5: a REQ whose plan is under review holds them too (also during the planner's tail)
+    if ((l && this.current(l) && l.role === 'reviewer') || (entityId.startsWith('REQ-') && this.requestRoleFor(svc, svc.getRequest(entityId)) === 'reviewer')) {
       svc.appendMessage({ entityId, role: msgRole, kind: 'text', content: { text: t, held: true }, delivery: 'queued' });
       return 'queued';
     }
@@ -1028,6 +1044,11 @@ export class Orchestrator {
     if (entityId.startsWith('REQ-')) {
       const role = this.requestRoleFor(svc, svc.getRequest(entityId));
       if (!role) throw new ServiceError(`${entityId} is ${svc.getRequest(entityId).frontmatter.status}; it can't take messages.`, 'not_messageable');
+      if (role === 'reviewer') {
+        // R12-4: held during the plan review; prepended to the revision prompt, or shown with the proposal
+        svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t, held: true }, delivery: 'queued' });
+        return 'queued';
+      }
       svc.appendMessage({ entityId, role: 'user', kind: 'text', content: { text: t }, delivery: 'queued' });
       svc.clearNeedsYou(entityId, 'error');
       this.enqueue(projectId, entityId, role, 'resume');
@@ -1082,7 +1103,7 @@ export class Orchestrator {
     if (!this.o.store.queuedMessages(projectId, entityId).length) return;
     if (entityId.startsWith('REQ-')) {
       const role = this.requestRoleFor(svc, svc.getRequest(entityId));
-      if (role) this.enqueue(projectId, entityId, role, 'resume');
+      if (role && role !== 'reviewer') this.enqueue(projectId, entityId, role, 'resume'); // R12-4: held during a review
       return;
     }
     const status = svc.getTask(entityId).frontmatter.status;
@@ -1271,11 +1292,28 @@ export class Orchestrator {
   // ------------------------------------------------------------------ request sessions (M5, R5-3)
 
   /** Which request role should run now (null: none — not being clarified or planned). */
-  requestRoleFor(svc: ProjectService, req: RequestDoc): 'clarifier' | 'planner' | null {
+  requestRoleFor(svc: ProjectService, req: RequestDoc): 'clarifier' | 'planner' | 'reviewer' | null {
     const f = req.frontmatter;
-    if (f.status === 'clarifying') return f.clarification_skipped || (f.confidence ?? -1) >= svc.config().confidence_threshold ? 'planner' : 'clarifier';
-    if (f.status === 'intake' && f.clarification_skipped) return 'planner';
-    return null;
+    let planning: boolean;
+    if (f.status === 'clarifying') {
+      planning = !!f.clarification_skipped || (f.confidence ?? -1) >= svc.config().confidence_threshold;
+      if (!planning) return 'clarifier';
+    } else planning = f.status === 'intake' && !!f.clarification_skipped;
+    if (!planning) return null;
+    // R12-2: the role follows plan_state — the reviewer while reviewing, the planner while planning/revising
+    return this.o.store.requestRound(svc.id, f.id).planState === 'reviewing' ? 'reviewer' : 'planner';
+  }
+
+  /** The retry a request error offers (R12-11): plan review, a revision, or the request role. */
+  private requestRetryKind(svc: ProjectService, rid: string): string {
+    try {
+      const role = this.requestRoleFor(svc, svc.getRequest(rid));
+      if (role === 'reviewer') return 'plan_review';
+      if (role === 'planner' && this.o.store.requestRound(svc.id, rid).planState === 'revising') return 'plan_revision';
+    } catch {
+      /* gone */
+    }
+    return 'request';
   }
 
   /** Request events start and stop clarifier/planner sessions (R5-3, R5-11). */
@@ -1301,6 +1339,9 @@ export class Orchestrator {
           case 'activate_direct':
             void this.stop(projectId, requestId).catch(() => undefined);
             break;
+          case 'accept_proposal':
+            this.deliverHeldOnAccept(projectId, requestId);
+            break;
         }
         // R6-12: newly planned tasks may be picked up automatically
         void this.pump();
@@ -1318,15 +1359,32 @@ export class Orchestrator {
     return svc.requestEvent('system', requestId, { type: 'start_clarifying' }).ok;
   }
 
+  /** Review #11: messages held during a plan review of an accepted plan become a note in the request conversation. */
+  private deliverHeldOnAccept(projectId: string, rid: string): void {
+    const svc = this.o.registry.get(projectId);
+    const held = this.o.store.queuedMessages(projectId, rid).filter((m) => (m.content as { held?: boolean } | null)?.held === true);
+    if (!held.length) return;
+    for (const m of held) {
+      const v = this.o.store.setDelivery(m.id, 'delivered');
+      if (v) this.o.bus.emit({ type: 'message', projectId, entityId: rid, message: v });
+    }
+    const list = held.map((m) => `- ${String((m.content as { text?: string }).text ?? '')}`).join('\n');
+    svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: `The plan was accepted. Messages you sent during the plan review (no agent received them):\n${list}`, heldDelivered: held.map((m) => m.id) } });
+  }
+
   /** "Retry" on a request (clarifier: resume; planner: fresh, R5-12 "Retry planning"). */
-  retryRequest(projectId: string, requestId: string): 'clarifier' | 'planner' {
+  retryRequest(projectId: string, requestId: string): 'clarifier' | 'planner' | 'reviewer' {
     const svc = this.o.registry.get(projectId);
     const k = key(projectId, requestId);
     if (this.live.has(k) || this.starting.has(k)) throw new ServiceError('The agent is already running.', 'busy', 409);
     const role = this.requestRoleFor(svc, svc.getRequest(requestId));
     if (!role) throw new ServiceError(`${requestId} is ${svc.getRequest(requestId).frontmatter.status}; there is nothing to retry.`, 'invalid_state', 409);
     svc.clearNeedsYou(requestId, 'error');
-    this.enqueue(projectId, requestId, role, role === 'planner' ? 'request' : 'resume');
+    // R12-2: Retry never resets planning unless plan_state = planning (Retry planning); a revision
+    // resumes the round's planner, a review runs a fresh reviewer
+    if (role === 'reviewer') this.enqueue(projectId, requestId, 'reviewer', 'review');
+    else if (role === 'planner') this.enqueue(projectId, requestId, 'planner', this.o.store.requestRound(projectId, requestId).planState === 'revising' ? 'resume' : 'request');
+    else this.enqueue(projectId, requestId, role, 'resume');
     return role;
   }
 
@@ -1367,7 +1425,10 @@ export class Orchestrator {
     svc.setStatusLine(entityId, 'Answers sent');
     // review #6: a request continues with the role it needs now; a task with the session that asked
     let role: AgentRole;
-    if (entityId.startsWith('REQ-')) role = this.requestRoleFor(svc, svc.getRequest(entityId)) ?? 'clarifier';
+    if (entityId.startsWith('REQ-')) {
+      const r = this.requestRoleFor(svc, svc.getRequest(entityId)) ?? 'clarifier';
+      role = r === 'reviewer' ? 'planner' : r;
+    }
     else {
       const asker = batch[0]!.sessionId ? store.getSession(batch[0]!.sessionId) : undefined;
       role = (asker?.role as AgentRole | undefined) ?? 'implementer';
@@ -1388,15 +1449,25 @@ export class Orchestrator {
     if (this.cancelled.has(k) || this.closed) return;
     let req = svc.getRequest(rid);
     if (this.requestRoleFor(svc, req) !== role) return this.rerouteRequest(svc, rid, role);
-    const { round } = store.requestRound(projectId, rid);
+    const rr0 = store.requestRound(projectId, rid);
+    const { round } = rr0;
     // R5-4: resume only the latest session with the same role and round.
     const prev = store.latestSessionFor(projectId, rid, { role, round });
     const note = prev?.rewindNote ?? null;
     const fresh = note?.startsWith(NOTE_FRESH) ?? false;
     const noteText = note ? note.replace(/^(fresh|plain):/, '') : '';
+    // R12-3: a revision resumes the round's planner session (kind is ignored); never a reset
+    const revising = role === 'planner' && rr0.planState === 'revising';
     // The planner starts fresh on every new launch (new round, Retry planning); answers,
     // messages and recovery resume it. The clarifier resumes its round's session.
-    const resumeId = fresh || (role === 'planner' && kind === 'request') ? null : (prev?.claudeSessionId ?? null);
+    const resumeId = fresh || (role === 'planner' && kind === 'request' && !revising) ? null : (prev?.claudeSessionId ?? null);
+    if (revising && !resumeId) {
+      const msg = 'The planner session of this round could not be resumed for the revision';
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: `${msg}. Propose the current plan, or review it again.`, retry: 'plan_revision' } });
+      svc.raiseNeedsYou(rid, 'error', msg);
+      svc.setStatusLine(rid, 'Plan revision could not start');
+      return;
+    }
     if (role === 'planner' && !resumeId) {
       svc.resetPlanning(rid); // R5-12
       req = svc.getRequest(rid);
@@ -1409,7 +1480,7 @@ export class Orchestrator {
       head.push(
         role === 'planner'
           ? plannerPrompt(req, { specIndex: specIndexText(svc, rid), taskDefaults: req.frontmatter.task_defaults ?? null })
-          : clarifierPrompt(req, { threshold, rejection: round > 0 ? lastRejection(svc, rid) : null }),
+          : clarifierPrompt(req, { threshold, rejection: round > 0 ? lastRejection(svc, rid) : null, reviewFindings: round > 0 ? this.lastReviewFindings(projectId, rid, round - 1) : null }),
       );
     }
     if (noteText) head.push(noteText);
@@ -1464,7 +1535,7 @@ export class Orchestrator {
     this.live.set(k, l);
     this.starting.delete(k);
     svc.clearNeedsYou(rid, 'error');
-    svc.setStatusLine(rid, role === 'planner' ? 'Planning…' : 'Clarifying…');
+    svc.setStatusLine(rid, role === 'planner' ? (revising ? `Revising the plan (review ${store.planReviewsUsed(projectId, rid, round, rr0.planEpoch)} requested changes)…` : 'Planning…') : 'Clarifying…');
     this.emitBoard(projectId, [rid]);
     void this.consume(l);
   }
@@ -1480,7 +1551,9 @@ export class Orchestrator {
     const pending = this.o.store.queuedMessages(svc.id, rid);
     if (now) {
       // started by the finally of this launch's pump cycle (the entity is still 'starting')
-      this.o.store.enqueue(svc.id, rid, now, now === 'planner' && was !== 'planner' ? 'request' : 'resume');
+      if (now === 'reviewer') this.o.store.enqueue(svc.id, rid, 'reviewer', 'review');
+      else if (now === 'planner' && this.o.store.requestRound(svc.id, rid).planState === 'revising') this.o.store.enqueue(svc.id, rid, 'planner', 'resume');
+      else this.o.store.enqueue(svc.id, rid, now, now === 'planner' && was !== 'planner' ? 'request' : 'resume');
       return;
     }
     const st = req.frontmatter.status;
@@ -1545,6 +1618,21 @@ export class Orchestrator {
         svc.setStatusLine(rid, `Plan + ${n} task${n === 1 ? '' : 's'} drafted`);
         return;
       }
+      if (next === 'reviewer') {
+        // R12-2 / R12-4: finish_planning staged the plan; the independent review is enqueued now
+        this.release(l, 'ended');
+        this.startPlanReview(svc, rid);
+        return;
+      }
+      if (next === 'planner' && this.o.store.requestRound(l.projectId, rid).planState === 'revising') {
+        // R12-3: a revision turn that ends without finish_planning
+        const msg = 'The plan revision ended without finish_planning';
+        svc.appendMessage({ entityId: rid, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `${msg}. Propose the current plan, or review it again.`, retry: 'plan_revision' } });
+        svc.raiseNeedsYou(rid, 'error', msg);
+        svc.setStatusLine(rid, 'Plan revision unfinished');
+        this.release(l, 'idle');
+        return;
+      }
       if (next === 'planner') {
         const msg = 'Planning failed: the planner ended without finish_planning';
         svc.appendMessage({ entityId: rid, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `${msg}.`, retry: 'planning' } });
@@ -1555,6 +1643,446 @@ export class Orchestrator {
       return;
     }
     this.release(l, 'idle');
+  }
+
+  // ------------------------------------------------------------------ M12: request plan review (§1, R12-1 … R12-12)
+
+  /** Plan review rounds of the project (0 = off). */
+  private planReviewRounds(svc: ProjectService): number {
+    return svc.config().plan_review.rounds;
+  }
+
+  /** R12-4: after the planner's turn: run the next review, or propose when no review is left. */
+  private startPlanReview(svc: ProjectService, rid: string): void {
+    const rr = this.o.store.requestRound(svc.id, rid);
+    const used = this.o.store.planReviewsUsed(svc.id, rid, rr.round, rr.planEpoch);
+    const rounds = this.planReviewRounds(svc);
+    if (rounds <= 0 || used >= rounds) {
+      const last = this.o.store.currentPlanReviews(svc.id, rid).at(-1) ?? null;
+      this.proposeDeferred(svc, rid, { review: last, exhausted: !!last && last.verdict !== 'approve' });
+      return;
+    }
+    svc.setStatusLine(rid, `Reviewing the plan · round ${used + 1}/${rounds}`);
+    this.enqueue(svc.id, rid, 'reviewer', 'review');
+  }
+
+  /** §0: Claude session ids (and pending fork sources) of the entity's authors (every non-reviewer session). */
+  private authorClaudeSessions(projectId: string, entityId: string): Set<string> {
+    const ids = new Set<string>();
+    for (const r of this.o.store.db.all<{ c: string | null; f: string | null }>(
+      "SELECT claude_session_id AS c, fork_source AS f FROM sessions WHERE project_id = ? AND entity_id = ? AND role != 'reviewer'",
+      projectId,
+      entityId,
+    )) {
+      if (r.c) ids.add(r.c);
+      if (r.f) ids.add(r.f);
+    }
+    return ids;
+  }
+
+  /**
+   * §0 ("independent means another agent"): a review runs in a fresh session of its own — never
+   * resumed or forked, and never on a Claude session id an author of the entity used. Throws.
+   */
+  assertIndependentReview(projectId: string, entityId: string, opts: Pick<StartSessionOptions, 'role' | 'resumeSessionId' | 'forkSession'>): void {
+    const refuse = (why: string) => new ServiceError(`Refused to start the review of ${entityId}: ${why} (the author never reviews its own work).`, 'not_independent', 409);
+    if (opts.role !== 'reviewer') throw refuse('the session is not a reviewer');
+    if (opts.forkSession) throw refuse('it would fork a session');
+    if (opts.resumeSessionId) {
+      if (this.authorClaudeSessions(projectId, entityId).has(opts.resumeSessionId)) throw refuse("it would resume the author's Claude session");
+      throw refuse('it would resume a session');
+    }
+  }
+
+  /** §0: the reviewer reported an author's session id — stop it and tell the user. */
+  private refuseDependentReview(l: Live): void {
+    if (l.stale) return; // review #11: one error per refused session
+    l.stale = true;
+    try {
+      const svc = this.o.registry.get(l.projectId);
+      const msg = "Refused the review: its session shares the author's Claude session (an author never reviews its own work)";
+      svc.appendMessage({ entityId: l.entityId, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: `${msg}.`, retry: l.entityId.startsWith('REQ-') ? 'plan_review' : 'session' } });
+      svc.raiseNeedsYou(l.entityId, 'error', msg);
+    } catch {
+      /* project gone */
+    }
+    void this.interruptLive(l.projectId, l.entityId).catch(() => undefined);
+  }
+
+  /** Spec paths of the staged proposal with their change kind (prompt summary). */
+  private stagedSummary(svc: ProjectService, rid: string, round: number) {
+    const staged = this.o.store.planningDraft(svc.id, rid, round);
+    if (!staged?.files.length) return { staged: null, checks: [] as string[] };
+    const files = staged.files.map((f) => {
+      let cur: string | null = null;
+      try {
+        cur = fs.readFileSync(path.join(svc.repo.paths.spec, ...f.path.split('/')), 'utf8');
+      } catch {
+        cur = null;
+      }
+      return { path: f.path, change: f.content === null ? 'deleted' : cur === null ? 'new' : 'modified' };
+    });
+    // R12-1 / R12-8: ADR numbers are re-checked when each review starts (spec + pending proposals)
+    let checks: string[] = [];
+    try {
+      checks = svc.adrConflicts(svc.validateProposalFiles('system', staged.files), { requestId: rid });
+    } catch (e) {
+      checks = [e instanceof Error ? e.message : String(e)];
+    }
+    return { staged: { title: staged.title, summary: staged.summary, files }, checks };
+  }
+
+  /** R12-5: launch a fresh, read-only plan reviewer (role `reviewer`, REQ entity). */
+  private async launchPlanReviewer(entry: QueueEntry): Promise<void> {
+    const { projectId, entityId: rid } = entry;
+    const k = key(projectId, rid);
+    const svc = this.o.registry.get(projectId);
+    const { store } = this.o;
+    // R12-7: a queued reviewer launch re-checks state (cancel / activate_direct / skip meanwhile)
+    if (this.requestRoleFor(svc, svc.getRequest(rid)) !== 'reviewer') return this.rerouteRequest(svc, rid, 'reviewer');
+    const rounds = this.planReviewRounds(svc);
+    const rr = store.requestRound(projectId, rid);
+    const used = store.planReviewsUsed(projectId, rid, rr.round, rr.planEpoch);
+    if (rounds <= 0 || used >= rounds) {
+      // plan review was turned off / lowered meanwhile: the plan goes to the user as it is
+      const last = store.currentPlanReviews(projectId, rid).at(-1) ?? null;
+      this.proposeDeferred(svc, rid, { review: last, exhausted: !!last && last.verdict !== 'approve' });
+      return;
+    }
+    const { cwd } = await this.workdirFor(svc, rid);
+    if (this.cancelled.has(k) || this.closed) return;
+    const req = svc.getRequest(rid);
+    if (this.requestRoleFor(svc, req) !== 'reviewer') return this.rerouteRequest(svc, rid, 'reviewer');
+    const drafts = req.frontmatter.tasks
+      .map((t) => svc.repo.readTask(t))
+      .filter((t): t is TaskDoc => t?.frontmatter.status === 'draft')
+      .map((t) => ({
+        id: t.frontmatter.id,
+        title: t.frontmatter.title,
+        order: t.frontmatter.order,
+        depends_on: t.frontmatter.depends_on,
+        spec_refs: t.frontmatter.spec_refs,
+        description: getSection(t.sections, 'Description')?.trim() ?? '',
+        acceptance: getSection(t.sections, 'Acceptance criteria')?.trim() ?? '',
+      }));
+    const { staged, checks } = this.stagedSummary(svc, rid, rr.round);
+    const prev = store.currentPlanReviews(projectId, rid).at(-1) ?? null;
+    const prompt = planReviewerPrompt({
+      req,
+      review: used + 1,
+      rounds,
+      drafts,
+      staged,
+      specIndex: specIndexText(svc, rid),
+      checks,
+      previous: prev ? { round: prev.round, verdict: prev.verdict, summary: prev.summary, findings: prev.findings } : null,
+    });
+    const opts: StartSessionOptions = {
+      role: 'reviewer',
+      cwd,
+      projectRoot: svc.root,
+      prompt,
+      appendSystemPrompt: rolePrompt('reviewer', { entityKind: 'request', requestId: rid, title: req.frontmatter.title }),
+      mode: 'edit',
+      planReview: true,
+    };
+    // §0: never the planner's session — a fresh one of its own, every review
+    this.assertIndependentReview(projectId, rid, opts);
+    const session = store.createSession({ projectId, entityId: rid, requestId: rid, role: 'reviewer', cwd, mode: 'edit', round: rr.round });
+    // review #8: the plan this reviewer is given (the dock flags a plan changed after its review)
+    store.setSessionPlanHash(session.id, svc.planHash(rid, store.planningDraft(projectId, rid, rr.round)?.files ?? []));
+    svc.appendMessage({
+      entityId: rid,
+      sessionId: session.id,
+      role: 'system',
+      kind: 'status',
+      content: { text: `Plan reviewer started · review ${used + 1} of ${rounds}`, boundary: { role: 'reviewer', round: rr.round, review: used + 1 }, reviewRound: { stage: 'request_plan', round: used + 1 } },
+    });
+    const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId: rid, role: 'reviewer', taskId: null, requestId: rid, round: rr.round, cwd });
+    const handle = this.o.runner.start({ ...opts, tools });
+    const turn = store.startTurn(session.id, null, null, null);
+    store.updateSession(session.id, { status: 'running' });
+    const l: Live = {
+      projectId,
+      entityId: rid,
+      role: 'reviewer',
+      sessionId: session.id,
+      handle,
+      mode: 'edit',
+      turnId: turn.id,
+      statusAtTurnStart: null,
+      planSeen: false,
+      stale: false,
+      busy: true,
+      held: new Set(),
+      cwd,
+      commitBefore: null,
+      promptMsgIds: [],
+      promptPending: new Set(),
+      commits: false,
+    };
+    this.live.set(k, l);
+    this.starting.delete(k);
+    svc.clearNeedsYou(rid, 'error');
+    svc.setStatusLine(rid, `Reviewing the plan · round ${used + 1}/${rounds}`);
+    this.emitBoard(projectId, [rid]);
+    void this.consume(l);
+  }
+
+  /** The plan reviewer's turn ended: apply its verdict, or report the failure (Retry / Skip plan review). */
+  private planReviewTurnEnd(l: Live, svc: ProjectService, ev: Extract<AgentEvent, { type: 'turn_end' }>): void {
+    const { store } = this.o;
+    const rid = l.entityId;
+    const recorded = store.reviewForSession(l.sessionId);
+    this.release(l, ev.isError ? 'error' : 'ended');
+    if (recorded) {
+      this.applyPlanVerdictDeferred(svc, rid, recorded);
+      return;
+    }
+    if (this.requestRoleFor(svc, svc.getRequest(rid)) !== 'reviewer') return; // moved on meanwhile
+    const msg = ev.isError ? `Plan review failed: ${ev.summary || 'the reviewer turn failed.'}` : 'The plan reviewer ended without a verdict';
+    svc.appendMessage({ entityId: rid, sessionId: l.sessionId, role: 'system', kind: 'error', content: { text: msg.endsWith('.') ? msg : `${msg}.`, retry: 'plan_review' } });
+    svc.raiseNeedsYou(rid, 'error', msg.slice(0, 500));
+    svc.setStatusLine(rid, ev.isError ? 'Plan review failed' : 'Plan review ended without a verdict');
+  }
+
+  private applyPlanVerdictDeferred(svc: ProjectService, rid: string, review: ReviewRow): void {
+    try {
+      this.applyPlanVerdict(svc, rid, review);
+    } catch (e) {
+      if (!isDeferrable(e)) throw e;
+      svc.defer(`${rid} plan review verdict`, () => this.applyPlanVerdict(svc, rid, review));
+    }
+  }
+
+  /**
+   * R12-1 / R12-3: approve, or no review left → the system proposes the staged plan (the open
+   * findings stay in view); changes requested with reviews left → a revision of the same round.
+   */
+  private applyPlanVerdict(svc: ProjectService, rid: string, review: ReviewRow): void {
+    const { store } = this.o;
+    const rr = store.requestRound(svc.id, rid);
+    // moved on meanwhile (skipped, cancelled, a later revision, a new round)
+    if (this.requestRoleFor(svc, svc.getRequest(rid)) !== 'reviewer' || review.planningRound !== rr.round || review.revision !== rr.revision || (review.planEpoch ?? 0) !== rr.planEpoch) return;
+    const rounds = this.planReviewRounds(svc);
+    const used = store.planReviewsUsed(svc.id, rid, rr.round, rr.planEpoch);
+    if (review.verdict === 'approve' || used >= rounds) {
+      this.proposeFromStaged(svc, rid, { review, exhausted: review.verdict !== 'approve' });
+      return;
+    }
+    // R12-3: reopen the planner tools for a revision (same round: drafts and staged proposal kept)
+    store.setPlanState(svc.id, rid, { planState: 'revising', revision: rr.revision + 1 });
+    const lines = [`An independent reviewer requested changes to your plan (review ${review.round} of ${rounds}): ${review.summary}`];
+    for (const f of review.findings) lines.push(`- [${f.severity}${f.area ? ` · ${f.area}` : ''}]${f.target ? ` ${f.target}:` : ''} ${f.text}`);
+    lines.push('Revise the plan with your tools (fix the draft tasks, criteria, plan and staged spec proposal in place), then call finish_planning again and end your turn.');
+    svc.appendMessage({ entityId: rid, role: 'system', kind: 'text', content: { text: lines.join('\n'), reviewId: review.id }, delivery: 'queued' });
+    svc.setStatusLine(rid, `Plan review ${review.round}/${rounds}: changes requested — revising`);
+    this.enqueue(svc.id, rid, 'planner', 'resume');
+  }
+
+  private proposeDeferred(svc: ProjectService, rid: string, o: { review: ReviewRow | null; exhausted?: boolean; audit?: { kind: 'plan_review_skipped' | 'last_plan_proposed'; text: string }; expect?: PlanKey }): void {
+    // review #3: a replay back on base proposes only the same plan state it was deferred for
+    const at = { ...o, expect: o.expect ?? this.planKeyOf(svc, rid) ?? undefined };
+    try {
+      this.proposeFromStaged(svc, rid, at);
+    } catch (e) {
+      if (!isDeferrable(e)) throw e;
+      svc.defer(`${rid} propose plan`, () => void this.proposeFromStaged(svc, rid, at));
+    }
+  }
+
+  /**
+   * Review #3: the plan state an action applies to — being planned, under review or revision, at a
+   * planning round / revision / epoch. null when the request moved on.
+   */
+  private planKeyOf(svc: ProjectService, rid: string): PlanKey | null {
+    let req: RequestDoc;
+    try {
+      req = svc.getRequest(rid);
+    } catch {
+      return null;
+    }
+    const role = this.requestRoleFor(svc, req);
+    const rr = this.o.store.requestRound(svc.id, rid);
+    if ((role !== 'reviewer' && role !== 'planner') || (rr.planState !== 'reviewing' && rr.planState !== 'revising')) return null;
+    return { round: rr.round, revision: rr.revision, epoch: rr.planEpoch, state: rr.planState };
+  }
+
+  /**
+   * R12-1: the system fires `propose` through createProposal from the staged draft (one synchronous
+   * unit with the verdict's application). A failure (e.g. adr_conflict) → needs-you `error`
+   * "The plan could not be proposed: <reason>" with Retry planning. Throws RepoStateError off base.
+   */
+  private proposeFromStaged(svc: ProjectService, rid: string, o: { review: ReviewRow | null; exhausted?: boolean; audit?: { kind: 'plan_review_skipped' | 'last_plan_proposed'; text: string }; expect?: PlanKey }): boolean {
+    const { store } = this.o;
+    // review #3: only a plan still under review / revision (and the same one the caller saw)
+    const cur = this.planKeyOf(svc, rid);
+    if (!cur || (o.expect && !samePlanKey(cur, o.expect))) return false;
+    const rr = store.requestRound(svc.id, rid);
+    const req = svc.getRequest(rid);
+    const staged = store.planningDraft(svc.id, rid, rr.round);
+    const impact = getSection(req.sections, 'Spec impact')?.trim() || 'None — no Spec impact recorded';
+    const drafts = req.frontmatter.tasks.filter((t) => svc.repo.readTask(t)?.frontmatter.status === 'draft').length;
+    const title = staged?.title ?? clipText(oneLine(`Plan: ${req.frontmatter.title}`), PROPOSAL_TITLE_MAX);
+    let doc;
+    try {
+      doc = svc.createProposal(
+        { actor: 'system' },
+        { request: rid, title, summary: staged?.summary ?? `No spec changes. ${impact}`, rationale: staged?.rationale ?? impact, files: staged?.files ?? [], baseCommit: rr.baseCommit },
+      );
+    } catch (e) {
+      if (isDeferrable(e)) throw e;
+      const reason = e instanceof Error ? e.message : String(e);
+      // the plan stays (drafts, staged proposal); Retry planning starts the round's planner over
+      store.setPlanState(svc.id, rid, { planState: 'planning', finishedRevision: null });
+      store.setFinishedRound(svc.id, rid, null);
+      const msg = `The plan could not be proposed: ${reason}`;
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: msg, retry: 'planning' } });
+      svc.raiseNeedsYou(rid, 'error', msg.slice(0, 500));
+      svc.setStatusLine(rid, 'The plan could not be proposed');
+      return false;
+    }
+    const pid = doc.frontmatter.id;
+    store.deletePlanningDrafts(svc.id, rid);
+    store.setPlanState(svc.id, rid, { planState: 'proposed' });
+    store.linkPlanReviews(svc.id, rid, rr.round, pid, rr.planEpoch);
+    if (o.audit) svc.appendMessage({ entityId: rid, role: 'system', kind: 'status', content: { text: o.audit.text, audit: o.audit.kind, proposal: pid } });
+    if (o.exhausted && o.review) {
+      svc.appendMessage({
+        entityId: rid,
+        role: 'system',
+        kind: 'status',
+        content: { text: `The plan reviewer still requested changes (review ${o.review.round}); ${pid} goes to you with its open findings.`, exhausted: true, reviewId: o.review.id, proposal: pid },
+      });
+    }
+    const note = o.audit?.kind === 'plan_review_skipped' ? ' (plan review skipped)' : o.exhausted ? ' — reviewer still requested changes' : o.review ? ' (plan review approved)' : '';
+    svc.setStatusLine(rid, `Plan + ${drafts} task${drafts === 1 ? '' : 's'} drafted${note}`);
+    this.emitBoard(svc.id, [rid, pid]);
+    return true;
+  }
+
+  /** The open findings of the last plan review of a round (the clarifier's recap after a reject, R12-7). */
+  private lastReviewFindings(projectId: string, rid: string, planningRound: number): string | null {
+    const last = this.o.store.planReviews(projectId, rid, planningRound).at(-1);
+    if (!last || !last.findings.length) return null;
+    return [
+      `Review ${last.round} (${last.verdict === 'approve' ? 'approved' : 'changes requested'}): ${last.summary}`,
+      ...last.findings.map((f) => `- [${f.severity}${f.area ? ` · ${f.area}` : ''}]${f.target ? ` ${f.target}:` : ''} ${f.text}`),
+    ].join('\n');
+  }
+
+  /** The plan review an action may act on (reviewing or revising, being planned). */
+  private assertPlanReview(svc: ProjectService, rid: string, states: ('reviewing' | 'revising')[]): void {
+    const req = svc.getRequest(rid);
+    const role = this.requestRoleFor(svc, req);
+    const st = this.o.store.requestRound(svc.id, rid).planState;
+    if (!role || role === 'clarifier' || !(states as string[]).includes(st)) {
+      throw new ServiceError(`${rid} has no plan ${states.includes('reviewing') ? 'under review' : 'being revised'} (${req.frontmatter.status}, ${st}).`, 'invalid_state', 409);
+    }
+  }
+
+  /** R12-11 "Retry plan review" (also "Retry review" after a failed revision): a fresh reviewer. */
+  async retryPlanReview(projectId: string, rid: string): Promise<void> {
+    const svc = this.o.registry.get(projectId);
+    this.assertPlanReview(svc, rid, ['reviewing', 'revising']);
+    await this.withPlanOp(projectId, rid, async () => {
+      const before = this.planKeyOf(svc, rid);
+      const recorded = this.liveReviewVerdict(projectId, rid);
+      await this.stop(projectId, rid);
+      const now = this.planKeyOf(svc, rid);
+      if (!before || !now || !samePlanKey(before, now)) throw new ServiceError(`${rid} changed meanwhile; nothing was retried.`, 'state_changed', 409);
+      svc.clearNeedsYou(rid, 'error');
+      // review #4: a verdict the stopped reviewer already recorded is applied, not thrown away
+      if (recorded) return this.applyPlanVerdictDeferred(svc, rid, recorded);
+      const rr = this.o.store.requestRound(projectId, rid);
+      if (rr.planState === 'revising') this.o.store.setPlanState(projectId, rid, { planState: 'reviewing', finishedRevision: rr.revision });
+      this.startPlanReview(svc, rid);
+    });
+  }
+
+  /** Review #3: one plan review action per request at a time (concurrent calls → 409 busy). */
+  private planOps = new Set<string>();
+  private async withPlanOp<T>(projectId: string, rid: string, fn: () => Promise<T>): Promise<T> {
+    const k = key(projectId, rid);
+    if (this.planOps.has(k)) throw new ServiceError(`Another plan review action on ${rid} is in progress.`, 'busy', 409);
+    this.planOps.add(k);
+    try {
+      return await fn();
+    } finally {
+      this.planOps.delete(k);
+    }
+  }
+
+  /** Review #4: the verdict a live (current) plan reviewer already recorded, if any. */
+  private liveReviewVerdict(projectId: string, rid: string): ReviewRow | undefined {
+    const l = this.live.get(key(projectId, rid));
+    return l && this.current(l) && l.role === 'reviewer' ? this.o.store.reviewForSession(l.sessionId) : undefined;
+  }
+
+  /**
+   * R12-7 "Skip plan review" / R12-3 "Propose last plan" (user): stop any reviewer or revision and
+   * fire a system `propose` with the plan as it is; the conversation logs the audit message.
+   */
+  async proposePlanNow(projectId: string, rid: string, how: 'skip' | 'last'): Promise<{ proposal: string | null }> {
+    const svc = this.o.registry.get(projectId);
+    this.assertPlanReview(svc, rid, ['reviewing', 'revising']);
+    return this.withPlanOp(projectId, rid, async () => {
+      const before = this.planKeyOf(svc, rid);
+      await this.stop(projectId, rid);
+      // review #3: re-check after the await — cancelled, proposed or revised meanwhile → nothing
+      const now = this.planKeyOf(svc, rid);
+      if (!before || !now || !samePlanKey(before, now)) throw new ServiceError(`${rid} changed meanwhile; nothing was proposed.`, 'state_changed', 409);
+      svc.clearNeedsYou(rid, 'error');
+      const last = this.o.store.currentPlanReviews(projectId, rid).at(-1) ?? null;
+      const ok = this.proposeFromStaged(svc, rid, {
+        review: last,
+        expect: now,
+        exhausted: how === 'last' && !!last && last.verdict !== 'approve',
+        audit:
+          how === 'skip'
+            ? { kind: 'plan_review_skipped', text: 'Plan review skipped by the user' }
+            : { kind: 'last_plan_proposed', text: 'The current plan was proposed by the user (the revision did not finish)' },
+      });
+      return { proposal: ok ? svc.getRequest(rid).frontmatter.proposal : null };
+    });
+  }
+
+  /** R12-7: the user's Stop on a request — a stopped plan review asks for Retry / Skip plan review. */
+  async stopRequest(projectId: string, rid: string): Promise<void> {
+    const svc = this.o.registry.get(projectId);
+    const k = key(projectId, rid);
+    const wasActive = this.live.has(k) || this.starting.has(k) || this.o.store.queue().some((q) => q.projectId === projectId && q.entityId === rid);
+    const recorded = this.liveReviewVerdict(projectId, rid);
+    await this.stop(projectId, rid);
+    if (!wasActive) return;
+    // review #4: the reviewer had already recorded its verdict — apply it (not an orphaned review)
+    if (recorded) return this.applyPlanVerdictDeferred(svc, rid, recorded);
+    const retry = this.requestRetryKind(svc, rid);
+    if (retry === 'plan_review') {
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: 'Plan review stopped. Retry it, or skip it and look at the plan yourself.', retry: 'plan_review' } });
+      svc.raiseNeedsYou(rid, 'error', 'Plan review stopped');
+      svc.setStatusLine(rid, 'Plan review stopped');
+    } else if (retry === 'plan_revision') {
+      svc.appendMessage({ entityId: rid, role: 'system', kind: 'error', content: { text: 'Plan revision stopped. Propose the current plan, or review it again.', retry: 'plan_revision' } });
+      svc.raiseNeedsYou(rid, 'error', 'Plan revision stopped');
+      svc.setStatusLine(rid, 'Plan revision stopped');
+    }
+  }
+
+  /** R12-11: what the proposal dock / request detail shows about a request's plan reviews. */
+  planReviewState(projectId: string, rid: string) {
+    const svc = this.o.registry.get(projectId);
+    const rr = this.o.store.requestRound(projectId, rid);
+    const l = this.live.get(key(projectId, rid));
+    return {
+      rounds: this.planReviewRounds(svc),
+      planningRound: rr.round,
+      planState: rr.planState,
+      revision: rr.revision,
+      used: this.o.store.planReviewsUsed(projectId, rid, rr.round, rr.planEpoch),
+      running: !!l && this.current(l) && l.role === 'reviewer',
+      reviews: this.o.store.planReviews(projectId, rid),
+    };
   }
 
   // ------------------------------------------------------------------ M6: AI review rounds (A1, R6-1, R6-2)
@@ -1656,7 +2184,7 @@ export class Orchestrator {
       content: { text: `AI review round ${used + 1} of ${task.frontmatter.review_rounds} (${stage === 'plan' ? 'plan' : 'changes'}) started.`, reviewRound: { stage, round: used + 1 } },
     });
     const tools = this.toolsFor({ kind: 'session', projectId, sessionId: session.id, entityId, role: 'reviewer', taskId: entityId, requestId: task.frontmatter.parent, round: 0, cwd });
-    const handle = this.o.runner.start({
+    const opts: StartSessionOptions = {
       role: 'reviewer',
       cwd,
       projectRoot: svc.root,
@@ -1664,7 +2192,9 @@ export class Orchestrator {
       appendSystemPrompt: rolePrompt('reviewer', { taskId: entityId, title: task.frontmatter.title }),
       mode: 'edit',
       tools,
-    });
+    };
+    this.assertIndependentReview(projectId, entityId, opts); // §0
+    const handle = this.o.runner.start(opts);
     const turn = store.startTurn(session.id, null, null, null);
     store.updateSession(session.id, { status: 'running' });
     const l: Live = {
@@ -1710,9 +2240,9 @@ export class Orchestrator {
     const t = svc.getTask(taskId).frontmatter;
     const want = review.stage === 'plan' ? 'ai_review_plan' : 'ai_review_changes';
     if (t.status !== want) return; // stopped or moved on meanwhile (R2-3)
-    const used = store.reviewRoundsUsed(svc.id, taskId, review.stage);
+    const used = store.reviewRoundsUsed(svc.id, taskId, review.stage as 'plan' | 'changes');
     if (review.verdict === 'approve' || used >= t.review_rounds) {
-      this.completeRounds(svc, taskId, review.stage, review);
+      this.completeRounds(svc, taskId, review.stage as 'plan' | 'changes', review);
       return;
     }
     // changes requested and rounds left: the task's own session revises
@@ -2133,8 +2663,36 @@ export class Orchestrator {
           const r = svc.repo.readRequest(s.entityId);
           const role = r ? this.requestRoleFor(svc, r) : null;
           if (!role) continue;
+          if (s.role === 'reviewer') {
+            // R12-2 (mirrors R6-1): a recorded verdict is applied; none → a fresh reviewer
+            const verdict = store.reviewForSession(s.id);
+            if (verdict) {
+              store.updateSession(s.id, { status: 'ended' });
+              const eid = s.entityId;
+              queueMicrotask(() => {
+                try {
+                  this.applyPlanVerdictDeferred(svc, eid, verdict);
+                } catch (e) {
+                  process.stderr.write(`specboard: applying the plan review verdict of ${eid} failed: ${e instanceof Error ? e.message : String(e)}
+`);
+                }
+              });
+            } else if (role === 'reviewer') {
+              svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted during the plan review; the reviewer starts again.' } });
+              store.enqueue(s.projectId, s.entityId, 'reviewer', 'review', true);
+            } else continue;
+            resumed.push(s.entityId);
+            continue;
+          }
+          if (role === 'reviewer') {
+            // R12-2: the planner finished (finish_planning) but crashed before its turn ended → review
+            svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted after the plan was submitted; the plan review starts.' } });
+            store.enqueue(s.projectId, s.entityId, 'reviewer', 'review', true);
+            resumed.push(s.entityId);
+            continue;
+          }
           svc.appendMessage({ entityId: s.entityId, role: 'system', kind: 'status', content: { text: 'Specboard restarted; resuming this session.' } });
-          store.enqueue(s.projectId, s.entityId, role, role === s.role ? 'resume' : 'request', true);
+          store.enqueue(s.projectId, s.entityId, role, role === s.role ? 'resume' : role === 'planner' && store.requestRound(s.projectId, s.entityId).planState === 'revising' ? 'resume' : 'request', true);
           resumed.push(s.entityId);
           continue;
         }
@@ -2186,6 +2744,26 @@ export class Orchestrator {
     for (const p of this.o.registry.list()) {
       try {
         const svc = this.o.registry.get(p.id);
+        // R12-2: a plan waiting for its review with no reviewer queued or running (restart between
+        // finish_planning and the reviewer launch) gets its review; a recorded verdict is applied
+        for (const r of svc.repo.listRequests()) {
+          const rid = r.frontmatter.id;
+          if (inQueue.has(key(p.id, rid)) || resumed.includes(rid) || this.requestRoleFor(svc, r) !== 'reviewer') continue;
+          if (store.openNeedsYou(p.id).some((n) => n.entityId === rid && n.reason === 'error')) continue; // the user decides
+          const rr = store.requestRound(p.id, rid);
+          const latest = store.latestSessionFor(p.id, rid);
+          const verdict = latest?.role === 'reviewer' && latest.round === rr.round ? store.reviewForSession(latest.id) : undefined;
+          if (verdict && verdict.revision === rr.revision && (verdict.planEpoch ?? 0) === rr.planEpoch) {
+            queueMicrotask(() => {
+              try {
+                this.applyPlanVerdictDeferred(svc, rid, verdict);
+              } catch {
+                /* reported by the next start */
+              }
+            });
+          } else store.enqueue(p.id, rid, 'reviewer', 'review', true);
+          resumed.push(rid);
+        }
         for (const t of svc.repo.listTasks()) {
           const tid = t.frontmatter.id;
           if (t.frontmatter.status === 'queued' && !inQueue.has(key(p.id, tid))) store.enqueue(p.id, tid, 'implementer', 'start');
@@ -2248,6 +2826,21 @@ export class Orchestrator {
       await new Promise((r) => setTimeout(r, 10));
     }
   }
+}
+
+/** Review #3: the plan state a plan review action was decided for. */
+interface PlanKey {
+  round: number;
+  revision: number;
+  epoch: number;
+  state: 'reviewing' | 'revising';
+}
+function samePlanKey(a: PlanKey, b: PlanKey): boolean {
+  return a.round === b.round && a.revision === b.revision && a.epoch === b.epoch && a.state === b.state;
+}
+
+function clipText(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
 function firstLine(s: string): string {

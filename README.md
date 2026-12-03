@@ -137,10 +137,33 @@ merge_strategy: squash    # squash | merge | rebase
 board_autocommit: true
 confidence_threshold: 90  # clarifier stops asking at this confidence
 auto_clarify: true        # start clarifying new requests automatically
+plan_review:
+  rounds: 2               # independent reviews of a request plan (0–3; 0 = off)
+  tasks: true             # task plans get an AI plan review
 ```
 
+### Independent plan review
+
+Every plan an agent writes is checked by a **different agent** before it reaches you: a separate
+Claude Code session with its own role, read-only, that never resumes or forks the author's session
+and never sees its conversation — only the request, the plan, the draft tasks, the staged spec
+proposal and the spec. It records a verdict (approve / changes requested, with findings); it never
+approves anything for you.
+
+- **Request plans**: after the planner finishes, the card shows *Reviewing the plan · round n/N*.
+  Changes requested with reviews left → the planner revises in the same round and submits again.
+  The proposal dock then shows a **Plan review** section (verdict, round, findings grouped by area,
+  open findings flagged when the reviews ran out). **Retry plan review**, **Skip plan review** and
+  **Propose last plan** appear when a review or revision stops. `plan_review.rounds` is the maximum
+  number of reviews per plan (default 2, so one revision can happen); `0` turns it off. A project
+  without the key reviews plans (it is on by default); change it on the Settings page.
+- **Task plans**: with `plan_review.tasks` on, a task that plans first gets an AI plan review
+  (`review_at` gains `plan`, at least one round); the changes review stays as configured.
+- Setting `model_plan_reviewer` runs the plan reviewer on another model than the planner.
+
 **Settings** page (global): max concurrent agents (default 3), port (4317), editor and terminal
-commands (JSON argv arrays containing `{path}`), Claude model (optional, per role too), setup
+commands (JSON argv arrays containing `{path}`), Claude model (optional, per role too, and for the
+plan reviewer), per-project independent plan review, setup
 timeout, reviewer's allowed test commands, notifications, `gh` command, terminal tokens, and a
 **Clean up** list of stale worktrees.
 

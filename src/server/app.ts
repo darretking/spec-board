@@ -207,9 +207,16 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return reply.code(204).send();
   });
 
-  app.patch<{ Params: P; Body: { autoPickup?: boolean } }>('/api/projects/:pid', async (req) => {
+  app.patch<{ Params: P; Body: { autoPickup?: boolean; planReview?: { rounds?: unknown; tasks?: unknown } } }>('/api/projects/:pid', async (req) => {
     const p = svc(req.params.pid);
     if (typeof req.body?.autoPickup === 'boolean') store.updateProject(p.id, { autoPickup: req.body.autoPickup });
+    // M12 (R12-9, R12-11): plan review settings live in board/config.yml
+    const pr = req.body?.planReview;
+    if (pr !== undefined) {
+      if (!pr || typeof pr !== 'object') throw new ServiceError('planReview must be {rounds?, tasks?}.', 'invalid', 400);
+      await p.setPlanReviewConfig(pr);
+      bus.emit({ type: 'board_changed', projectId: p.id, entityIds: [] });
+    }
     bus.emit({ type: 'projects_changed' });
     void orchestrator.pump(); // C1: auto pickup may start work now
     return summary(p);
@@ -271,8 +278,26 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
   app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/stop', async (req) => {
     svc(req.params.pid).getRequest(req.params.rid);
-    await orchestrator.stop(req.params.pid, req.params.rid);
+    await orchestrator.stopRequest(req.params.pid, req.params.rid); // R12-7: a stopped review asks Retry / Skip
     return { ok: true };
+  });
+  // M12 (R12-7, R12-11): plan review actions of the user
+  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/plan-review/retry', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    await orchestrator.retryPlanReview(req.params.pid, req.params.rid);
+    return { ok: true };
+  });
+  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/plan-review/skip', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    return { ok: true, ...(await orchestrator.proposePlanNow(req.params.pid, req.params.rid, 'skip')) };
+  });
+  app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/plan-review/propose-last', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    return { ok: true, ...(await orchestrator.proposePlanNow(req.params.pid, req.params.rid, 'last')) };
+  });
+  app.get<{ Params: PR }>('/api/projects/:pid/requests/:rid/plan-review', async (req) => {
+    svc(req.params.pid).getRequest(req.params.rid);
+    return orchestrator.planReviewState(req.params.pid, req.params.rid);
   });
   app.post<{ Params: PR }>('/api/projects/:pid/requests/:rid/retry', async (req) => {
     svc(req.params.pid).getRequest(req.params.rid);

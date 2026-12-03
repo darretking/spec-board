@@ -71,8 +71,10 @@ describe('initProject', () => {
     const root = tmp();
     initProject(root, { name: 'Dream App', baseBranch: 'develop' });
     expect(read(root, 'board/config.yml')).toBe(
-      'name: Dream App\nbase_branch: develop\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\n',
+      'name: Dream App\nbase_branch: develop\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n',
     );
+    // M12 (§4, R12-9): the init template writes plan review explicitly (on)
+    expect(read(root, 'board/config.yml')).toContain('plan_review:\n  rounds: 2\n  tasks: true\n');
   });
 
   it('is idempotent: a second run creates nothing', () => {

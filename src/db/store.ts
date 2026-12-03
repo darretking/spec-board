@@ -166,13 +166,46 @@ export interface ReviewFinding {
   severity: 'high' | 'medium' | 'low';
   file?: string;
   line?: number;
+  /** M12 (R12-6): request plan reviews — what the finding is about, and its draft task / spec path */
+  area?: PlanReviewArea;
+  target?: string;
   text: string;
+}
+/** M12: areas of a request plan review finding (§1). */
+export const PLAN_REVIEW_AREAS = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk'] as const;
+export type PlanReviewArea = (typeof PLAN_REVIEW_AREAS)[number];
+/** M12 (R12-1): the plan_state of a request's planning round. */
+export type PlanState = 'planning' | 'reviewing' | 'revising' | 'proposed';
+export interface RequestRoundRow {
+  round: number;
+  finishedRound: number | null;
+  planState: PlanState;
+  /** R12-3: bumped by every changes_requested verdict with reviews left */
+  revision: number;
+  /** R12-3: the revision finish_planning last succeeded in (planner tools are closed while it equals revision) */
+  finishedRevision: number | null;
+  /** R12-1: the planner worktree HEAD recorded by finish_planning (the proposal's base_commit) */
+  baseCommit: string | null;
+  /** M12 review #2: bumped by every fresh planner (Retry planning, new round): reviews count per epoch */
+  planEpoch: number;
 }
 export interface ReviewRow {
   id: number;
   projectId: string;
+  /** the reviewed entity for task reviews; for request plan reviews the REQ id (compat, R12-6) */
   taskId: string;
-  stage: 'plan' | 'changes';
+  /** M12 (R12-6): REQ or TASK id */
+  entityId: string;
+  stage: 'plan' | 'changes' | 'request_plan';
+  /** M12: request plan reviews — the planning round and plan revision reviewed */
+  planningRound: number | null;
+  revision: number | null;
+  /** M12: the proposal the plan went out as (set at propose time) */
+  proposalId: string | null;
+  /** M12 review #2: the plan epoch the review belongs to */
+  planEpoch: number | null;
+  /** M12 review #8: hash of the plan the reviewer was given at review start */
+  planHash: string | null;
   round: number;
   verdict: ReviewVerdict;
   summary: string;
@@ -288,6 +321,8 @@ export interface Settings {
   model_planner: string | null;
   model_implementer: string | null;
   model_reviewer: string | null;
+  /** M12 (§0, R12-5): model of request plan reviews (falls back to model_reviewer, then model) */
+  model_plan_reviewer: string | null;
   /** M4: worktree setup hook timeout */
   setup_timeout_s: number;
   /** M4 (§2): read-only commands the reviewer may run (token-exact prefixes) */
@@ -298,7 +333,7 @@ export interface Settings {
   push_timeout_s: number;
 }
 
-export const MODEL_ROLE_KEYS = ['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer'] as const;
+export const MODEL_ROLE_KEYS = ['model_clarifier', 'model_planner', 'model_implementer', 'model_reviewer', 'model_plan_reviewer'] as const;
 
 export function defaultSettings(): Settings {
   return {
@@ -314,6 +349,7 @@ export function defaultSettings(): Settings {
     model_planner: null,
     model_implementer: null,
     model_reviewer: null,
+    model_plan_reviewer: null,
     setup_timeout_s: 600,
     reviewer_bash_allow: ['npm test', 'npm run test', 'npm run lint', 'pnpm test', 'yarn test', 'pytest', 'cargo test', 'go test'],
     gh_command: ['gh'],
@@ -357,6 +393,7 @@ export function validateSettingsPatch(patch: Record<string, unknown>): Partial<S
       case 'model_planner':
       case 'model_implementer':
       case 'model_reviewer':
+      case 'model_plan_reviewer':
         if (v !== null && (typeof v !== 'string' || !/^[A-Za-z0-9._:\[\]@/-]*$/.test(v))) throw new Error(`${k} must be a model name or null`);
         out[k] = v === null || !(v as string).trim() ? null : (v as string).trim();
         break;
@@ -455,7 +492,13 @@ function toReview(r: Record<string, unknown>): ReviewRow {
     id: Number(r.id),
     projectId: r.project_id as string,
     taskId: r.task_id as string,
+    entityId: ((r.entity_id as string | null) ?? (r.task_id as string)) as string,
     stage: r.stage as ReviewRow['stage'],
+    planningRound: r.planning_round === null || r.planning_round === undefined ? null : Number(r.planning_round),
+    revision: r.revision === null || r.revision === undefined ? null : Number(r.revision),
+    proposalId: (r.proposal_id as string | null) ?? null,
+    planEpoch: r.plan_epoch === null || r.plan_epoch === undefined ? null : Number(r.plan_epoch),
+    planHash: (r.plan_hash as string | null) ?? null,
     round: Number(r.round),
     verdict: r.verdict as ReviewVerdict,
     summary: r.summary as string,
@@ -826,8 +869,9 @@ export class Store {
       if (this.db.get('SELECT id FROM reviews WHERE session_id = ?', r.sessionId)) throw new Error('This review round already has a verdict.');
       const used = this.reviewRoundsUsed(r.projectId, r.taskId, r.stage);
       const { lastInsertRowid } = this.db.run(
-        'INSERT INTO reviews (project_id, task_id, stage, round, verdict, summary, findings, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO reviews (project_id, task_id, entity_id, stage, round, verdict, summary, findings, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         r.projectId,
+        r.taskId,
         r.taskId,
         r.stage,
         used + 1,
@@ -849,7 +893,88 @@ export class Store {
     return r ? toReview(r) : undefined;
   }
   reviewsFor(projectId: string, taskId: string): ReviewRow[] {
-    return this.db.all('SELECT * FROM reviews WHERE project_id = ? AND task_id = ? ORDER BY id', projectId, taskId).map(toReview);
+    return this.db.all("SELECT * FROM reviews WHERE project_id = ? AND task_id = ? AND stage != 'request_plan' ORDER BY id", projectId, taskId).map(toReview);
+  }
+
+  // M12: request plan reviews (R12-6)
+  /** Reviews used in a planning round (reject / Retry planning start a new count). */
+  planReviewsUsed(projectId: string, requestId: string, planningRound: number, planEpoch = 0): number {
+    return Number(
+      this.db.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM reviews WHERE project_id = ? AND entity_id = ? AND stage = 'request_plan' AND planning_round = ? AND IFNULL(plan_epoch, 0) = ?",
+        projectId,
+        requestId,
+        planningRound,
+        planEpoch,
+      )?.n ?? 0,
+    );
+  }
+  /** Reviews of the request's current planning round and epoch (what counts now). */
+  currentPlanReviews(projectId: string, requestId: string): ReviewRow[] {
+    const rr = this.requestRound(projectId, requestId);
+    return this.planReviews(projectId, requestId, rr.round).filter((r) => (r.planEpoch ?? 0) === rr.planEpoch);
+  }
+  /** Plan reviews of a request (one planning round, or all), oldest first. */
+  planReviews(projectId: string, requestId: string, planningRound?: number): ReviewRow[] {
+    return (
+      planningRound === undefined
+        ? this.db.all("SELECT * FROM reviews WHERE project_id = ? AND entity_id = ? AND stage = 'request_plan' ORDER BY id", projectId, requestId)
+        : this.db.all("SELECT * FROM reviews WHERE project_id = ? AND entity_id = ? AND stage = 'request_plan' AND planning_round = ? ORDER BY id", projectId, requestId, planningRound)
+    ).map(toReview);
+  }
+  /** R12-6: record a plan verdict atomically (round = used + 1; one verdict per session). */
+  addPlanReview(r: {
+    projectId: string;
+    requestId: string;
+    planningRound: number;
+    revision: number;
+    planEpoch?: number;
+    verdict: ReviewVerdict;
+    summary: string;
+    findings: ReviewFinding[];
+    sessionId: string;
+  }): { review: ReviewRow; used: number } {
+    return this.db.tx(() => {
+      if (this.db.get('SELECT id FROM reviews WHERE session_id = ?', r.sessionId)) throw new Error('This plan review already has a verdict.');
+      const epoch = r.planEpoch ?? 0;
+      const used = this.planReviewsUsed(r.projectId, r.requestId, r.planningRound, epoch);
+      const hash = this.db.get<{ h: string | null }>('SELECT plan_hash AS h FROM sessions WHERE id = ?', r.sessionId)?.h ?? null;
+      const { lastInsertRowid } = this.db.run(
+        "INSERT INTO reviews (project_id, task_id, entity_id, stage, round, verdict, summary, findings, session_id, created_at, planning_round, revision, plan_epoch, plan_hash) VALUES (?, ?, ?, 'request_plan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        r.projectId,
+        r.requestId,
+        r.requestId,
+        used + 1,
+        r.verdict,
+        r.summary,
+        JSON.stringify(r.findings),
+        r.sessionId,
+        nowIso(),
+        r.planningRound,
+        r.revision,
+        epoch,
+        hash,
+      );
+      return { review: this.getReview(lastInsertRowid)!, used: used + 1 };
+    });
+  }
+  /** R12-6: the plan reviews of a planning round are attached to the proposal it went out as. */
+  linkPlanReviews(projectId: string, requestId: string, planningRound: number, proposalId: string, planEpoch = 0): void {
+    this.db.run(
+      "UPDATE reviews SET proposal_id = ? WHERE project_id = ? AND entity_id = ? AND stage = 'request_plan' AND planning_round = ? AND IFNULL(plan_epoch, 0) = ? AND proposal_id IS NULL",
+      proposalId,
+      projectId,
+      requestId,
+      planningRound,
+      planEpoch,
+    );
+  }
+  /** M12 review #8: the plan hash a reviewer session was given at its start. */
+  setSessionPlanHash(sessionId: string, hash: string): void {
+    this.db.run('UPDATE sessions SET plan_hash = ? WHERE id = ?', hash, sessionId);
+  }
+  reviewsForProposal(projectId: string, proposalId: string): ReviewRow[] {
+    return this.db.all('SELECT * FROM reviews WHERE project_id = ? AND proposal_id = ? ORDER BY id', projectId, proposalId).map(toReview);
   }
 
   // waits (R6-5)
@@ -1087,7 +1212,7 @@ export class Store {
     this.db.run('DELETE FROM queue WHERE project_id = ? AND entity_id = ?', projectId, entityId);
   }
   queue(): QueueEntry[] {
-    return this.db
+    const rows = this.db
       .all('SELECT * FROM queue ORDER BY recovery DESC, enqueued_at, rowid')
       .map((r) => ({
         projectId: r.project_id as string,
@@ -1097,6 +1222,18 @@ export class Store {
         enqueuedAt: r.enqueued_at as string,
         recovery: b(r.recovery),
       }));
+    // R12-10 / review #11: a REQ plan review is served ahead of plain task `start` entries only
+    // (answers, resumes and restarts keep their place), within its recovery class
+    const isStart = (e: QueueEntry) => e.kind === 'start' && e.entityId.startsWith('TASK-');
+    const out: QueueEntry[] = [];
+    for (const e of rows) {
+      if (e.kind === 'review' && e.entityId.startsWith('REQ-')) {
+        let i = out.length;
+        while (i > 0 && isStart(out[i - 1]!) && out[i - 1]!.recovery === e.recovery) i--;
+        out.splice(i, 0, e);
+      } else out.push(e);
+    }
+    return out;
   }
 
   // pending ops (R3-2)
@@ -1301,13 +1438,35 @@ export class Store {
   }
 
   // request rounds (R5-2, R5-4)
-  requestRound(projectId: string, requestId: string): { round: number; finishedRound: number | null } {
-    const r = this.db.get<{ round: number; finished_round: number | null }>('SELECT round, finished_round FROM request_rounds WHERE project_id = ? AND request_id = ?', projectId, requestId);
-    return { round: Number(r?.round ?? 0), finishedRound: r?.finished_round === null || r?.finished_round === undefined ? null : Number(r.finished_round) };
+  requestRound(projectId: string, requestId: string): RequestRoundRow {
+    const r = this.db.get<Record<string, unknown>>('SELECT * FROM request_rounds WHERE project_id = ? AND request_id = ?', projectId, requestId);
+    const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+    return {
+      round: Number(r?.round ?? 0),
+      finishedRound: num(r?.finished_round),
+      planState: ((r?.plan_state as PlanState | undefined) ?? 'planning') as PlanState,
+      revision: Number(r?.revision ?? 0),
+      finishedRevision: num(r?.finished_revision),
+      baseCommit: (r?.base_commit as string | null | undefined) ?? null,
+      planEpoch: Number(r?.plan_epoch ?? 0),
+    };
+  }
+  /** M12 (R12-1, R12-3): update the plan_state machine of the request's current planning round. */
+  setPlanState(projectId: string, requestId: string, patch: { planState?: PlanState; revision?: number; finishedRevision?: number | null; finishedRound?: number | null; baseCommit?: string | null; bumpEpoch?: boolean }): void {
+    this.db.run('INSERT INTO request_rounds (project_id, request_id, round) VALUES (?, ?, 0) ON CONFLICT(project_id, request_id) DO NOTHING', projectId, requestId);
+    const cols: [string, unknown][] = [];
+    if (patch.planState !== undefined) cols.push(['plan_state', patch.planState]);
+    if (patch.revision !== undefined) cols.push(['revision', patch.revision]);
+    if (patch.finishedRevision !== undefined) cols.push(['finished_revision', patch.finishedRevision]);
+    if (patch.finishedRound !== undefined) cols.push(['finished_round', patch.finishedRound]);
+    if (patch.baseCommit !== undefined) cols.push(['base_commit', patch.baseCommit]);
+    if (patch.bumpEpoch) this.db.run('UPDATE request_rounds SET plan_epoch = plan_epoch + 1 WHERE project_id = ? AND request_id = ?', projectId, requestId);
+    if (!cols.length) return;
+    this.db.run(`UPDATE request_rounds SET ${cols.map(([c]) => `${c} = ?`).join(', ')} WHERE project_id = ? AND request_id = ?`, ...cols.map(([, v]) => v), projectId, requestId);
   }
   bumpRequestRound(projectId: string, requestId: string): number {
     this.db.run(
-      'INSERT INTO request_rounds (project_id, request_id, round) VALUES (?, ?, 1) ON CONFLICT(project_id, request_id) DO UPDATE SET round = round + 1',
+      "INSERT INTO request_rounds (project_id, request_id, round) VALUES (?, ?, 1) ON CONFLICT(project_id, request_id) DO UPDATE SET round = round + 1, plan_state = 'planning', revision = 0, finished_revision = NULL, base_commit = NULL, plan_epoch = plan_epoch + 1",
       projectId,
       requestId,
     );

@@ -40,6 +40,7 @@ export interface ClaudeRunnerSettings {
   model_planner?: string | null;
   model_implementer?: string | null;
   model_reviewer?: string | null;
+  model_plan_reviewer?: string | null;
   reviewer_bash_allow?: string[];
 }
 
@@ -123,6 +124,16 @@ export function resolveClaudeExecutable(claudePath?: string | null): ResolvedExe
  */
 export function sessionEnv(extra: Record<string, string> = {}, base: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
   return { ...scrubEnv(base), CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1', ...extra };
+}
+
+/**
+ * The model of a session: model_<role>, else model, else the start option. M12 (§0, R12-5): a
+ * request plan review uses model_plan_reviewer → model_reviewer → model.
+ */
+export function sessionModel(settings: ClaudeRunnerSettings, o: Pick<StartSessionOptions, 'role' | 'model' | 'planReview'>): string | null | undefined {
+  const s = settings as Record<string, string | null | undefined>;
+  const role = o.planReview ? (s.model_plan_reviewer ?? s.model_reviewer) : s[`model_${o.role}`];
+  return role ?? settings.model ?? o.model;
 }
 
 // ------------------------------------------------------------------ runner
@@ -222,6 +233,7 @@ class ClaudeSession implements AgentSessionHandle {
       dbPath: path.join(cfg.home, 'specboard.db'),
       planDir: opts.planDir,
       reviewerBashAllow: settings.reviewer_bash_allow ?? DEFAULT_REVIEWER_BASH_ALLOW,
+      ...(opts.planReview ? { entityKind: 'request' as const } : {}),
     };
     if (opts.resumeSessionId) this.costBaseline = opts.priorCostUsd ?? null;
     this.pushUser(opts.prompt, opts.promptMessageId);
@@ -257,7 +269,7 @@ class ClaudeSession implements AgentSessionHandle {
       const d = decide(this.role, this.mode, toolName, input, this.ctx);
       return d.allow ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: d.message };
     };
-    const model = (settings as Record<string, unknown>)[`model_${o.role}`] ?? settings.model ?? o.model;
+    const model = sessionModel(settings, o);
     const settingsObj: Record<string, unknown> = { useAutoModeDuringPlan: false };
     if (o.planDir) {
       fs.mkdirSync(o.planDir, { recursive: true });
@@ -300,7 +312,10 @@ class ClaudeSession implements AgentSessionHandle {
         }),
       );
       options.mcpServers = { specboard: sdk.createSdkMcpServer({ name: 'specboard', alwaysLoad: true, tools }) };
-      options.allowedTools = ['mcp__specboard__*'];
+      // No allowedTools entry (M12 extra): a bare 'mcp__specboard__*' auto-approved the tools before
+      // canUseTool and made the SDK warn CLAUDE_SDK_CAN_USE_TOOL_SHADOWED on every session. The
+      // tools now fall through to canUseTool, where decide() allows mcp__specboard__* (the
+      // PreToolUse hook stays the enforcement point, R4-2). See docs/design/m4-sdk-notes.md.
     }
     // Executable (setting → bundled → installed); tests may pin it.
     const exe = this.cfg.executable !== undefined ? (this.cfg.executable ? { path: this.cfg.executable, source: 'setting' as const } : null) : resolveClaudeExecutable(settings.claude_path);

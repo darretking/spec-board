@@ -107,8 +107,20 @@ isUsingOverage?; surpassedThreshold?; errorCode?: 'credits_required'; …}`.
   **The input schema must be a Zod raw shape** (Zod 3 or 4; `zod@4` is installed as the SDK's peer),
   e.g. `{ text: z.string() }` — not a JSON Schema object. `SpecboardTool.inputSchema` is therefore a
   Zod raw shape; the handler result `{text, isError}` is wrapped as `{content:[{type:'text', text}], isError}`.
-- The runner passes `mcpServers: {specboard: createSdkMcpServer({name:'specboard', alwaysLoad: true, tools})}`
-  and `allowedTools: ['mcp__specboard__*']`. `alwaysLoad` exists (server-level and per tool).
+- The runner passes `mcpServers: {specboard: createSdkMcpServer({name:'specboard', alwaysLoad: true, tools})}`.
+  `alwaysLoad` exists (server-level and per tool).
+- **No `allowedTools` entry (M12).** Until M12 the runner also passed `allowedTools: ['mcp__specboard__*']`.
+  The SDK (0.3.335, `sdk.mjs`) then emits `process.emitWarning(..., {code: 'CLAUDE_SDK_CAN_USE_TOOL_SHADOWED'})`
+  — "canUseTool will not be invoked for: mcp__specboard__*. Bare allowedTools entries auto-approve the
+  whole tool before the callback is consulted … or remove the bare names from allowedTools so they fall
+  through to canUseTool" — on every session start. Choice: **remove the entry** (not a warning filter).
+  Without it the Specboard tools fall through to `canUseTool`, and `decide()` (policy.ts) allows every
+  `mcp__specboard__*` call for every role and mode, so they still run without a prompt; the per-tool
+  scope checks stay server side in the toolset (R5-7), and the PreToolUse hook stays the enforcement
+  point for everything else (R4-2: it returns deny or nothing). `sdk.d.ts`: `allowedTools` only
+  "auto-allowed without prompting"; `canUseTool` is "called before each tool execution". Test:
+  claude-runner.test.ts (no bare entry; canUseTool allows `mcp__specboard__report_status`); live smoke test
+  test/live/sdk-tools-live.test.ts (plan-mode report_status, read-only reviewer read_spec; opt-in).
 - init `mcp_servers[].status` for `specboard` = `failed` or `needs-auth` → `error` + synthesized
   `turn_end {isError}`.
 

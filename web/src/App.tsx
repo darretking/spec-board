@@ -3,12 +3,13 @@ import { api, ApiError, connectEvents, type AdoptedView, type BoardSnapshot, typ
 import { Board, type Filter, type Selection } from './Board';
 import { RequestDetail, TaskDetail } from './Dock';
 import { ProposalDock } from './Proposal';
+import { dialogDefaults, planReviewHint } from './defaults';
 import { ChangelogView, ProposalsView, SpecView } from './SpecViews';
 import { maybeAskNotificationPermission, needsYouKeyAction, nextProjectWithFlags, notify, oldestFlag, setNeedsYouCount } from './needs-you';
 import { UsageView } from './UsageView';
 import { SchedulesView } from './SchedulesView';
 import { AdoptedDock, OutsideDock, OutsideRow, type OutsideSel } from './Outside';
-import { CleanupSection, TerminalSection } from './SettingsExtra';
+import { CleanupSection, PlanReviewSection, TerminalSection } from './SettingsExtra';
 import { boardRefetcher, isTurnBoundary, patchStatusLine, useOnScreen, visibleInterval } from './live';
 
 type View = 'board' | 'spec' | 'proposals' | 'requests' | 'usage' | 'schedules' | 'changelog' | 'settings';
@@ -404,11 +405,12 @@ export function App() {
                 value={filter.kind === 'request' ? `req:${filter.id}` : filter.kind}
                 onChange={(e) => {
                   const v = (e.target as HTMLSelectElement).value;
-                  setFilter(v === 'all' ? { kind: 'all' } : v === 'needs' ? { kind: 'needs' } : { kind: 'request', id: v.slice(4) });
+                  setFilter(v === 'all' ? { kind: 'all' } : v === 'needs' ? { kind: 'needs' } : v === 'reviewing' ? { kind: 'reviewing' } : { kind: 'request', id: v.slice(4) });
                 }}
               >
                 <option value="all">All</option>
                 <option value="needs">Needs you</option>
+                <option value="reviewing">Plan reviews</option>
                 {snap?.requests.map((r) => (
                   <option key={r.id} value={`req:${r.id}`}>
                     {r.id} {r.title}
@@ -535,6 +537,7 @@ export function App() {
       )}
       {pid && proposalId && view !== 'settings' && (
         <ProposalDock
+          onOpenTask={openEntity}
           pid={pid}
           id={proposalId}
           status={snap?.proposals.find((p) => p.id === proposalId)?.status ?? null}
@@ -553,7 +556,7 @@ export function App() {
 
       {dialog === 'new' && pid && (
         <NewRequestDialog
-          defaults={snap?.config.defaults}
+          config={snap?.config}
           onClose={() => setDialog(null)}
           onCreate={async (text, opts, repeat) => {
             const r = await api.createRequest(pid, text, opts, repeat ?? undefined);
@@ -638,21 +641,23 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
   );
 }
 
-function NewRequestDialog({
-  defaults,
+export function NewRequestDialog({
+  config,
   onClose,
   onCreate,
 }: {
-  defaults?: BoardSnapshot['config']['defaults'];
+  config?: BoardSnapshot['config'];
   onClose: () => void;
   onCreate: (text: string, opts: TaskDefaultsInput, repeat: RepeatInput | null) => Promise<void>;
 }) {
+  // M12 (R12-9): prefilled from the project config (plan review included)
+  const d0 = dialogDefaults(config);
   const [text, setText] = useState('');
-  const [planFirst, setPlanFirst] = useState(defaults?.plan_first ?? true);
+  const [planFirst, setPlanFirst] = useState(d0.planFirst);
   const [lead, setLead] = useState(false);
-  const [rounds, setRounds] = useState(defaults?.review_rounds ?? 0);
-  const [atPlan, setAtPlan] = useState(defaults?.review_at.includes('plan') ?? false);
-  const [atChanges, setAtChanges] = useState(defaults?.review_at.includes('changes') ?? true);
+  const [rounds, setRounds] = useState(d0.rounds);
+  const [atPlan, setAtPlan] = useState(d0.atPlan);
+  const [atChanges, setAtChanges] = useState(d0.atChanges);
   const [startNow, setStartNow] = useState(false);
   const [repeat, setRepeat] = useState<'never' | RepeatInput['kind']>('never');
   const [time, setTime] = useState('09:00');
@@ -745,6 +750,7 @@ function NewRequestDialog({
             </select>
           </label>
         </div>
+        <span class="hint">{planReviewHint(d0)}</span>
         {err && <span class="error-text">{err}</span>}
         <div class="actions">
           <button class="btn primary big" type="submit" disabled={busy || !text.trim()}>
@@ -870,6 +876,11 @@ function SettingsView({ toast, projects }: { toast: (m: string, e?: boolean) => 
           </label>
         ))}
         <label class="field">
+          <span>Model for the plan reviewer (empty = the reviewer's model, then the model above)</span>
+          <input class="mono" value={s.model_plan_reviewer ?? ''} placeholder="same as the reviewer" onChange={(e) => save({ model_plan_reviewer: (e.target as HTMLInputElement).value.trim() || null })} />
+          <span class="hint">Lets the independent plan reviewer run on a different model than the planner (e.g. planner on sonnet, plan reviewer on opus).</span>
+        </label>
+        <label class="field">
           <span>Worktree setup timeout (seconds)</span>
           <input type="number" min={5} max={7200} value={s.setup_timeout_s} onChange={(e) => save({ setup_timeout_s: Number((e.target as HTMLInputElement).value) })} />
         </label>
@@ -903,7 +914,8 @@ function SettingsView({ toast, projects }: { toast: (m: string, e?: boolean) => 
           <span>Push timeout (seconds)</span>
           <input type="number" min={10} max={7200} value={s.push_timeout_s} onChange={(e) => save({ push_timeout_s: Number((e.target as HTMLInputElement).value) })} />
         </label>
-        <span class="hint">Plan-first default, review rounds, merge strategy, base branch and board auto-commit live in the project's board/config.yml.</span>
+        <span class="hint">Plan-first default, review rounds, plan review, merge strategy, base branch and board auto-commit live in the project's board/config.yml.</span>
+        <PlanReviewSection projects={projects} toast={toast} />
         <TerminalSection projects={projects} toast={toast} />
         <CleanupSection projects={projects} toast={toast} />
       </div>

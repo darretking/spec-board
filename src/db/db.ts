@@ -311,6 +311,28 @@ const MIGRATIONS: string[] = [
   `,
   // 8: M10 review — a fork that has not produced a new session id yet (never resume the source)
   `ALTER TABLE sessions ADD COLUMN fork_source TEXT;`,
+  // 9: M12 plan review (R12-1, R12-3, R12-6): reviews of request plans (entity_id REQ or TASK;
+  //    task_id kept for compat), the plan_state machine of a planning round, revision gating
+  `
+  ALTER TABLE reviews ADD COLUMN entity_id TEXT;
+  ALTER TABLE reviews ADD COLUMN planning_round INTEGER;
+  ALTER TABLE reviews ADD COLUMN revision INTEGER;
+  ALTER TABLE reviews ADD COLUMN proposal_id TEXT;
+  UPDATE reviews SET entity_id = task_id;
+  CREATE INDEX reviews_entity ON reviews(project_id, entity_id, stage, id);
+  ALTER TABLE request_rounds ADD COLUMN plan_state TEXT NOT NULL DEFAULT 'planning';
+  ALTER TABLE request_rounds ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE request_rounds ADD COLUMN finished_revision INTEGER;
+  ALTER TABLE request_rounds ADD COLUMN base_commit TEXT;
+  `,
+  // 10: M12 review fixes — plan epochs (every fresh planner / Retry planning / new round starts a
+  //     new review count), the plan snapshot a reviewer saw
+  `
+  ALTER TABLE request_rounds ADD COLUMN plan_epoch INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE reviews ADD COLUMN plan_epoch INTEGER;
+  ALTER TABLE reviews ADD COLUMN plan_hash TEXT;
+  ALTER TABLE sessions ADD COLUMN plan_hash TEXT;
+  `,
 ];
 
 export type Row = Record<string, unknown>;

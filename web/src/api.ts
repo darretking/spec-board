@@ -109,7 +109,7 @@ export const api = {
 
   projects: () => call<ProjectSummary[]>('GET', '/api/projects'),
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
-  patchProject: (pid: string, patch: { autoPickup?: boolean }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
+  patchProject: (pid: string, patch: { autoPickup?: boolean; planReview?: { rounds?: number; tasks?: boolean } }) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
   board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),
   createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput, repeat?: RepeatInput) =>
     call<RequestView & { schedule?: ScheduleView }>('POST', `/api/projects/${pid}/requests`, { text, taskDefaults, repeat }),
@@ -146,7 +146,11 @@ export const api = {
   requestMessage: (pid: string, rid: string, text: string) =>
     call<{ delivery: 'queued' | 'delivered' }>('POST', `/api/projects/${pid}/requests/${rid}/messages`, { text }),
   stopRequest: (pid: string, rid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/stop`, {}),
-  retryRequest: (pid: string, rid: string) => call<{ ok: true; role: 'clarifier' | 'planner' }>('POST', `/api/projects/${pid}/requests/${rid}/retry`, {}),
+  retryRequest: (pid: string, rid: string) => call<{ ok: true; role: 'clarifier' | 'planner' | 'reviewer' }>('POST', `/api/projects/${pid}/requests/${rid}/retry`, {}),
+  // M12 (R12-7, R12-11): plan review actions
+  retryPlanReview: (pid: string, rid: string) => call<{ ok: true }>('POST', `/api/projects/${pid}/requests/${rid}/plan-review/retry`, {}),
+  skipPlanReview: (pid: string, rid: string) => call<{ ok: true; proposal: string | null }>('POST', `/api/projects/${pid}/requests/${rid}/plan-review/skip`, {}),
+  proposeLastPlan: (pid: string, rid: string) => call<{ ok: true; proposal: string | null }>('POST', `/api/projects/${pid}/requests/${rid}/plan-review/propose-last`, {}),
   /** M5 (R5-5): answer every open question of the round at once */
   submitAnswers: (pid: string, eid: string, answers: { id: number; answer: string }[]) =>
     call<{ ok: true; round: number }>('POST', `/api/projects/${pid}/entities/${eid}/answers`, { answers }),

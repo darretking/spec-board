@@ -244,6 +244,8 @@ export interface RequestUsage {
   own: UsageTotals;
   /** implementer / reviewer sessions of the request's tasks (subtasks included) */
   tasks: UsageTotals;
+  /** M12 (R12-10): plan reviewer sessions of the request (included in own) and the reviews recorded */
+  planReview: UsageTotals & { reviews: number };
 }
 
 /**
@@ -254,7 +256,7 @@ export interface RequestUsage {
 export function requestUsage(store: Store, projectId: string, requestId: string, taskIds: string[]): RequestUsage {
   const ids = [...new Set(taskIds)];
   const rows = store.db.all<Row>(
-    `SELECT s.project_id, s.entity_id, s.request_id, s.origin, '' AS day,
+    `SELECT s.project_id, s.entity_id, s.request_id, s.origin, s.role, '' AS day,
             t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.cost_usd
      FROM turns t JOIN sessions s ON s.id = t.session_id
      WHERE t.ended_at IS NOT NULL AND t.status <> 'running' AND s.project_id = ? AND s.origin = 'board'
@@ -266,9 +268,12 @@ export function requestUsage(store: Store, projectId: string, requestId: string,
   );
   let own = zeroTotals();
   let tasks = zeroTotals();
+  let review = zeroTotals();
   for (const r of rows) {
-    if (r.entity_id === requestId) own = add(own, rowTotals(r));
-    else tasks = add(tasks, rowTotals(r));
+    if (r.entity_id === requestId) {
+      own = add(own, rowTotals(r));
+      if ((r as { role?: string }).role === 'reviewer') review = add(review, rowTotals(r));
+    } else tasks = add(tasks, rowTotals(r));
   }
-  return { requestId, totals: add(own, tasks), own, tasks };
+  return { requestId, totals: add(own, tasks), own, tasks, planReview: { ...review, reviews: store.planReviews(projectId, requestId).length } };
 }

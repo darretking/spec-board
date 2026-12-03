@@ -366,3 +366,15 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.5; }
 .btn.destructive { background: var(--burgundy); color: var(--white); border-color: var(--burgundy); font-weight: 600; }
 .btn.destructive:hover:not(:disabled) { background: #7a0e24; border-color: #7a0e24; }
 .base-behind code { font-family: var(--mono); background: var(--white); border: 1px solid var(--reject-border); border-radius: 4px; padding: 1px 6px; }
+
+/* M12: independent plan review (R12-11) */
+.banner.info { border-color: var(--line-strong); background: transparent; color: var(--body); }
+.plan-review-section { border: 1px solid var(--line-strong); border-radius: 8px; padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
+.plan-review-section h3 { margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.plan-review-section.open-findings { border-color: var(--burgundy); }
+.plan-review-section .warn { color: var(--burgundy); font-weight: 600; font-size: 14px; margin: 0; }
+.findings { margin: 4px 0 0; padding-left: 18px; font-size: 13px; }
+.findings h4 { margin: 6px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--grey); }
+.sev { font-size: 11px; text-transform: uppercase; border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 4px; }
+.sev.sev-high { color: var(--burgundy); border-color: var(--burgundy); }
+.link-btn { background: none; border: none; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }

@@ -200,6 +200,12 @@ export interface ProjectConfig {
   confidence_threshold: number;
   /** M5 (§3, R5-13): user-created requests start clarifying automatically (default true) */
   auto_clarify: boolean;
+  /**
+   * M12 (R12-8, R12-9): independent plan review. `rounds` (0–3, default 2): maximum reviews of a
+   * request plan per planning round (0 = off). `tasks` (default true): a task that plans first
+   * gets an AI plan review (review_at gains "plan", review_rounds ≥ 1). A missing key means on.
+   */
+  plan_review: { rounds: number; tasks: boolean };
 }
 
 // ---------- Validation ----------

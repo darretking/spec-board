@@ -5,8 +5,18 @@ import { ModelError } from '../src/model/errors.js';
 describe('config', () => {
   it('serializes the documented layout', () => {
     expect(serializeConfig(DEFAULT_CONFIG('Dream App'))).toBe(
-      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\n',
+      'name: Dream App\nbase_branch: main\ndefaults:\n  plan_first: true\n  review_rounds: 0\n  review_at: [changes]\n  auto_pickup: false\nmerge_strategy: squash\nboard_autocommit: true\nconfidence_threshold: 90\nauto_clarify: true\nplan_review:\n  rounds: 2\n  tasks: true\n',
     );
+  });
+
+  it('M12 (R12-8, R12-9): plan_review — a missing key means on (rounds 2, tasks on); 0 opts out; validated', () => {
+    expect(parseConfig('name: A\n').plan_review).toEqual({ rounds: 2, tasks: true });
+    expect(parseConfig('name: A\nplan_review:\n  rounds: 0\n').plan_review).toEqual({ rounds: 0, tasks: true });
+    expect(parseConfig('name: A\nplan_review:\n  tasks: false\n').plan_review).toEqual({ rounds: 2, tasks: false });
+    expect(() => parseConfig('plan_review:\n  rounds: 4\n')).toThrow(/plan_review.rounds/);
+    expect(() => parseConfig('plan_review:\n  rounds: 1.5\n')).toThrow(/plan_review.rounds/);
+    expect(() => parseConfig('plan_review:\n  tasks: yes please\n')).toThrow(/plan_review.tasks/);
+    expect(() => parseConfig('plan_review: 3\n')).toThrow(/mapping/);
   });
 
   it('round-trips', () => {

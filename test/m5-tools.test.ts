@@ -64,7 +64,9 @@ describe('M5 tools: registry and scope', () => {
     // M7: the lead tools are in the implementer registry; createToolset hands them to lead tasks only
     expect(toolNamesFor(s('implementer')).sort()).toEqual([...base, 'propose_spec_change', 'create_subtask', 'wait_todo', 'message_todo', 'merge_subtask'].sort());
     // M6 (A1): the reviewer reads the spec and submits its verdict, nothing else
-    expect(toolNamesFor(s('reviewer')).sort()).toEqual(['read_spec', 'spec_index', 'submit_review']);
+    // M12 (R12-5): a request's reviewer reviews the plan; a task's reviewer the task
+    expect(toolNamesFor(s('reviewer')).sort()).toEqual(['read_spec', 'read_staged_plan', 'spec_index', 'submit_plan_review']);
+    expect(toolNamesFor({ ...s('reviewer'), entityId: 'TASK-001', taskId: 'TASK-001' } as McpCaller).sort()).toEqual(['read_spec', 'spec_index', 'submit_review']);
     expect(toolNamesFor({ kind: 'terminal', projectId: 'p' }).sort()).toEqual(['create_todo', 'get_todo', 'list_todos', 'read_spec', 'spec_index']);
   });
 

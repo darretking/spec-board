@@ -8,7 +8,7 @@ import { asCommitId, COMMIT_ID_RE, planOnlyCommitMessage, proposalCommitMessage 
 import type { ProposalDoc, ProposalFrontmatter, ProposalStatus, TaskStatus } from '../model/types.js';
 import { PROPOSAL_STATUSES } from '../model/types.js';
 import { git } from '../git/git.js';
-import { PROPOSAL_TRAILER, ProjectService, ServiceError } from './project-service.js';
+import { PROPOSAL_TRAILER, ProjectService, ServiceError, type ProposalPlanReview } from './project-service.js';
 import { compareSpecPaths, listSpecPaths, parseChangelog, readSpecFile, SpecPathError, specTitle, toLf, type ChangelogEntry } from './spec-files.js';
 
 export type PendingChange = 'new' | 'modified' | 'deleted';
@@ -74,6 +74,8 @@ export interface ProposalDetail {
   /** R12: non-pending proposal with no recorded base and no accept commit found */
   diffUnavailable: boolean;
   files: ProposalFileDiff[];
+  /** M12 (R12-11): the independent plan review of a planning proposal (null: none / drift) */
+  planReview: ProposalPlanReview | null;
 }
 
 function specPathOr400(raw: unknown): string {
@@ -253,6 +255,7 @@ export async function proposalDetail(svc: ProjectService, id: string): Promise<P
     draftTasks,
     diffUnavailable,
     files,
+    planReview: svc.proposalPlanReview(p),
   };
 }
 

@@ -23,6 +23,7 @@ export function ProposalDock({
   refreshKey,
   onClose,
   onResolved,
+  onOpenTask,
   toast,
 }: {
   pid: string;
@@ -34,6 +35,8 @@ export function ProposalDock({
   onClose: () => void;
   /** this dock accepted or rejected the proposal: the app closes the dock (and clears the lane highlight) */
   onResolved?: (r: { id: string; request: string; status: 'accepted' | 'rejected' }) => void;
+  /** M12: a plan review finding's target opens its draft task */
+  onOpenTask?: (id: string) => void;
   toast: Toast;
 }) {
   const [detail, setDetail] = useState<ProposalDetail | null>(null);
@@ -175,6 +178,15 @@ export function ProposalDock({
       )}
       {fm.status === 'rejected' && fm.rejection_reason && <p class="note-ok">Rejected: {fm.rejection_reason}</p>}
 
+      {planning && detail.planReview && (
+        <PlanReviewSection
+          pr={detail.planReview}
+          files={detail.files.map((f) => f.path)}
+          onFile={(i) => setTab(i)}
+          onTask={onOpenTask}
+        />
+      )}
+
       {pending && stale.length > 0 && (
         <div class="banner" role="status">
           The spec changed since this proposal was written: {stale.map((s) => `spec/${s}`).join(', ')}. Review the diffs again before accepting.
@@ -242,6 +254,126 @@ export function ProposalDock({
         {detail.commitMessage}
       </span>
     </aside>
+  );
+}
+
+type PlanReview = NonNullable<ProposalDetail['planReview']>;
+type Finding = PlanReview['reviews'][number]['findings'][number];
+const AREA_ORDER = ['criteria', 'tasks', 'dependencies', 'spec', 'scope', 'risk'] as const;
+const AREA_LABEL: Record<string, string> = {
+  criteria: 'Acceptance criteria',
+  tasks: 'Tasks',
+  dependencies: 'Dependencies',
+  spec: 'Spec',
+  scope: 'Scope',
+  risk: 'Risks',
+  other: 'Other',
+};
+
+/** Findings grouped by area (R12-11), in a fixed order. */
+export function groupFindings(findings: readonly Finding[]): { area: string; items: Finding[] }[] {
+  const by = new Map<string, Finding[]>();
+  for (const f of findings) {
+    const a = f.area && (AREA_ORDER as readonly string[]).includes(f.area) ? f.area : 'other';
+    by.set(a, [...(by.get(a) ?? []), f]);
+  }
+  return [...AREA_ORDER, 'other'].filter((a) => by.has(a)).map((a) => ({ area: a, items: by.get(a)! }));
+}
+
+/**
+ * A finding target: a draft task (opens it), a file of this proposal (shows its diff), else plain
+ * text — deleted or renamed drafts and unknown paths fall back to text (R12-11).
+ */
+export function findingTarget(target: string, drafts: readonly { id: string }[], files: readonly string[]): { kind: 'task'; id: string } | { kind: 'file'; index: number } | { kind: 'text' } {
+  const t = target.trim();
+  if (/^TASK-\d+$/.test(t)) return drafts.some((d) => d.id === t) ? { kind: 'task', id: t } : { kind: 'text' };
+  const rel = t.replace(/^spec\//, '').toLowerCase();
+  const i = files.findIndex((f) => f.toLowerCase() === rel);
+  return i >= 0 ? { kind: 'file', index: i } : { kind: 'text' };
+}
+
+/** M12 (§3, R12-11): the proposal dock's "Plan review" section. */
+function PlanReviewSection({ pr, files, onFile, onTask }: { pr: PlanReview; files: string[]; onFile: (i: number) => void; onTask?: (id: string) => void }) {
+  const last = pr.reviews.at(-1);
+  const verdict = pr.skipped && !last ? 'Skipped' : last?.verdict === 'approve' ? 'Approved' : last ? 'Changes requested' : 'Not reviewed';
+  const earlier = pr.reviews.slice(0, -1);
+  const target = (t: string) => {
+    const x = findingTarget(t, pr.drafts, files);
+    if (x.kind === 'task' && onTask)
+      return (
+        <button class="link-btn mono" onClick={() => onTask(x.id)}>
+          {t}
+        </button>
+      );
+    if (x.kind === 'file')
+      return (
+        <button class="link-btn mono" onClick={() => onFile(x.index)}>
+          {t}
+        </button>
+      );
+    return <code>{t}</code>;
+  };
+  return (
+    <section class={`plan-review-section${pr.openFindings ? ' open-findings' : ''}`} aria-label="Plan review">
+      <h3>
+        Plan review
+        <span class={`chip ${verdict === 'Approved' ? 'chip-approve' : 'chip-changes'}`}>{verdict}</span>
+        {last && (
+          <span class="hint">
+            round {last.round}/{pr.rounds}
+          </span>
+        )}
+      </h3>
+      {pr.openFindings && <p class="warn">The plan reviewer still requested changes. Decide with its open findings in view.</p>}
+      {pr.skipped && <p class="hint">You skipped the independent plan review{last ? ' after an earlier review' : ''}.</p>}
+      {last && <p>{last.summary}</p>}
+      {last &&
+        groupFindings(last.findings).map((g) => (
+          <div key={g.area}>
+            <h4 class="hint">{AREA_LABEL[g.area] ?? g.area}</h4>
+            <ul class="findings">
+              {g.items.map((f, i) => (
+                <li key={i}>
+                  <span class={`sev sev-${f.severity}`}>{f.severity}</span> {f.target ? target(f.target) : null} {f.text}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      {pr.planChangedAfterReview !== null && pr.planChangedAfterReview !== undefined && (
+        <p class="warn" role="note">
+          Plan changed after review {pr.planChangedAfterReview}: what you see is not exactly what the reviewer checked.
+        </p>
+      )}
+      {pr.editedAfterReview.length > 0 && (
+        <p class="warn" role="note">
+          Drafts edited after review: {pr.editedAfterReview.join(', ')}
+        </p>
+      )}
+      {pr.heldMessages.length > 0 && (
+        <div>
+          <h4 class="hint">Your messages during the review</h4>
+          <ul class="findings">
+            {pr.heldMessages.map((m, i) => (
+              <li key={i}>{m}</li>
+            ))}
+          </ul>
+          <span class="hint">If you reject the plan, they go to the clarifier.</span>
+        </div>
+      )}
+      {earlier.length > 0 && (
+        <details>
+          <summary class="hint">Earlier reviews ({earlier.length})</summary>
+          <ul class="findings">
+            {earlier.map((r) => (
+              <li key={r.id}>
+                Round {r.round}: {r.verdict === 'approve' ? 'approved' : 'changes requested'} — {r.summary}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
   );
 }
 

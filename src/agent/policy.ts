@@ -20,6 +20,8 @@ export interface PolicyContext {
   planDir?: string;
   /** setting reviewer_bash_allow (token-exact prefixes) */
   reviewerBashAllow?: string[];
+  /** M12 review #9: what the session works on — a request's plan reviewer gets no shell */
+  entityKind?: 'task' | 'request';
   /** test hook: platform for case folding / path forms (default process.platform) */
   platform?: NodeJS.Platform;
   /** test hook: the user's home directory for ~ / $HOME expansion (default os.homedir()) */
@@ -667,6 +669,9 @@ export function decide(role: AgentRole, mode: AgentMode, toolName: string, input
   if (DENIED_TOOLS.has(toolName)) return deny(`${toolName} is not available in Specboard sessions.`);
   if ((toolName === 'Agent' || toolName === 'Task') && inp.isolation !== undefined && inp.isolation !== null && inp.isolation !== '')
     return deny('Sub-agents run in this worktree; the isolation option is not available.');
+  // M12 review #9: the plan reviewer reads files and the spec; it never runs commands
+  if (role === 'reviewer' && ctx.entityKind === 'request' && (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'BashOutput' || toolName === 'KillShell'))
+    return deny('The plan reviewer reads the plan with read_staged_plan, read_spec and the file tools; it does not run commands.');
   if (SAFE_TOOLS.has(toolName)) return allow;
 
   if (READ_TOOLS.has(toolName)) {

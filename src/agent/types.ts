@@ -30,6 +30,8 @@ export interface StartSessionOptions {
   appendSystemPrompt: string;
   mode: AgentMode;
   model?: string;
+  /** M12 (§0, R12-5): a request plan review — model setting model_plan_reviewer → model_reviewer → model */
+  planReview?: boolean;
   resumeSessionId?: string;
   /** undo rewind (R4-8): SDK `resumeSessionAt` */
   resumeAtMessageId?: string;

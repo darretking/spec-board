@@ -15,7 +15,7 @@ export const COLUMN_LABEL: Record<Column, string> = {
 const REQUEST_RANK: Record<string, number> = { active: 0, proposed: 1, clarifying: 2, intake: 3, done: 4, cancelled: 5 };
 
 export type Selection = { kind: 'task' | 'request'; id: string } | null;
-export type Filter = { kind: 'all' } | { kind: 'needs' } | { kind: 'request'; id: string };
+export type Filter = { kind: 'all' } | { kind: 'needs' } | { kind: 'reviewing' } | { kind: 'request'; id: string };
 
 const shortDate = (iso: string) => {
   const d = new Date(iso);
@@ -101,6 +101,20 @@ function laneStatus(r: RequestView, snap: BoardSnapshot): { text: string; wait: 
 export function requestCard(r: RequestView, snap: BoardSnapshot): { title: string; note: string; kind: 'live' | 'wait' | '' } {
   const flag = snap.needsYou.find((n) => n.entityId === r.id);
   const drafts = snap.tasks.filter((t) => t.parent === r.id && t.status === 'draft').length;
+  // M12 (R12-11): an independent review of the plan (or the planner's revision after it)
+  const ps = r.planState;
+  if (ps?.state === 'reviewing') {
+    if (r.needsYou === 'error') return { title: 'Plan review needs you', note: r.statusLine ?? 'Retry or skip the plan review', kind: 'wait' };
+    return {
+      title: `Reviewing the plan · round ${ps.review}/${ps.rounds}`,
+      note: r.running ? (r.statusLine ?? 'An independent reviewer checks the plan') : r.queuePosition ? `Queued #${r.queuePosition}` : (r.statusLine ?? 'Waiting for the reviewer'),
+      kind: r.running ? 'live' : '',
+    };
+  }
+  if (ps?.state === 'revising') {
+    if (r.needsYou === 'error') return { title: 'Plan revision needs you', note: r.statusLine ?? 'Propose the current plan or review it again', kind: 'wait' };
+    if (r.needsYou !== 'question') return { title: 'Revising the plan', note: r.statusLine ?? `Review ${ps.review}/${ps.rounds} requested changes`, kind: r.running ? 'live' : '' };
+  }
   // review #11: only a planner of the current round (a rejected round's planner is history)
   const planning = r.session?.role === 'planner' && r.session.round === r.round && (r.status === 'clarifying' || r.status === 'intake');
   if (planning && r.needsYou === 'error') return { title: 'Planning failed', note: 'Retry planning from the request', kind: 'wait' };
@@ -151,6 +165,7 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
   if (filter.kind === 'request') requests = requests.filter((r) => r.id === filter.id);
   if (filter.kind === 'needs')
     requests = requests.filter((r) => needsIds.has(r.id) || snap.tasks.some((t) => t.parent === r.id && needsIds.has(t.id)));
+  if (filter.kind === 'reviewing') requests = requests.filter((r) => !!r.planState);
 
   const canDrop = (t: TaskView | undefined, col: Column) => (t ? dragEvent(taskContextFor(snap, t), col) : null);
 
@@ -167,7 +182,7 @@ export function Board({ snap, filter, selected, onSelect, onDropTask, onOpenProp
         </div>
         {requests.length === 0 && (
           <div class="placeholder" style={{ margin: 16 }}>
-            {filter.kind === 'needs' ? 'Nothing needs you right now.' : 'No requests yet. Use “+ New request” to add one.'}
+            {filter.kind === 'needs' ? 'Nothing needs you right now.' : filter.kind === 'reviewing' ? 'No plan is being reviewed right now.' : 'No requests yet. Use “+ New request” to add one.'}
           </div>
         )}
         {requests.map((r) => {

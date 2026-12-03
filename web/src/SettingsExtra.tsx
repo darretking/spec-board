@@ -251,3 +251,71 @@ export function CleanupSection({ projects, toast }: { projects: ProjectSummary[]
     </section>
   );
 }
+
+/**
+ * M12 (R12-9, R12-11): per-project independent plan review (board/config.yml `plan_review`):
+ * rounds (0–3; 0 = request plans go to you unreviewed) and whether task plans get an AI review.
+ */
+export function PlanReviewSection({ projects, toast }: { projects: ProjectSummary[]; toast: Toast }) {
+  const [cfg, setCfg] = useState<Record<string, { rounds: number; tasks: boolean } | null>>({});
+  useEffect(() => {
+    let off = false;
+    for (const p of projects)
+      void api
+        .board(p.id)
+        .then((b) => !off && setCfg((c) => ({ ...c, [p.id]: b.config.plan_review ?? { rounds: 2, tasks: true } })))
+        .catch(() => !off && setCfg((c) => ({ ...c, [p.id]: null })));
+    return () => {
+      off = true;
+    };
+  }, [projects.map((p) => p.id).join(',')]);
+  const save = async (pid: string, patch: { rounds?: number; tasks?: boolean }) => {
+    try {
+      await api.patchProject(pid, { planReview: patch });
+      setCfg((c) => ({ ...c, [pid]: { ...(c[pid] ?? { rounds: 2, tasks: true }), ...patch } }));
+      toast('Saved');
+    } catch (e) {
+      toast(errMsg(e), true);
+    }
+  };
+  return (
+    <>
+      <h3>Independent plan review</h3>
+      <span class="hint">
+        Every plan an agent writes is checked by a different agent (fresh session, read-only) before it reaches you. Rounds is the maximum number of reviews per plan (0 turns
+        request plan review off). The setting is stored in each project's board/config.yml (plan_review).
+      </span>
+      {projects.length === 0 && <span class="hint">No projects yet.</span>}
+      {projects.map((p) => {
+        const c = cfg[p.id];
+        return (
+          <div class="field" key={p.id}>
+            <span>{p.name}</span>
+            {c === undefined ? (
+              <span class="hint">Loading…</span>
+            ) : c === null ? (
+              <span class="hint">Unavailable.</span>
+            ) : (
+              <div class="opts">
+                <label class="field">
+                  <span>Request plan reviews</span>
+                  <select aria-label={`Plan review rounds for ${p.name}`} class="btn" value={c.rounds} onChange={(e) => void save(p.id, { rounds: Number((e.target as HTMLSelectElement).value) })}>
+                    <option value={0}>Off</option>
+                    {[1, 2, 3].map((n) => (
+                      <option key={n} value={n}>
+                        Up to {n}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label class="toggle">
+                  <input type="checkbox" checked={c.tasks} onChange={(e) => void save(p.id, { tasks: (e.target as HTMLInputElement).checked })} /> Review task plans
+                </label>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}

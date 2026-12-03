@@ -7,6 +7,7 @@ import { ReviewTab } from './Review';
 import { ChangesTab, cleanup, GitActions } from './GitTabs';
 import { askConfirm } from './ConfirmDialog';
 import { isTurnBoundary } from './live';
+import { dialogDefaults } from './defaults';
 
 type Toast = (msg: string, error?: boolean) => void;
 
@@ -565,6 +566,25 @@ function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: bool
       </div>
     );
   if (m.kind === 'status') return <div class={`msg status${c.warning ? ' warn' : ''}${dim}`}>{c.text}</div>;
+  if (m.kind === 'review' && (m.content as { stage?: string } | null)?.stage === 'request_plan') {
+    // M12: an independent review of the request plan
+    const r = m.content as { round?: number; rounds?: number; verdict?: string; summary?: string; findings?: { severity: string; area?: string; target?: string; text: string }[] };
+    return (
+      <div class={`msg status plan-review${dim}`}>
+        Plan review {r.round}/{r.rounds}:{' '}
+        <span class={`chip ${r.verdict === 'approve' ? 'chip-approve' : 'chip-changes'}`}>{r.verdict === 'approve' ? 'Approved' : 'Changes requested'}</span> {r.summary}
+        {r.findings?.length ? (
+          <ul class="findings">
+            {r.findings.map((f, i) => (
+              <li key={i}>
+                <span class={`sev sev-${f.severity}`}>{f.severity}</span> {f.area ? <span class="hint">{f.area}</span> : null} {f.target ? <code>{f.target}</code> : null} {f.text}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    );
+  }
   if (m.kind === 'review') {
     const r = m.content as { stage?: string; round?: number; rounds?: number; verdict?: string; summary?: string };
     return (
@@ -606,7 +626,17 @@ function Message({ m, undone = false, onRetry }: { m: MessageView; undone?: bool
       {onRetry && (
         <div class="actions">
           <button class="btn" onClick={onRetry}>
-            {c.retry === 'setup' ? 'Retry setup' : c.retry === 'planning' ? 'Retry planning' : c.retry === 'request' ? 'Retry' : 'Restart session'}
+            {c.retry === 'setup'
+              ? 'Retry setup'
+              : c.retry === 'planning'
+                ? 'Retry planning'
+                : c.retry === 'plan_review'
+                  ? 'Retry plan review'
+                  : c.retry === 'plan_revision'
+                    ? 'Retry review'
+                    : c.retry === 'request'
+                      ? 'Retry'
+                      : 'Restart session'}
           </button>
         </div>
       )}
@@ -691,8 +721,29 @@ export function RequestDetail({
   const role = requestRole(request, threshold);
   const active = request.running || request.queuePosition !== null;
   const errored = request.needsYou === 'error' || (!!request.session && ['interrupted', 'error'].includes(request.session.status));
-  const planningFailed = !active && role === 'planner' && request.session?.role === 'planner' && request.session.round === request.round && request.needsYou === 'error';
-  const canRetry = !active && role !== null && questions.length === 0 && errored;
+  // M12 (R12-7, R12-11): the plan review of this round
+  const ps = request.planState ?? null;
+  const reviewStuck = !active && ps?.state === 'reviewing' && request.needsYou === 'error';
+  const revisionStuck = !active && ps?.state === 'revising' && request.needsYou === 'error';
+  const planningFailed = !ps && !active && role === 'planner' && request.session?.role === 'planner' && request.session.round === request.round && request.needsYou === 'error';
+  const canRetry = !active && role !== null && questions.length === 0 && errored && ps?.state !== 'reviewing';
+  const retryPlanReview = () => run(() => api.retryPlanReview(pid, request.id), 'Plan review restarted');
+  const skipPlanReview = async () => {
+    const ok = await askConfirm({
+      title: 'Skip the plan review?',
+      message: 'The plan goes to you as it is now, without an independent review. The conversation logs that you skipped it.',
+      confirmLabel: 'Skip plan review',
+    });
+    if (ok) void run(() => api.skipPlanReview(pid, request.id), 'Plan review skipped; the plan is proposed');
+  };
+  const proposeLastPlan = async () => {
+    const ok = await askConfirm({
+      title: 'Propose the current plan?',
+      message: "The plan goes to you as it is now, including any changes the unfinished revision already made. The reviewer's open findings are shown with it.",
+      confirmLabel: 'Propose current plan',
+    });
+    if (ok) void run(() => api.proposeLastPlan(pid, request.id), 'The plan is proposed');
+  };
   const canSkip = canActivate && !request.clarification_skipped && role !== 'planner';
   const retry = () => run(() => api.retryRequest(pid, request.id), role === 'planner' ? 'Planning restarted' : 'Clarifier restarted');
 
@@ -725,6 +776,39 @@ export function RequestDetail({
         </div>
       )}
 
+      {ps && (
+        <div class={`banner${request.needsYou === 'error' ? '' : ' info'}`} role={request.needsYou === 'error' ? 'alert' : 'status'}>
+          {ps.state === 'reviewing'
+            ? reviewStuck
+              ? `The plan review (round ${ps.review}/${ps.rounds}) stopped without a verdict.`
+              : `Reviewing the plan · round ${ps.review}/${ps.rounds}: an independent agent checks it before you see it.`
+            : revisionStuck
+              ? 'The planner did not finish revising the plan.'
+              : `Revising the plan: review ${ps.review}/${ps.rounds} requested changes.`}{' '}
+          {reviewStuck && (
+            <button class="btn" disabled={busy} onClick={() => void retryPlanReview()}>
+              Retry plan review
+            </button>
+          )}
+          {revisionStuck && (
+            <button class="btn" disabled={busy} onClick={() => void proposeLastPlan()}>
+              Propose current plan
+            </button>
+          )}
+          {revisionStuck && <span class="hint"> The current plan may include part of the unfinished revision.</span>}
+          {revisionStuck && (
+            <button class="btn" disabled={busy} onClick={() => void retryPlanReview()}>
+              Retry review
+            </button>
+          )}
+          {ps.state === 'reviewing' && (
+            <button class="btn" disabled={busy} onClick={() => void skipPlanReview()}>
+              Skip plan review
+            </button>
+          )}
+        </div>
+      )}
+
       <div class="actions">
         {request.status === 'intake' && !request.clarification_skipped && (
           <button class="btn primary" disabled={busy || active} onClick={() => run(() => api.requestEvent(pid, request.id, { type: 'start_clarifying' }), 'Clarifying started')}>
@@ -743,7 +827,7 @@ export function RequestDetail({
         )}
         {canRetry && !planningFailed && (
           <button class="btn" disabled={busy} onClick={() => void retry()}>
-            {role === 'planner' ? 'Retry planning' : 'Retry'}
+            {ps?.state === 'revising' ? 'Retry revision' : role === 'planner' ? 'Retry planning' : 'Retry'}
           </button>
         )}
         {canActivate && (
@@ -800,6 +884,7 @@ export function RequestDetail({
       {adding && (
         <AddTaskForm
           busy={busy}
+          config={snap.config}
           onCancel={() => setAdding(false)}
           onSubmit={(t) =>
             run(async () => {
@@ -833,6 +918,8 @@ export function RequestDetail({
           empty={request.status === 'intake' ? 'No conversation yet. Start clarifying to run the clarifier.' : 'No agent conversation for this request.'}
           retryFor={(m) => {
             const kind = (m.content as { retry?: string } | null)?.retry;
+            if (m.kind === 'error' && kind === 'plan_review' && reviewStuck) return () => void retryPlanReview();
+            if (m.kind === 'error' && kind === 'plan_revision' && revisionStuck) return () => void retryPlanReview();
             if (m.kind !== 'error' || (kind !== 'request' && kind !== 'planning') || !canRetry) return undefined;
             return () => void retry();
           }}
@@ -970,16 +1057,20 @@ function ClarificationLog({ text }: { text: string }) {
 
 function AddTaskForm({
   busy,
+  config,
   onSubmit,
   onCancel,
 }: {
   busy: boolean;
+  /** M12 (R12-9): prefill from the project config */
+  config?: BoardSnapshot['config'];
   onSubmit: (t: { title: string; description: string; planFirst: boolean; startNow: boolean }) => void;
   onCancel: () => void;
 }) {
+  const d0 = dialogDefaults(config);
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
-  const [planFirst, setPlanFirst] = useState(true);
+  const [planFirst, setPlanFirst] = useState(d0.planFirst);
   const [startNow, setStartNow] = useState(false);
   return (
     <form
@@ -1004,6 +1095,7 @@ function AddTaskForm({
       <label class="toggle">
         <input type="checkbox" checked={startNow} onChange={(e) => setStartNow((e.target as HTMLInputElement).checked)} /> Start now
       </label>
+      {d0.taskPlanReview && planFirst && <span class="hint">Its plan gets an AI plan review (project setting).</span>}
       <div class="actions">
         <button class="btn primary" type="submit" disabled={busy || !title.trim()}>
           Add task
@@ -1038,7 +1130,10 @@ export function RequestUsageLine({ pid, requestId, refreshKey }: { pid: string; 
       .then((u) => {
         if (!live) return;
         const r = u.totals;
-        setLine(r.turns ? `Usage: ${(r.inputTokens + r.outputTokens).toLocaleString()} tokens · $${r.costUsd.toFixed(2)} est. · ${r.turns} turn${r.turns === 1 ? '' : 's'}` : 'Usage: no turns yet');
+        // M12 (R12-10): plan review rounds roll up into the request's usage
+        const pr = u.planReview;
+        const review = pr && pr.reviews ? ` · ${pr.reviews} plan review${pr.reviews === 1 ? '' : 's'} ($${pr.costUsd.toFixed(2)})` : '';
+        setLine(r.turns ? `Usage: ${(r.inputTokens + r.outputTokens).toLocaleString()} tokens · $${r.costUsd.toFixed(2)} est. · ${r.turns} turn${r.turns === 1 ? '' : 's'}${review}` : 'Usage: no turns yet');
       })
       .catch(() => live && setLine(null));
     return () => {

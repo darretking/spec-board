@@ -20,8 +20,13 @@ export function DEFAULT_CONFIG(name: string): ProjectConfig {
     board_autocommit: true,
     confidence_threshold: 90,
     auto_clarify: true,
+    plan_review: { rounds: DEFAULT_PLAN_REVIEW_ROUNDS, tasks: true },
   };
 }
+
+/** M12 (R12-8): maximum plan reviews per planning round (0 disables request plan review). */
+export const DEFAULT_PLAN_REVIEW_ROUNDS = 2;
+export const MAX_PLAN_REVIEW_ROUNDS = 3;
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -66,6 +71,18 @@ export function parseConfig(text: string, path?: string, defaultName = ''): Proj
     cfg.confidence_threshold = t as number;
   }
   if (data.auto_clarify !== undefined && data.auto_clarify !== null) cfg.auto_clarify = bool(data.auto_clarify, 'auto_clarify');
+  // M12 (R12-9): a missing plan_review key means ON (rounds 2, task plans reviewed)
+  const pr = data.plan_review;
+  if (pr !== undefined && pr !== null) {
+    if (!isObj(pr)) fail('"plan_review" must be a mapping');
+    const p = pr as Record<string, unknown>;
+    if (p.rounds != null) {
+      const r = p.rounds;
+      if (typeof r !== 'number' || !Number.isInteger(r) || r < 0 || r > MAX_PLAN_REVIEW_ROUNDS) fail(`"plan_review.rounds" must be an integer from 0 to ${MAX_PLAN_REVIEW_ROUNDS}`);
+      cfg.plan_review.rounds = r as number;
+    }
+    if (p.tasks != null) cfg.plan_review.tasks = bool(p.tasks, 'plan_review.tasks');
+  }
   const d = data.defaults;
   if (d !== undefined && d !== null) {
     if (!isObj(d)) fail('"defaults" must be a mapping');
@@ -103,5 +120,6 @@ export function serializeConfig(cfg: ProjectConfig): string {
     board_autocommit: cfg.board_autocommit,
     confidence_threshold: cfg.confidence_threshold,
     auto_clarify: cfg.auto_clarify,
+    plan_review: { rounds: cfg.plan_review.rounds, tasks: cfg.plan_review.tasks },
   });
 }
