@@ -805,6 +805,7 @@ export function App() {
         <NewRequestDialog
           config={snap?.config}
           onClose={() => setDialog(null)}
+          onAttach={async (image) => (await api.attachImage(pid, image)).path}
           onCreate={async (text, opts, repeat) => {
             const r = await api.createRequest(pid, text, opts, repeat ?? undefined);
             setDialog(null);
@@ -956,10 +957,13 @@ export function NewRequestDialog({
   config,
   onClose,
   onCreate,
+  onAttach,
 }: {
   config?: BoardSnapshot['config'];
   onClose: () => void;
   onCreate: (text: string, opts: TaskDefaultsInput, repeat: RepeatInput | null) => Promise<void>;
+  /** saves a pasted image and returns its repo path; without it, pasting an image does nothing */
+  onAttach?: (image: Blob) => Promise<string>;
 }) {
   // M12 (R12-9): prefilled from the project config (plan review included)
   const d0 = dialogDefaults(config);
@@ -975,6 +979,38 @@ export function NewRequestDialog({
   const [weekday, setWeekday] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [images, setImages] = useState<{ path: string; url: string }[]>([]);
+  const [uploading, setUploading] = useState(0);
+  const previews = useRef<string[]>([]);
+  previews.current = images.map((i) => i.url);
+  useEffect(() => () => previews.current.forEach((u) => URL.revokeObjectURL(u)), []);
+  // Pasting an image saves it under board/attachments/ and puts its path in the text, where the
+  // agents read it (they open the file); the thumbnail is only a preview for this dialog.
+  const onPaste = (e: ClipboardEvent) => {
+    const files = [...(e.clipboardData?.items ?? [])].filter((it) => it.kind === 'file' && it.type.startsWith('image/')).map((it) => it.getAsFile()).filter((f): f is File => !!f);
+    if (!files.length || !onAttach) return;
+    e.preventDefault();
+    const ta = e.target as HTMLTextAreaElement;
+    let at = ta.selectionStart ?? text.length;
+    for (const f of files) {
+      setUploading((n) => n + 1);
+      setErr(null);
+      onAttach(f)
+        .then((p) => {
+          const ref = `[Pasted image: ${p} — open this file to see it]`;
+          setText((t) => {
+            const pos = Math.min(at, t.length);
+            const pre = t.slice(0, pos);
+            const ins = `${pre && !pre.endsWith('\n') ? '\n' : ''}${ref}\n`;
+            at = pos + ins.length;
+            return pre + ins + t.slice(pos);
+          });
+          setImages((xs) => [...xs, { path: p, url: URL.createObjectURL(f) }]);
+        })
+        .catch((x) => setErr(x instanceof Error ? x.message : String(x)))
+        .finally(() => setUploading((n) => n - 1));
+    }
+  };
   return (
     <Dialog title="New request" onClose={onClose}>
       <form
@@ -996,7 +1032,18 @@ export function NewRequestDialog({
       >
         <div class="field">
           <label for="nr-text">What do you want?</label>
-          <textarea id="nr-text" rows={5} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} placeholder="Describe the feature, change or bug…" />
+          <textarea id="nr-text" rows={5} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} onPaste={onPaste} placeholder={onAttach ? 'Describe the feature, change or bug… (paste a screenshot to attach it)' : 'Describe the feature, change or bug…'} />
+          {(images.length > 0 || uploading > 0) && (
+            <div class="nr-images" aria-label="Attached images">
+              {images.map((i) => (
+                <figure key={i.path}>
+                  <img src={i.url} alt={`Pasted image ${i.path}`} />
+                  <figcaption>{i.path.split('/').pop()}</figcaption>
+                </figure>
+              ))}
+              {uploading > 0 && <span class="hint">Attaching {uploading === 1 ? 'image' : `${uploading} images`}…</span>}
+            </div>
+          )}
         </div>
         <div class="opts">
           <label class="toggle">
@@ -1064,7 +1111,7 @@ export function NewRequestDialog({
         <span class="hint">{planReviewHint(d0)}</span>
         {err && <span class="error-text">{err}</span>}
         <div class="actions">
-          <button class="btn primary big" type="submit" disabled={busy || !text.trim()}>
+          <button class="btn primary big" type="submit" disabled={busy || uploading > 0 || !text.trim()}>
             Add request
           </button>
           <button class="btn big" type="button" onClick={onClose}>

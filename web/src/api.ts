@@ -60,6 +60,15 @@ export class ApiError extends Error {
   }
 }
 
+function blobBase64(b: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
+    r.onerror = () => reject(r.error ?? new Error('Could not read the image.'));
+    r.readAsDataURL(b);
+  });
+}
+
 async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
   const r = await fetch(url, {
     method,
@@ -129,6 +138,8 @@ export const api = {
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
   patchProject: (pid: string, patch: { autoPickup?: boolean } & QualityPatch) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
   board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),
+  /** An image pasted into the New request dialog; returns its repo path (board/attachments/…). */
+  attachImage: async (pid: string, image: Blob) => call<{ path: string }>('POST', `/api/projects/${pid}/attachments`, { mime: image.type, data: await blobBase64(image) }),
   createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput, repeat?: RepeatInput) =>
     call<RequestView & { schedule?: ScheduleView }>('POST', `/api/projects/${pid}/requests`, { text, taskDefaults, repeat }),
   requestEvent: (pid: string, rid: string, event: Record<string, unknown>) =>

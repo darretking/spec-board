@@ -797,3 +797,9 @@ button.chip.task-chip:hover { border-color: var(--divider-strong); color: var(--
 .md-block.del { background: var(--diff-del-bg); color: var(--text-2); }
 .md-block.del .md, .md-block.del .md * { text-decoration: line-through; }
 .md-collapsed { display: block; margin: 4px 8px; color: var(--text-2); }
+
+/* New request: previews of pasted images (the text holds their paths) */
+.nr-images { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.nr-images figure { margin: 0; width: 96px; }
+.nr-images img { display: block; width: 96px; height: 64px; object-fit: cover; border-radius: 6px; border: 1px solid var(--divider); }
+.nr-images figcaption { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

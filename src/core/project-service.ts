@@ -955,6 +955,26 @@ export class ProjectService {
 
   // ------------------------------------------------------------------ requests
 
+  /**
+   * Save an image pasted into the New request dialog under board/attachments/ (committed with
+   * the board, so agents in any worktree can open it). The bytes must really be the image type
+   * claimed. Returns the repo-relative path the request text refers to.
+   */
+  saveAttachment(bytes: Buffer, mime: string): { path: string } {
+    this.assertWritable();
+    const ext = imageExt(bytes, mime);
+    if (!ext) throw new ServiceError('Only PNG, JPEG, GIF or WebP images can be attached.', 'invalid', 400);
+    if (bytes.length > ATTACHMENT_MAX_BYTES) throw new ServiceError(`Images are limited to ${ATTACHMENT_MAX_BYTES / 1024 / 1024} MB.`, 'invalid', 413);
+    const dir = path.join(this.repo.paths.board, 'attachments');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+    const name = `${stamp}-${createHash('sha256').update(bytes).digest('hex').slice(0, 8)}.${ext}`;
+    fs.writeFileSync(path.join(dir, name), bytes);
+    const rel = `board/attachments/${name}`;
+    this.changed([], `add ${rel}`);
+    return { path: rel };
+  }
+
   createRequest(actor: Actor, input: { text: string; title?: string; taskDefaults?: TaskDefaults; terminalLabel?: string }): RequestDoc {
     this.assertWritable();
     const text = input.text.trim();
@@ -2580,4 +2600,24 @@ function verificationRunView(v: import('../db/store.js').VerificationRow | undef
     failedCriteria: (v.criteria ?? []).filter((c) => c.status === 'not_met').length,
     commandsFailed: (v.results ?? []).filter((r) => r.binding && (r.exit !== 0 || r.timedOut)).length,
   };
+}
+
+/** Pasted images: the largest one accepted, in bytes. */
+export const ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024;
+
+/** The file extension for an image whose bytes match the claimed type, else null. */
+export function imageExt(b: Buffer, mime: string): string | null {
+  const is = (sig: number[], at = 0) => b.length >= at + sig.length && sig.every((x, i) => b[at + i] === x);
+  switch (mime.toLowerCase().split(';')[0]!.trim()) {
+    case 'image/png':
+      return is([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) ? 'png' : null;
+    case 'image/jpeg':
+      return is([0xff, 0xd8, 0xff]) ? 'jpg' : null;
+    case 'image/gif':
+      return is([0x47, 0x49, 0x46, 0x38]) ? 'gif' : null;
+    case 'image/webp':
+      return is([0x52, 0x49, 0x46, 0x46]) && is([0x57, 0x45, 0x42, 0x50], 8) ? 'webp' : null;
+    default:
+      return null;
+  }
 }

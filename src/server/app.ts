@@ -8,7 +8,7 @@ import fastifyStatic from '@fastify/static';
 import type { Store } from '../db/store.js';
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
-import { RepoStateError, ServiceError, type ProjectService } from '../core/project-service.js';
+import { ATTACHMENT_MAX_BYTES, RepoStateError, ServiceError, type ProjectService } from '../core/project-service.js';
 import { resetEscalation } from '../core/escalation.js';
 import type { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../model/types.js';
@@ -322,6 +322,18 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       // §3 / R5-13: clarification starts automatically for user-created requests (auto_clarify)
       orchestrator.requestCreated(p.id, doc.frontmatter.id);
       return p.snapshot().requests.find((r) => r.id === doc.frontmatter.id);
+    },
+  );
+
+  // An image pasted into the New request dialog: JSON { mime, data (base64) }, like every other
+  // write (the JSON-only rule above is the CSRF guard), with room for a 5 MB image in base64.
+  app.post<{ Params: P; Body: { mime?: unknown; data?: unknown } }>(
+    '/api/projects/:pid/attachments',
+    { bodyLimit: Math.ceil((ATTACHMENT_MAX_BYTES * 4) / 3) + 64 * 1024 },
+    async (req) => {
+      const b = req.body ?? {};
+      if (typeof b.mime !== 'string' || typeof b.data !== 'string' || !b.data) throw new ServiceError('mime and data are required', 'invalid', 400);
+      return svc(req.params.pid).saveAttachment(Buffer.from(b.data, 'base64'), b.mime);
     },
   );
 
