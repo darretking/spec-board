@@ -803,3 +803,9 @@ button.chip.task-chip:hover { border-color: var(--divider-strong); color: var(--
 .nr-images figure { margin: 0; width: 96px; }
 .nr-images img { display: block; width: 96px; height: 64px; object-fit: cover; border-radius: 6px; border: 1px solid var(--divider); }
 .nr-images figcaption { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* images an agent's tool returned (screenshots): thumbnails that open full size */
+.msg.shots { display: flex; flex-wrap: wrap; gap: 8px; }
+.msg.shots a { display: block; border-radius: 6px; border: 1px solid var(--divider); overflow: hidden; line-height: 0; }
+.msg.shots a:hover { border-color: var(--divider-strong); }
+.msg.shots img { display: block; max-width: 100%; width: 200px; max-height: 150px; object-fit: cover; object-position: top; }

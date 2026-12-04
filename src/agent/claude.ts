@@ -259,6 +259,17 @@ function firstParagraph(s: string): string {
   return p.trim().slice(0, 2000);
 }
 
+/** Base64 image blocks in a tool result (`{ type: 'image', source: { type: 'base64', … } }`). */
+export function imagesOf(content: unknown): { mime: string; data: string }[] {
+  if (!Array.isArray(content)) return [];
+  const out: { mime: string; data: string }[] = [];
+  for (const b of content as Record<string, unknown>[]) {
+    const src = b && b.type === 'image' ? (b.source as Record<string, unknown> | undefined) : undefined;
+    if (src?.type === 'base64' && typeof src.media_type === 'string' && typeof src.data === 'string' && src.data) out.push({ mime: src.media_type, data: src.data });
+  }
+  return out;
+}
+
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content))
@@ -673,7 +684,8 @@ class ClaudeSession implements AgentSessionHandle {
       const id = String(b.tool_use_id ?? '');
       const name = this.toolNames.get(id) ?? 'tool';
       const summary = textOf(b.content).trim().slice(0, 200);
-      this.events.push({ type: 'tool_result', name, ok: !b.is_error, summary: summary || undefined });
+      const images = imagesOf(b.content);
+      this.events.push({ type: 'tool_result', name, ok: !b.is_error, summary: summary || undefined, ...(images.length ? { images } : {}) });
     }
   }
 

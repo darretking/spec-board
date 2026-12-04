@@ -28,11 +28,11 @@ function rememberSection(kind: string, open: boolean): void {
   }
 }
 
-/** E-6 defaults: fields, banners, usage and earlier review rounds closed; the rest open. */
-export const SECTION_DEFAULTS: Record<string, boolean> = { fields: false, banner: false, usage: false, earlier_reviews: false, plan: true, summary: true, plan_header: true, plan_checks: true, file_map: false, task_structure: false };
+/** E-6: every section starts closed; a section the user opens or closes is remembered per browser. */
+export const SECTION_DEFAULTS: Record<string, boolean> = { fields: false, banner: false, usage: false, earlier_reviews: false, plan: false, summary: false, plan_header: false, plan_checks: false, file_map: false, task_structure: false };
 
 export function Section({ kind, summary, children, open }: { kind: string; summary: ComponentChildren; children: ComponentChildren; open?: boolean }) {
-  const dflt = SECTION_DEFAULTS[kind] ?? true;
+  const dflt = SECTION_DEFAULTS[kind] ?? false;
   const [isOpen, setOpen] = useState(open === true ? true : sectionOpen(kind, dflt));
   // W12: a section forced open later (a plan that now awaits confirmation) opens; when the force
   // ends it returns to the remembered state

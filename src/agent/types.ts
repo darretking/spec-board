@@ -78,7 +78,8 @@ export type AgentEvent =
   | { type: 'session'; sessionId: string }
   | { type: 'text'; text: string; messageId?: string }
   | { type: 'tool'; name: string; input: unknown; messageId?: string }
-  | { type: 'tool_result'; name: string; ok: boolean; summary?: string }
+  /** `images`: base64 images the tool returned (e.g. a browser screenshot), shown in the conversation */
+  | { type: 'tool_result'; name: string; ok: boolean; summary?: string; images?: { mime: string; data: string }[] }
   /** M15 (R15-3): `lint` lists what the plan lacks from the template (accepted after two denials) */
   | { type: 'plan'; plan: string; lint?: string[] }
   | { type: 'user_delivered'; text: string; messageId?: number }

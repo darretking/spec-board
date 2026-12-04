@@ -201,8 +201,8 @@ describe('structured plan in the request panel (§6)', () => {
     expect(document.querySelector('.sec-req_plan')!.textContent).toContain('An old prose plan');
   });
 
-  it('E-6 defaults: header and checks open, file map and task structure closed; a toggle is remembered per browser', () => {
-    expect(SECTION_DEFAULTS).toMatchObject({ plan_header: true, plan_checks: true, file_map: false, task_structure: false });
+  it('every section starts closed; a toggle is remembered per browser', () => {
+    expect(Object.values(SECTION_DEFAULTS).every((v) => v === false)).toBe(true);
     render(<FileMapSection request={req()} />);
     const det = document.querySelector('details.sec-file_map') as HTMLDetailsElement;
     det.open = true;

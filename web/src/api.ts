@@ -138,6 +138,8 @@ export const api = {
   addProject: (path: string, init: boolean) => call<ProjectSummary>('POST', '/api/projects', { path, init }),
   patchProject: (pid: string, patch: { autoPickup?: boolean } & QualityPatch) => call<ProjectSummary>('PATCH', `/api/projects/${pid}`, patch),
   board: (pid: string) => call<BoardSnapshot>('GET', `/api/projects/${pid}/board`),
+  /** URL of an image an agent's tool returned (served from SPECBOARD_HOME/shots/). */
+  shotUrl: (pid: string, file: string) => `/api/projects/${encodeURIComponent(pid)}/shots/${encodeURIComponent(file)}`,
   /** An image pasted into the New request dialog; returns its repo path (board/attachments/…). */
   attachImage: async (pid: string, image: Blob) => call<{ path: string }>('POST', `/api/projects/${pid}/attachments`, { mime: image.type, data: await blobBase64(image) }),
   createRequest: (pid: string, text: string, taskDefaults?: TaskDefaultsInput, repeat?: RepeatInput) =>

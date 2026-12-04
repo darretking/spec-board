@@ -94,7 +94,9 @@ export type ConvoRow =
   | { kind: 'milestone'; id: number; text: string }
   | { kind: 'explore'; id: number; calls: { name: string; target: string; ok: boolean | null; summary: string | null }[] }
   | { kind: 'action'; id: number; name: string; target: string; ok: boolean | null; summary: string | null }
-  | { kind: 'setup'; id: number; items: MessageView[] };
+  | { kind: 'setup'; id: number; items: MessageView[] }
+  /** images a tool returned (screenshots): shown in every view, not counted as activity */
+  | { kind: 'shots'; id: number; name: string; files: string[] };
 
 /** Build the rows of the readable view and count the tool activity (E-3). */
 export function buildConvoRows(messages: MessageView[], ctx: { threshold: number; root?: string }): { rows: ConvoRow[]; activity: number } {
@@ -134,12 +136,16 @@ export function buildConvoRows(messages: MessageView[], ctx: { threshold: number
       continue;
     }
     if (m.kind === 'tool_result') {
-      const c = m.content as { name: string; ok: boolean; summary: string | null };
+      const c = m.content as { name: string; ok: boolean; summary: string | null; images?: string[] };
       const i = pending.findIndex((p) => p.name === c.name);
       if (i >= 0) {
         const [p] = pending.splice(i, 1);
         p!.row.ok = c.ok;
         p!.row.summary = c.summary;
+      }
+      if (c.images?.length) {
+        explore = null;
+        rows.push({ kind: 'shots', id: m.id, name: c.name, files: c.images });
       }
       continue;
     }

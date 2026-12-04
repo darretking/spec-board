@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { Fragment } from 'preact';
 import { api, ApiError, type BoardSnapshot, type MessageView, type QuestionView, type RequestView, type TaskView, type TurnRow, type VerificationRow } from './api';
 import { Markdown } from './Markdown';
 import { allowedTaskEvents } from '../../src/state/machine';
@@ -464,7 +465,10 @@ export function Conversation({
               Array.isArray(g) ? (
                 <SetupLog key={`setup-${g[0]!.id}`} items={g} />
               ) : (
-                <Message key={g.id} m={g} undone={!!undone && g.turnId !== null && undone.has(g.turnId)} onRetry={retryFor?.(g)} />
+                <Fragment key={g.id}>
+                  <Message m={g} undone={!!undone && g.turnId !== null && undone.has(g.turnId)} onRetry={retryFor?.(g)} />
+                  {g.kind === 'tool_result' && (g.content as { images?: string[] } | null)?.images?.length ? <Shots pid={pid} name={(g.content as { name: string }).name} files={(g.content as { images: string[] }).images} /> : null}
+                </Fragment>
               ),
             )
           : built.rows.map((r) =>
@@ -474,6 +478,8 @@ export function Conversation({
                 <div key={r.id} class="msg milestone" title={r.text}>
                   {r.text}
                 </div>
+              ) : r.kind === 'shots' ? (
+                <Shots key={`shots-${r.id}`} pid={pid} name={r.name} files={r.files} />
               ) : view === 'dialogue' ? null : r.kind === 'setup' ? (
                 <SetupLog key={`setup-${r.id}`} items={r.items} />
               ) : r.kind === 'explore' ? (
@@ -670,6 +676,22 @@ function SetupLog({ items }: { items: MessageView[] }) {
       <summary>Setup output ({lines.length} line{lines.length === 1 ? '' : 's'})</summary>
       <pre class="mono">{lines.join('\n')}</pre>
     </details>
+  );
+}
+
+/** Images an agent's tool returned (screenshots), as thumbnails that open full size. */
+export function Shots({ pid, name, files }: { pid: string; name: string; files: string[] }) {
+  return (
+    <div class="msg shots" aria-label={`Images from ${name}`}>
+      {files.map((f) => {
+        const url = api.shotUrl(pid, f);
+        return (
+          <a key={f} href={url} target="_blank" rel="noopener noreferrer" title={`${name}: ${f} (opens full size)`}>
+            <img src={url} alt={`Image from ${name}`} loading="lazy" />
+          </a>
+        );
+      })}
+    </div>
   );
 }
 

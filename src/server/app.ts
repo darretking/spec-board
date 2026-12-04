@@ -9,6 +9,7 @@ import type { Store } from '../db/store.js';
 import type { EventBus } from '../core/bus.js';
 import type { ProjectRegistry } from '../core/registry.js';
 import { ATTACHMENT_MAX_BYTES, RepoStateError, ServiceError, type ProjectService } from '../core/project-service.js';
+import { SHOT_MIME, shotPath } from '../core/shots.js';
 import { resetEscalation } from '../core/escalation.js';
 import type { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { RequestEvent, TaskDefaults, TaskEvent, ReviewStage } from '../model/types.js';
@@ -336,6 +337,19 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       return svc(req.params.pid).saveAttachment(Buffer.from(b.data, 'base64'), b.mime);
     },
   );
+
+  // An image an agent's tool returned (e.g. a screenshot), saved under SPECBOARD_HOME/shots/.
+  app.get<{ Params: P & { file: string } }>('/api/projects/:pid/shots/:file', async (req, reply) => {
+    const p = svc(req.params.pid);
+    const file = shotPath(orchestrator.home, p.id, req.params.file);
+    if (!file) throw new ServiceError('No such image.', 'not_found', 404);
+    const ext = file.slice(file.lastIndexOf('.') + 1);
+    return reply
+      .header('Cache-Control', 'private, max-age=86400, immutable')
+      .header('Content-Security-Policy', "default-src 'none'")
+      .type(SHOT_MIME[ext] ?? 'application/octet-stream')
+      .send(fs.readFileSync(file));
+  });
 
   app.post<{ Params: PR; Body: { event?: RequestEvent } }>('/api/projects/:pid/requests/:rid/events', async (req, reply) => {
     const ev = req.body?.event;

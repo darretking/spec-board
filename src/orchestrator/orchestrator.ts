@@ -33,6 +33,7 @@ import type { EscalationRow, VerificationRow, VerifyResult } from '../db/store.j
 import { commandArgv, parseCriteria, resolveVerifyCommands, verifierPrompt } from '../core/verify.js';
 import { sessionEnv } from '../agent/claude.js';
 import { git } from '../git/git.js';
+import { saveShots } from '../core/shots.js';
 
 
 interface Live {
@@ -126,6 +127,11 @@ export class Orchestrator {
   private launching = new Map<Promise<void>, string>(); // launch → project id (R13-7: per-project quiesce)
   /** R9-3: per-task operation lock shared with the git actions (merge, revert, PR, undo, start, reply) */
   readonly ops = new OpLocks(() => queueMicrotask(() => void this.pump()));
+
+  /** SPECBOARD_HOME this orchestrator writes under (sessions, plans, shots). */
+  get home(): string {
+    return this.o.home;
+  }
 
   constructor(private readonly o: OrchestratorOptions) {
     o.registry.setHooks({
@@ -760,7 +766,11 @@ export class Orchestrator {
         svc.setStatusLine(l.entityId, toolLine(ev.name, ev.input));
         break;
       case 'tool_result':
-        svc.appendMessage({ ...base, role: 'tool', kind: 'tool_result', content: { name: ev.name, ok: ev.ok, summary: ev.summary ?? null } });
+      {
+        // images (e.g. screenshots) are saved under SPECBOARD_HOME/shots/; the message names the files
+        const images = ev.images?.length ? saveShots(this.o.home, l.projectId, l.entityId, ev.images) : [];
+        svc.appendMessage({ ...base, role: 'tool', kind: 'tool_result', content: { name: ev.name, ok: ev.ok, summary: ev.summary ?? null, ...(images.length ? { images } : {}) } });
+      }
         break;
       case 'plan':
         l.planSeen = true;
